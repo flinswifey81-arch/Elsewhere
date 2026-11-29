@@ -8,6 +8,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -504,13 +505,10 @@ internal fun PhoneThread(
                                         value = attemptPhone { phone.messagePhoto(target, contact.id, message.id) }.getOrNull()
                                     }
                                     photo?.let { bytes ->
-                                        PhonePhotoView(bytes, if (persona) "Persona photo" else "Photo from ${contact.name}",
-                                            Modifier.fillMaxWidth().height(146.dp).testTag("phone_inline_photo"))
                                         val canView = !selecting && !requestRunning
-                                        TextButton(enabled = canView, onClick = { viewingPhoto = bytes },
-                                            colors = ButtonDefaults.textButtonColors(contentColor = LocalContentColor.current)) {
-                                            Text("View photo")
-                                        }
+                                        PhonePhotoView(bytes, if (persona) "Persona photo" else "Photo from ${contact.name}",
+                                            Modifier.fillMaxWidth().height(146.dp).testTag("phone_inline_photo")
+                                                .clickable(enabled = canView, onClickLabel = "View photo") { viewingPhoto = bytes })
                                     } ?: Text("Photo attachment", style = MaterialTheme.typography.labelMedium)
                                 }
                                 if (!message.hasPhoto || message.text != PhonePhotoContract.PHOTO_ONLY) {

@@ -86,7 +86,7 @@ internal fun CharacterPhotoBankPage(characterId: String, characterName: String, 
             item {
                 Text(characterName, style = MaterialTheme.typography.titleLarge)
                 Spacer(Modifier.height(8.dp))
-                Text("Only photos you choose for this Character go here. Photos stay on this device until you explicitly send one. Removing one won’t remove copies you already sent.")
+                Text("Only photos you choose for this Character go here. On a new text, the Story model can see these labels and pick one photo for its reply. The bank images stay on this device.")
                 Spacer(Modifier.height(8.dp))
                 Text("Up to ${CharacterPhotoBank.MAX_ENTRIES} photos per Character.", style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))

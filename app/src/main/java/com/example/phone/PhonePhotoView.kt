@@ -20,8 +20,9 @@ import kotlinx.coroutines.withContext
 
 @Composable
 internal fun PhonePhotoView(bytes: ByteArray, description: String, modifier: Modifier = Modifier) {
-    val bitmap by produceState<ImageBitmap?>(null, bytes) {
-        value = withContext(Dispatchers.Default) {
+    var bitmap by remember(bytes) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(bytes) {
+        bitmap = withContext(Dispatchers.Default) {
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
         }
     }
