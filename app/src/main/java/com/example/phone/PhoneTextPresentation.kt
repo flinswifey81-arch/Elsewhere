@@ -10,7 +10,7 @@ internal object PhoneTextPresentation {
         """(?i)^(?:a\s+(?:brief\s+|long\s+)?(?:moment|beat|pause|few seconds)\s+(?:passes?|goes by)|(?:after\s+)?a\s+(?:brief\s+|long\s+)?(?:delay|pause))\b"""
     )
     private val stage = Regex(
-        """(?i)^(?:he|she|they|the contact)\s+(?:types|starts typing|pauses|looks at|checks|sets down|picks up|glances at|puts down|sends|replies|stares at|leans|chuckles|sighs|smiles|laughs|takes a breath)\b"""
+        """(?i)^(?:he|she|they|the contact)\s+(?:types|starts typing|pauses|looks at|checks|sets? down|picks? up|glances? at|puts? down|sends|replies|stares at|leans|chuckles|sighs|smiles|laughs|takes a breath)\b"""
     )
     private val decoratedStatus = Regex("""(?i)^[ \t]*(?:typing|is typing)[.!… \t]*\r?\n""")
 
