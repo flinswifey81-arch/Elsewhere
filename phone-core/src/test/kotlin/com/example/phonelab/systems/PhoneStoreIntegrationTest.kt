@@ -263,6 +263,106 @@ class PhoneStoreIntegrationTest {
         }
     }
 
+    @Test fun committedReplyPairIsAtomicDistinctAndNotIndependentlyReplayable() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val key = ThreadKey(PhoneScope("pair-world", "pair-campaign", "persona"), "lead")
+        val photo = Base64.decode(PHOTO_A, Base64.DEFAULT)
+        val details = PhoneGenerationDetails(requestedModel = "test/model", completionTokens = 17)
+        PhoneStore(context).use { phone ->
+            phone.registerContact(key, ContactRole.LEAD, "Lead")
+            phone.savePersonaText(key, "old", 1, "Earlier", 1)
+            phone.saveContactReply(key, "id-taken", 1, "Existing ID", 2)
+            phone.savePersonaText(key, "source", 2, "Any plans?", 3)
+            val expected = phone.prepareReply(key, 2, "source")
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.commitContactReply(key, "source", "first", 2, "Yep", 4, expected, details, photo, "Later", "id-taken")
+            }
+            assertEquals(listOf("old", "id-taken", "source"), phone.history(key, 2, 20).map { it.id })
+            assertNull(phone.readPhoto(key, 2, "first"))
+            // Fail after first message, details and photo were inserted to check actual rollback.
+            phone.writableDatabase.execSQL(
+                "CREATE TRIGGER fail_second BEFORE INSERT ON phone_text WHEN NEW.id='second' " +
+                    "BEGIN SELECT RAISE(ABORT, 'injected second insert failure'); END"
+            )
+            try {
+                assertThrows(android.database.sqlite.SQLiteConstraintException::class.java) {
+                    phone.commitContactReply(key, "source", "first", 2, "Yep", 4, expected, details, photo, "Later", "second")
+                }
+            } finally {
+                phone.writableDatabase.execSQL("DROP TRIGGER fail_second")
+            }
+            assertEquals(listOf("old", "id-taken", "source"), phone.history(key, 2, 20).map { it.id })
+            assertNull(phone.generationDetails(key, 2, "first"))
+            assertNull(phone.readPhoto(key, 2, "first"))
+            repeat(2) {
+                phone.commitContactReply(key, "source", "first", 2, "Yep", 4, expected, details, photo, "Later", "second")
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.commitContactReply(key, "source", "first", 2, "Yep", 4, expected, details, photo)
+            }
+            val (first, second) = phone.history(key, 2, 2)
+            assertEquals(listOf("first", "second"), listOf(first.id, second.id))
+            assertEquals(listOf(Speaker.CONTACT, Speaker.CONTACT), listOf(first.speaker, second.speaker))
+            assertArrayEquals(photo, phone.readPhoto(key, 2, first.id))
+            assertNull(phone.readPhoto(key, 2, second.id))
+            assertEquals(details, phone.generationDetails(key, 2, first.id))
+            assertEquals(details, phone.generationDetails(key, 2, second.id))
+            assertFalse(phone.canRegenerate(key, 2, first.id))
+            assertFalse(phone.canRegenerate(key, 2, second.id))
+            assertTrue(phone.canRegenerate(key, 2, "id-taken"))
+            assertThrows(IllegalArgumentException::class.java) { phone.prepareRegeneration(key, 2, second.id) }
+            phone.editMessage(key, 2, second, "Tomorrow")
+            phone.deleteMessage(key, 2, phone.history(key, 2, 1).single())
+            assertEquals(first, phone.history(key, 2, 1).single())
+            assertFalse(phone.canRegenerate(key, 2, first.id))
+            assertThrows(IllegalArgumentException::class.java) { phone.prepareRegeneration(key, 2, first.id, true) }
+            phone.replaceBackupRows(phone.exportBackupRows { it == key }) { it == key }
+            assertEquals(first, phone.history(key, 2, 1).single())
+            assertFalse(phone.canRegenerate(key, 2, first.id))
+        }
+    }
+
+    @Test fun autonomousAppendUsesExactLiveTipIncludingEmptyAndNeverInventsPersonaSource() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val key = ThreadKey(PhoneScope("autonomous-world", "campaign", "persona"), "lead")
+        val sibling = key.copy(contactId = "sibling")
+        PhoneStore(context).use { phone ->
+            phone.registerContact(key, ContactRole.LEAD, "Same name")
+            phone.registerContact(sibling, ContactRole.LEAD, "Same name")
+            phone.saveContactReply(sibling, "first", 1, "This belongs to a different contact.", 1)
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.commitInitiatedContact(key, phone.history(sibling, 1, 1).single(), "first", 1, "Wrong tip", 1)
+            }
+            phone.commitInitiatedContact(key, null, "first", 1, "Hey there", 1, secondText = "You around?", secondReplyId = "second")
+            assertEquals(listOf("first", "second"), phone.history(key, 1, 20).map { it.id })
+            assertFalse(phone.canRegenerate(key, 1, "first"))
+            assertFalse(phone.canRegenerate(key, 1, "second"))
+            val tip = phone.history(key, 1, 1).single()
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.commitInitiatedContact(key, tip, "collision-test", 2, "Not written", 2,
+                    secondText = "ID taken", secondReplyId = "first")
+            }
+            assertEquals(tip, phone.history(key, 2, 1).single())
+            phone.savePersonaText(key, "out", 2, "I'm here", 2)
+            val outgoing = phone.history(key, 2, 1).single()
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.commitInitiatedContact(key, tip, "late", 1, "Old chapter", 2)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.commitInitiatedContact(key, outgoing, "not-a-reply", 2, "Still pending", 2)
+            }
+            val pending = phone.prepareReply(key, 2, "out")
+            assertEquals(listOf(PhoneTextRequest.Role.ASSISTANT, PhoneTextRequest.Role.ASSISTANT, PhoneTextRequest.Role.USER),
+                pending.history.map { it.role })
+            phone.commitContactReply(key, "out", "ordinary", 2, "Good", 3, pending)
+            val matched = phone.history(key, 2, 1).single()
+            phone.commitInitiatedContact(key, matched, "follow-up", 2, "One more thing", 4)
+            assertTrue(phone.canRegenerate(key, 2, "ordinary"))
+            assertFalse(phone.canRegenerate(key, 2, "follow-up"))
+            assertEquals("This belongs to a different contact.", phone.history(sibling, 2, 1).single().text)
+        }
+    }
+
     private companion object {
         const val PHOTO_A = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/APJ6/9k="
         const val PHOTO_B = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AOPr/9k="

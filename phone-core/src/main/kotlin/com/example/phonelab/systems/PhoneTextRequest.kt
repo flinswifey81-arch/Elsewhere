@@ -14,7 +14,7 @@ data class PhoneTextRequest(val instructions: String, val history: List<Turn>) {
             }
             val included = ordered.takeLast(MAX_ITEMS).map { m ->
                 Turn(if (m.speaker == Speaker.PERSONA) Role.USER else Role.ASSISTANT, m.text)
-            }.dropWhile { it.role == Role.ASSISTANT }
+            }
             return PhoneTextRequest(
                 "Reply only with the text your contact sends in this one-to-one conversation. " +
                     "Do not add action beats, physical interaction, stage directions, narration, or the Persona's dialogue or actions. " +

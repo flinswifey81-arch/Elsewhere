@@ -28,7 +28,8 @@ internal class PhoneReplyEngine(
 
     private suspend fun inspectPending(pending: StoryPhoneActions.PendingText): PhoneTextInspection =
         inspect(pending.target, PhoneTextInput(pending.request, pending.textContext,
-            pending.regeneration?.continuation == true, pending.outgoingPhoto))
+            pending.regeneration?.continuation == true, pending.outgoingPhoto,
+            doubleText = !pending.textContext.historical, initiating = pending.initiation != null))
 
     private suspend fun inspect(target: StoryPhoneActions.Target, input: PhoneTextInput): PhoneTextInspection {
         val settings = requireNotNull(chats.getEffectiveChatSettings(target.chatId)) {
@@ -70,6 +71,9 @@ internal class PhoneReplyEngine(
             )
         }
         val started = SystemClock.elapsedRealtime()
+        pending.initiation?.let {
+            check(phone.proactiveSettings.stillEnabled(it.rule, pending.timestamp)) { "Check-ins were turned off or reassigned." }
+        }
         provider.streamResponse(messages, options).collect {
             when (it) {
                 is StreamEvent.Content -> if (!ended) {
@@ -84,7 +88,8 @@ internal class PhoneReplyEngine(
                 is StreamEvent.Metadata -> mergeMetadata(it.metadata)
             }
         }
-        val result = PhonePhotoContract.parse(out.toString(), assembled.offeredPhotos, pending.contactName)
+        val result = PhonePhotoContract.parse(out.toString(), assembled.offeredPhotos, pending.contactName,
+            doubleText = !pending.textContext.historical)
         val metadata = latestMetadata
         val finishReason = metadata?.finishReason
         check(finishReason !in setOf("length", "max_tokens")) {
@@ -108,7 +113,7 @@ internal class PhoneReplyEngine(
                 reportedCost = metadata?.reportedCost,
                 finishReason = finishReason,
                 durationMs = metadata?.generationTimeMs ?: (SystemClock.elapsedRealtime() - started)
-            ), photoSelection = result.selection
+            ), photoSelection = result.selection, secondText = result.secondText
         )
         return replyId
     }

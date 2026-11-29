@@ -69,14 +69,22 @@ class PhoneStore(context: Context) :
         expectedRequest: PhoneTextRequest? = null,
         details: PhoneGenerationDetails? = null,
         photo: ByteArray? = null,
+        secondText: String? = null,
+        secondReplyId: String? = null,
     ) {
         val bytes = photo?.let(PhoneSentPhoto::copyValidated)
-        val row = PhoneMessage(stableId(replyId), chapter(ordinal), Speaker.CONTACT, boundedText(text, 4000),
-            timestamp, hasPhoto = bytes != null)
+        val row = contactMessage(replyId, ordinal, text, timestamp, hasPhoto = bytes != null)
+        val second = secondContactMessage(row, secondText, secondReplyId)
+        require(second?.id != sourceId) { "A second reply needs its own message ID." }
         writableDatabase.inTransaction {
             val existing = find(key, replyId)
-            if (existing != null) require(existing == row && samePhoto(key, row.id, bytes)) { "Reply ID already used" }
-            else {
+            if (existing != null) {
+                val paired = adjacentMessage(key, row, before = false)?.takeIf { sameGeneration(row, it) }
+                val source = adjacentMessage(key, row, before = true)
+                require(source != null && source.id == stableId(sourceId) && source.speaker == Speaker.PERSONA &&
+                    existing == row && samePhoto(key, row.id, bytes) && paired == second &&
+                    (second == null || samePhoto(key, second.id, null))) { "Reply ID already used" }
+            } else {
                 val current = history(key, ordinal, 1).singleOrNull()
                 require(current != null && current.id == stableId(sourceId) && current.speaker == Speaker.PERSONA) {
                     "This reply belongs to an older outgoing text."
@@ -84,9 +92,56 @@ class PhoneStore(context: Context) :
                 require(expectedRequest == null || prepareReply(key, ordinal, sourceId) == expectedRequest) {
                     "This thread changed before the reply arrived. Retry the current text."
                 }
-                insertMessage(key, row, bytes)
-                if (details != null) putDetails(key, replyId, details)
+                insertContactGeneration(key, row, second, details, bytes)
             }
+        }
+    }
+
+    /** Append autonomous Contact bubbles only if the exact current thread tip still matches. */
+    fun commitInitiatedContact(
+        key: ThreadKey, expectedLatest: PhoneMessage?, replyId: String, ordinal: Int, text: String,
+        timestamp: Long, details: PhoneGenerationDetails? = null,
+        secondText: String? = null, secondReplyId: String? = null,
+    ) {
+        val row = contactMessage(replyId, ordinal, text, timestamp)
+        val second = secondContactMessage(row, secondText, secondReplyId)
+        writableDatabase.inTransaction {
+            // An unreplied Persona text belongs to its own provider request and may never double
+            // as the implied historical source of an autonomous message.
+            require(expectedLatest?.speaker != Speaker.PERSONA) {
+                "The Persona has a pending text. Reply to it before starting a new exchange."
+            }
+            require(history(key, Int.MAX_VALUE, 1).singleOrNull() == expectedLatest &&
+                (expectedLatest == null || expectedLatest.chapter <= row.chapter)) {
+                "This thread changed before the contact text arrived."
+            }
+            insertContactGeneration(key, row, second, details, null)
+        }
+    }
+
+    private fun contactMessage(
+        id: String, ordinal: Int, text: String, timestamp: Long, hasPhoto: Boolean = false
+    ) = PhoneMessage(stableId(id), chapter(ordinal), Speaker.CONTACT, boundedText(text, 4000), timestamp, hasPhoto)
+
+    private fun secondContactMessage(first: PhoneMessage, text: String?, id: String?): PhoneMessage? {
+        require((text == null) == (id == null)) { "A second reply needs both text and a stable ID." }
+        if (id == null) return null
+        require(stableId(id) != first.id) { "A second reply needs its own message ID." }
+        return first.copy(id = id, text = boundedText(requireNotNull(text), 4000), hasPhoto = false)
+    }
+
+    private fun SQLiteDatabase.insertContactGeneration(
+        key: ThreadKey, first: PhoneMessage, second: PhoneMessage?,
+        details: PhoneGenerationDetails?, photo: ByteArray?,
+    ) {
+        require(find(key, first.id) == null && (second == null || find(key, second.id) == null)) {
+            "Reply ID already used"
+        }
+        insertMessage(key, first, photo)
+        if (details != null) putDetails(key, first.id, details)
+        if (second != null) {
+            insertMessage(key, second, null)
+            if (details != null) putDetails(key, second.id, details)
         }
     }
 
@@ -174,6 +229,12 @@ class PhoneStore(context: Context) :
         key: ThreadKey, cutoff: Int, replyId: String, continuation: Boolean = false
     ): Regeneration = readableDatabase.inTransaction { regeneration(key, cutoff, replyId, continuation) }
 
+    /** Whether this visible Contact bubble has a safe, independently replayable Persona source. */
+    fun canRegenerate(key: ThreadKey, cutoff: Int, replyId: String): Boolean {
+        if (!existsOnDisk()) return false
+        return readableDatabase.inTransaction { replayableExchange(key, cutoff, replyId) != null }
+    }
+
     fun commitRegeneration(
         key: ThreadKey, cutoff: Int, expected: Regeneration, text: String, details: PhoneGenerationDetails? = null
     ) {
@@ -205,24 +266,13 @@ class PhoneStore(context: Context) :
     private fun SQLiteDatabase.regeneration(
         key: ThreadKey, cutoff: Int, replyId: String, continuation: Boolean
     ): Regeneration {
-        val reply = find(key, stableId(replyId))
-        require(reply != null && reply.speaker == Speaker.CONTACT && reply.chapter <= chapter(cutoff) && reply.text.isNotBlank()) {
-            "Only a contact reply in this thread can be regenerated."
+        val (reply, source) = requireNotNull(replayableExchange(key, cutoff, replyId)) {
+            "Only a single-bubble contact reply with its original Persona text can be regenerated or continued."
         }
         require(!continuation || reply.text.length < 3999) {
             "This reply is already at the text limit. Edit it before continuing."
         }
-        val seq = queryList("SELECT seq FROM phone_text WHERE $THREAD AND id=?", key.args(reply.id)) { getLong(0) }.single()
-        // The immediately preceding row is intentionally read including deleted rows.
-        // A deleted or different source must never cause regeneration of some other exchange.
-        val source = queryList(
-            "SELECT $MESSAGE_COLUMNS FROM phone_text WHERE $THREAD AND chapter=? AND seq<? " +
-                "ORDER BY seq DESC LIMIT 1",
-            key.args(reply.chapter.toString(), seq.toString()), { message() }
-        ).singleOrNull()
-        require(source != null && source.speaker == Speaker.PERSONA && source.text.isNotBlank()) {
-            "Regenerate needs the original Persona text before this reply."
-        }
+        val seq = messageSequence(key, reply.id)
         val prefix = queryList(
             "SELECT $MESSAGE_COLUMNS FROM phone_text WHERE $THREAD AND " +
                 "(chapter<? OR (chapter=? AND seq<?)) AND body<>'' ORDER BY chapter DESC,seq DESC LIMIT ?",
@@ -236,6 +286,38 @@ class PhoneStore(context: Context) :
             PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
                 "[APP DIRECTION] Continue your last text. Only write the new words, without repeating it."))
         return Regeneration(reply, source, continuationRequest, continuation)
+    }
+
+    private fun SQLiteDatabase.replayableExchange(
+        key: ThreadKey, cutoff: Int, replyId: String
+    ): Pair<PhoneMessage, PhoneMessage>? {
+        val reply = find(key, stableId(replyId)) ?: return null
+        if (reply.speaker != Speaker.CONTACT || reply.chapter > chapter(cutoff) || reply.text.isBlank()) return null
+        // Adjacency includes tombstones, so deleting a bubble never reassigns the second bubble
+        // to the Persona or makes an earlier reply independently replayable.
+        val source = adjacentMessage(key, reply, before = true)
+            ?.takeIf { it.speaker == Speaker.PERSONA && it.text.isNotBlank() } ?: return null
+        if (adjacentMessage(key, reply, before = false)?.let { sameGeneration(reply, it) } == true) return null
+        return reply to source
+    }
+
+    private fun sameGeneration(first: PhoneMessage, next: PhoneMessage): Boolean =
+        first.speaker == Speaker.CONTACT && next.speaker == Speaker.CONTACT && first.timestamp == next.timestamp
+
+    private fun SQLiteDatabase.messageSequence(key: ThreadKey, id: String): Long =
+        queryList("SELECT seq FROM phone_text WHERE $THREAD AND id=?", key.args(id)) { getLong(0) }.single()
+
+    private fun SQLiteDatabase.adjacentMessage(
+        key: ThreadKey, row: PhoneMessage, before: Boolean
+    ): PhoneMessage? {
+        val seq = messageSequence(key, row.id)
+        val comparison = if (before) "<" else ">"
+        val order = if (before) "DESC" else "ASC"
+        return queryList(
+            "SELECT $MESSAGE_COLUMNS FROM phone_text WHERE $THREAD AND chapter=? AND seq$comparison? " +
+                "ORDER BY seq $order LIMIT 1",
+            key.args(row.chapter.toString(), seq.toString()), { message() }
+        ).singleOrNull()
     }
 
     fun generationDetails(key: ThreadKey, cutoff: Int, id: String): PhoneGenerationDetails? =

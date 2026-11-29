@@ -376,6 +376,7 @@ class RedesignStoryPhoneTest {
         fun menu() {
             list.performScrollToNode(hasTestTag(historic))
             compose.onNodeWithTag(historic).performClick()
+            compose.waitUntil(10_000) { compose.onAllNodesWithText("Copy").fetchSemanticsNodes().isNotEmpty() }
         }
         menu()
         listOf("Copy", "Edit", "Regenerate", "Continue", "Generation Details", "Add to Story", "Delete").forEach {

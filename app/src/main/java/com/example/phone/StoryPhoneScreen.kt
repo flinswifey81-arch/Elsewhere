@@ -108,6 +108,11 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val inbox = loaded?.getOrNull()
     val contact = inbox?.contacts?.find { it.id == contactId }
+    LaunchedEffect(target) {
+        ProactivePhoneSettings.arrivals.collect { (arrival, _) ->
+            if (arrival == target) inboxRevision++
+        }
+    }
     val portraitRepo = app.profileImageRepository
     fun portrait(row: StoryPhoneActions.Contact): File? = when {
         row.id.startsWith("character:") -> portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, row.id.substringAfter(':'))
@@ -367,6 +372,11 @@ internal fun PhoneThread(
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var shownMenu by remember { mutableStateOf<String?>(null) }
+    var replayAvailable by remember { mutableStateOf(false) }
+    var menuPending by remember { mutableStateOf<String?>(null) }
+    var proactiveDialog by remember { mutableStateOf(false) }
+    var rule by remember(target, contact.id) { mutableStateOf(phone.proactiveSettings.current(target.chatId)) }
+    var changingRule by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<PhoneMessage?>(null) }
     var deleting by remember { mutableStateOf<PhoneMessage?>(null) }
     var mutationRunning by remember { mutableStateOf(false) }
@@ -403,6 +413,29 @@ internal fun PhoneThread(
         }
         if (updated == null) selected -= id
     }
+    LaunchedEffect(target, contact.id) {
+        ProactivePhoneSettings.arrivals.collect { (arrival, who) ->
+            if (arrival == target && who == contact.id) {
+                attemptPhone { phone.messagePage(target, contact.id) }.onSuccess { page ->
+                    page.messages.filter { row -> messages.none { it.id == row.id } }.forEach { row ->
+                        updateVisible(row.id, row)
+                    }
+                }
+            }
+        }
+    }
+    fun openMenu(message: PhoneMessage) {
+        menuPending = message.id
+        scope.launch {
+            val allowed = message.speaker == Speaker.CONTACT &&
+                (attemptPhone { phone.canRegenerateText(target, contact.id, message.id) }.getOrNull() == true)
+            if (menuPending == message.id) {
+                replayAvailable = allowed
+                shownMenu = message.id
+                menuPending = null
+            }
+        }
+    }
     fun loadOlder() {
         val cursor = older ?: return
         if (loadingOlder || requestRunning || mutationRunning) return
@@ -420,9 +453,10 @@ internal fun PhoneThread(
             } finally { loadingOlder = false }
         }
     }
-    fun send(retryId: String? = null, regenerateId: String? = null, continuation: Boolean = false) {
+    fun send(retryId: String? = null, regenerateId: String? = null, continuation: Boolean = false, initiate: Boolean = false) {
         if (!ready || requestRunning || mutationRunning || loadingOlder || preparingPhoto ||
-            (retryId == null && regenerateId == null && ((draft.isBlank() && pickedPhoto == null) || draft.length > 4000))) return
+            (!initiate && retryId == null && regenerateId == null &&
+                ((draft.isBlank() && pickedPhoto == null) || draft.length > 4000))) return
         val sent = draft
         val sentPhoto = pickedPhoto
         requestRunning = true
@@ -430,6 +464,9 @@ internal fun PhoneThread(
         scope.launch {
             try {
                 val pending = when {
+                    initiate -> requireNotNull(phone.prepareInitiatedText(target, contact.id, automatic = false)) {
+                        "This contact can’t text first yet. Finish any pending reply or wait a moment before nudging again."
+                    }
                     regenerateId != null -> phone.prepareRegeneration(target, contact.id, regenerateId, continuation)
                     retryId != null -> phone.retryText(target, contact.id, retryId)
                     else -> phone.prepareText(target, contact.id, UUID.randomUUID().toString(), sent,
@@ -442,6 +479,7 @@ internal fun PhoneThread(
                 }
                 val replyId = engine.reply(pending)
                 updateVisible(replyId, phone.message(target, contact.id, replyId))
+                phone.message(target, contact.id, "$replyId-2")?.let { updateVisible(it.id, it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -463,14 +501,21 @@ internal fun PhoneThread(
         }
     }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (messages.isNotEmpty() && (contact.role == ContactRole.LEAD || campaignLinked)) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (messages.isNotEmpty() && (contact.role == ContactRole.LEAD || campaignLinked)) {
                 TextButton(enabled = !requestRunning && !mutationRunning, onClick = {
                     selecting = !selecting; selected = emptySet()
                 }) { Text(if (selecting) "Cancel selection" else "Select texts") }
                 if (selecting) TextButton(enabled = selected.isNotEmpty(), onClick = {
                     reviewing = messages.filter { it.id in selected }; selected = emptySet(); selecting = false
                 }) { Text("Review ${selected.size} selected") }
+            }
+            if (!selecting) {
+                Spacer(Modifier.weight(1f))
+                TextButton(enabled = ready, onClick = {
+                    rule = phone.proactiveSettings.current(target.chatId)
+                    proactiveDialog = true
+                }, modifier = Modifier.testTag("phone_proactive_settings")) { Text("Check-ins") }
             }
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("phone_messages"), reverseLayout = true,
@@ -484,7 +529,7 @@ internal fun PhoneThread(
                         .widthIn(max = maxBubbleWidth)) {
                         Card(
                             onClick = {
-                                if (!selecting) shownMenu = message.id
+                                if (!selecting) openMenu(message)
                                 else if (message.id in selected) selected -= message.id
                                 else if (selected.size < 32) selected += message.id
                             },
@@ -528,8 +573,8 @@ internal fun PhoneThread(
                             },
                             onEdit = { editing = message },
                             onDelete = { deleting = message },
-                            onRegenerate = if (persona) null else ({ send(regenerateId = message.id) }),
-                            onContinue = if (!persona && message.text.length < 3999) ({ send(regenerateId = message.id, continuation = true) }) else null,
+                            onRegenerate = if (persona || !replayAvailable) null else ({ send(regenerateId = message.id) }),
+                            onContinue = if (!persona && replayAvailable && message.text.length < 3999) ({ send(regenerateId = message.id, continuation = true) }) else null,
                             onShowMetadata = if (persona) null else ({ detailsFor = message }),
                             mutationsEnabled = !requestRunning && !mutationRunning && !loadingOlder,
                             onSaveMemory = if (contact.role == ContactRole.LEAD || campaignLinked) ({
@@ -537,7 +582,7 @@ internal fun PhoneThread(
                                 reviewing = listOf(message)
                             }) else null,
                             saveMemoryLabel = "Add to Story",
-                            onInspectContext = if (persona) null else ({ inspection = PhoneTextPreview.History(message.id) })
+                            onInspectContext = if (persona || !replayAvailable) null else ({ inspection = PhoneTextPreview.History(message.id) })
                         )
                     }
                 }
@@ -597,6 +642,39 @@ internal fun PhoneThread(
                 Text("Send")
             }
         }
+    }
+    if (proactiveDialog) {
+        val enabled = rule?.matches(target, contact.id) == true
+        AlertDialog(
+            onDismissRequest = { if (!changingRule) proactiveDialog = false },
+            title = { Text("Proactive texts") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Let ${contact.name} text first in this Story. After four hours of inactivity, Android can run one automatic check-in per day using your Story model, even if Elsewhere is closed. Timing is approximate. Check-ins appear here, not as system notifications.")
+                    if (!enabled && rule != null) Text("Enabling this contact replaces the chat’s current check-in contact.")
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text("Enable for this chat", modifier = Modifier.weight(1f))
+                        Switch(checked = enabled, enabled = !changingRule, onCheckedChange = { next ->
+                            changingRule = true
+                            scope.launch {
+                                try {
+                                    attemptPhone { phone.configureProactive(target, contact.id, next) }
+                                        .onFailure { notice = it.message ?: "Could not change check-ins." }
+                                    rule = phone.proactiveSettings.current(target.chatId)
+                                } finally { changingRule = false }
+                            }
+                        }, modifier = Modifier.testTag("phone_proactive_toggle"))
+                    }
+                    if (enabled) FilledTonalButton(
+                        enabled = !requestRunning && !changingRule && !preparingPhoto &&
+                            messages.lastOrNull()?.speaker != Speaker.PERSONA,
+                        onClick = { proactiveDialog = false; send(initiate = true) },
+                        modifier = Modifier.testTag("phone_proactive_nudge")
+                    ) { Text("Let them text first") }
+                }
+            },
+            confirmButton = { TextButton(enabled = !changingRule, onClick = { proactiveDialog = false }) { Text("Done") } }
+        )
     }
     viewingPhoto?.let { photo ->
         AlertDialog(onDismissRequest = { viewingPhoto = null }, title = { Text("Photo") },

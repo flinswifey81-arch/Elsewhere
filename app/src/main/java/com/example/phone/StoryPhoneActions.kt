@@ -30,6 +30,7 @@ class StoryPhoneActions(
         com.example.domain.repository.AppDataMaintenanceCoordinator.Global
 ) : AutoCloseable {
     private val phone = PhoneStore(context)
+    internal val proactiveSettings = ProactivePhoneSettings(context)
     private val photoBank = CharacterPhotoBank(context.applicationContext)
     private val textIdentity = PhoneTextIdentity(database)
     private val narrativeContext = PhoneNarrativeContext(database)
@@ -52,10 +53,13 @@ class StoryPhoneActions(
         internal val regeneration: PhoneStore.Regeneration? = null,
         internal val textContext: PhoneTextContext = PhoneTextContext(),
         internal val outgoingPhoto: ByteArray? = null,
-        internal val contactName: String? = null
+        internal val contactName: String? = null,
+        internal val initiation: Initiation? = null
     ) {
         internal val portrayal: String get() = textContext.identity.joinToString("\n")
     }
+
+    internal data class Initiation(val rule: ProactivePhoneSettings.Rule, val latest: PhoneMessage?)
 
     class FeedPreview internal constructor(
         internal val target: Target,
@@ -162,6 +166,51 @@ class StoryPhoneActions(
             contactName = state.available.first { it.id == contactId }.name)
     }
 
+    internal suspend fun configureProactive(target: Target, contactId: String, enabled: Boolean) = local {
+        val state = resolve(target)
+        state.thread(contactId)
+        require(contactId in state.currentActors) { "Choose an active character in this Story." }
+        proactiveSettings.configure(target, contactId, enabled)
+    }
+
+    internal suspend fun canRegenerateText(target: Target, contactId: String, id: String): Boolean = local {
+        val state = resolve(target)
+        phone.canRegenerate(state.thread(contactId), state.textChapter(contactId), id)
+    }
+
+    internal suspend fun prepareInitiatedText(
+        target: Target, contactId: String, automatic: Boolean, now: Long = System.currentTimeMillis()
+    ): PendingText? = local {
+        val rule = proactiveSettings.current(target.chatId)?.takeIf { it.matches(target, contactId) } ?: return@local null
+        if (automatic && !rule.due(now, null, null)) return@local null
+        val state = resolve(target)
+        if (contactId !in state.currentActors) return@local null
+        val thread = state.thread(contactId)
+        val ordinal = state.textChapter(contactId)
+        val history = if (phone.existsOnDisk()) phone.history(thread, ordinal, 23) else emptyList()
+        val latest = history.lastOrNull()
+        if (latest?.speaker == Speaker.PERSONA) return@local null // Retry an unfinished Persona send, never replace it.
+        val lastStoryAt = database.chatDao().getChatById(target.chatId)?.updatedAt ?: return@local null
+        val activity = maxOf(lastStoryAt, latest?.timestamp ?: 0L)
+        if (automatic && !rule.due(now, activity, latest?.id)) return@local null
+        val context = assembleTextContext(target, contactId, "check in", historical = false)
+            .copy(bankEntries = emptyList())
+        if (!proactiveSettings.claim(rule, now, activity, latest?.id, automatic)) return@local null
+        val person = state.available.first { it.id == contactId }.name
+        val request = PhoneTextRequest(
+            "Initiate a private text as the chosen contact, not as an answer to a new Persona message. " +
+                "Keep it low-pressure, natural, and in character. Use only known facts; do not claim the Persona said or did anything new. " +
+                "Never reveal that a check-in timer or a nudge caused this text.",
+            history.map { row ->
+                PhoneTextRequest.Turn(if (row.speaker == Speaker.PERSONA) PhoneTextRequest.Role.USER else PhoneTextRequest.Role.ASSISTANT, row.text)
+            } + PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
+                "[APP EVENT, not a Persona message] This contact may send a short check-in of their own. Start the conversation naturally.")
+        )
+        PendingText(target, contactId, "internal-check-in", now, request, state.chapterId,
+            thread, dataCoordinator.captureRevision(), textContext = context, contactName = person,
+            initiation = Initiation(rule, latest))
+    }
+
     private suspend fun prepareExistingReply(
         state: Resolved, target: Target, contactId: String, messageId: String, timestamp: Long, context: PhoneTextContext
     ): PendingText {
@@ -199,7 +248,7 @@ class StoryPhoneActions(
     /** A complete reply updates its exact target or appends once to the current pending text. */
     suspend fun storeContactReply(
         pending: PendingText, replyId: String, text: String, timestamp: Long,
-        details: PhoneGenerationDetails? = null, photoSelection: Int? = null
+        details: PhoneGenerationDetails? = null, photoSelection: Int? = null, secondText: String? = null
     ) = local(pending.revision) {
         val state = resolve(pending.target)
         val thread = state.thread(pending.contactId)
@@ -208,7 +257,17 @@ class StoryPhoneActions(
         }
         val cutoff = state.textChapter(pending.contactId)
         val regeneration = pending.regeneration
-        if (regeneration == null) {
+        val secondId = secondText?.let { "$replyId-2" }
+        val initiated = pending.initiation
+        if (initiated != null) {
+            proactiveSettings.whileEnabled(initiated.rule, pending.timestamp) {
+                register(state, pending.contactId)
+                phone.commitInitiatedContact(thread, initiated.latest, replyId, cutoff, text, timestamp, details,
+                    secondText, secondId)
+                proactiveSettings.recorded(initiated.rule, pending.timestamp, secondId ?: replyId)
+            }
+            ProactivePhoneSettings.arrivals.tryEmit(pending.target to pending.contactId)
+        } else if (regeneration == null) {
             val entry = photoSelection?.let { pending.textContext.bankEntries.getOrNull(it - 1) }
             val copiedPhoto = entry?.let { chosen ->
                 characterBankId(pending.contactId)?.let { photoBank.read(it, chosen.id) }
@@ -218,7 +277,7 @@ class StoryPhoneActions(
                 PhonePhotoContract.PHOTO_ONLY
             }
             phone.commitContactReply(thread, pending.messageId, replyId, cutoff, body, timestamp,
-                pending.request, details, copiedPhoto)
+                pending.request, details, copiedPhoto, secondText, secondId)
         } else {
             phone.commitRegeneration(thread, cutoff, regeneration, text, details)
         }
