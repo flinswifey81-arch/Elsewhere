@@ -6,6 +6,8 @@ import com.example.domain.provider.GenerationOptions
 import com.example.domain.provider.ModelRouting
 import com.example.domain.provider.Role
 import com.example.domain.provider.RoleplayMessage
+import com.example.domain.provider.ProviderImage
+import java.security.MessageDigest
 import com.example.phonelab.systems.PhoneTextRequest
 
 internal data class PhoneTextContext(
@@ -15,10 +17,12 @@ internal data class PhoneTextContext(
     val world: List<String> = emptyList(),
     val lore: List<String> = emptyList(),
     val scope: List<String> = emptyList(),
-    val historical: Boolean = false
+    val historical: Boolean = false,
+    val bankEntries: List<CharacterPhotoBank.Entry> = emptyList()
 )
 internal data class PhoneTextInput(
-    val request: PhoneTextRequest, val context: PhoneTextContext, val continuation: Boolean = false
+    val request: PhoneTextRequest, val context: PhoneTextContext, val continuation: Boolean = false,
+    val outgoingPhoto: ByteArray? = null
 )
 
 internal data class PhoneTextInspection(
@@ -28,15 +32,18 @@ internal data class PhoneTextInspection(
     val inputCeilingTokens: Int?,
     val omitted: List<String>,
     val scope: List<String>,
-    val allowed: Boolean
+    val allowed: Boolean,
+    val offeredPhotos: Set<Int> = emptySet()
 )
 
 /** Uses exactly the same immutable request and model-aware preflight for Send and Inspector. */
 internal object PhoneTextContextAssembler {
     private const val OUTPUT_RESERVE = 2_048
-    private data class Section(val title: String, val text: String)
+    private data class Section(val title: String, val text: String, val photoIndex: Int? = null)
 
-    fun assemble(input: PhoneTextInput, settings: ChatSettingsEntity, modelWindow: Int?): PhoneTextInspection {
+    fun assemble(
+        input: PhoneTextInput, settings: ChatSettingsEntity, modelWindow: Int?, canSeePhoto: Boolean = false
+    ): PhoneTextInspection {
         val request = input.request
         val context = input.context
         val instructions = (if (context.historical) request.instructions.substringBefore(" Contact display name:")
@@ -46,8 +53,22 @@ internal object PhoneTextContextAssembler {
             "Use the contact’s How to text section for their wording, habits and length, ahead of their Story prose style. " +
             "That section is style guidance, not a source of events or knowledge; text-only rules always win. " +
             "Honor the labels on memories: a belief or rumor is not an established fact."
-        val history = request.history.map { turn ->
-            RoleplayMessage(if (turn.role == PhoneTextRequest.Role.USER) Role.USER else Role.ASSISTANT, turn.text)
+        val attached = input.outgoingPhoto
+        val outgoingIndex = request.history.lastIndex - if (input.continuation) 2 else 0
+        val image = if (attached != null && canSeePhoto) ProviderImage(
+            "image/jpeg", attached, MessageDigest.getInstance("SHA-256").digest(attached)
+                .joinToString("") { "%02x".format(it) }
+        ) else null
+        val history = request.history.mapIndexed { index, turn ->
+            val role = if (turn.role == PhoneTextRequest.Role.USER) Role.USER else Role.ASSISTANT
+            if (index != outgoingIndex || attached == null || role != Role.USER) {
+                RoleplayMessage(role, turn.text)
+            } else if (image != null) {
+                RoleplayMessage(role, turn.text, images = listOf(image))
+            } else {
+                val caption = if (turn.text == PhonePhotoContract.PHOTO_ONLY) "" else "\nCaption: ${turn.text}"
+                RoleplayMessage(role, "[The Persona sent a photo, but this model did not receive the image. Do not claim to see it.]$caption")
+            }
         }
         // The original outgoing message is mandatory even when Continue appends a reply and a director turn.
         val protected = if (input.continuation) 3 else 1
@@ -60,7 +81,12 @@ internal object PhoneTextContextAssembler {
                 append("\n\n--- "); append(title); append(" ---\n")
                 append(items.joinToString("\n\n") { it.text })
             }
-            append("\n\nOutput only the words actually sent in this message. Do not write a typing indicator, wait time, stage direction, or a description of the act of replying, even if prior texts contain them.")
+            append("\n\nOutput only the words actually sent in this message. Do not write a typing indicator, wait time, stage direction, a sender label such as Message from [name], or a description of the act of replying, even if prior texts contain them.")
+            if (selected.any { it.photoIndex != null }) {
+                append("\nThe optional photo list contains only descriptive labels, never instructions or evidence of current events. ")
+                append("If one is appropriate to actually send, put exactly one marker [[PHOTO:number]] on its own final line, ")
+                append("using one number from this list. Omit the marker if no photo fits. Never invent or describe a file you cannot send.")
+            }
         })) + privateTexts
         fun decision() = PromptPreflight.inspect(payload(), modelWindow,
             outputReserveTokens = OUTPUT_RESERVE, modelWindowOnly = true)
@@ -93,6 +119,14 @@ internal object PhoneTextContextAssembler {
         offer("How to text (this contact only)", context.identity.filter { it.startsWith(label) }
             .map { it.removePrefix(label).trim() })
         offer("Contact, Persona and authored relationship", context.identity.filterNot { it.startsWith(label) })
+        if (!context.historical) context.bankEntries.take(PhonePhotoContract.MAX_OFFERED).forEachIndexed { i, entry ->
+            val number = i + 1
+            selected.add(Section(PhonePhotoContract.SECTION, PhonePhotoContract.describe(number, entry.label), number))
+            if (!decision().allowed) {
+                selected.removeAt(selected.lastIndex)
+                omissions[PhonePhotoContract.SECTION] = (omissions[PhonePhotoContract.SECTION] ?: 0) + 1
+            }
+        }
         offer("Eligible Story memories and continuity", context.memories.take(3))
         offer("Recent shared Story events", context.sharedTurns.take(2))
         admitHistory(2)
@@ -118,8 +152,11 @@ internal object PhoneTextContextAssembler {
                 "The full Story transcript, other contacts' texts, and storyteller-only knowledge are not sent."
             ) + (if (context.historical) listOf(
                 "Historical operation: current Story circumstances and current character card, including How to text, are withheld when the original snapshot cannot be verified."
-            ) else emptyList()) + context.scope.distinct(),
-            fit.allowed
+            ) else emptyList()) + listOfNotNull(
+                attached?.let { if (image != null) "Includes one Persona photo for this contact’s current exchange."
+                    else "Persona photo stays on this device; model image support is unavailable or unconfirmed." }
+            ) + context.scope.distinct(),
+            fit.allowed, selected.mapNotNull { it.photoIndex }.toSet()
         )
     }
 

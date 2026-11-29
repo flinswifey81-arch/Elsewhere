@@ -1,6 +1,8 @@
 package com.example.phonelab.systems
 
 import android.content.Context
+import android.util.Base64
+import org.json.JSONObject
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.*
 import org.junit.Test
@@ -150,6 +152,7 @@ class PhoneStoreIntegrationTest {
             phone.savePersonaText(lead, "out-1", 1, "Is there room?", 1)
             phone.saveContactReply(lead, "reply-1", 1, "Yes.", 2)
             // Recreate the old installed schema, not an empty DB or destructive fallback.
+            phone.writableDatabase.execSQL("DROP TABLE phone_photo")
             phone.writableDatabase.execSQL("DROP TABLE phone_generation")
             phone.writableDatabase.version = 1
         }
@@ -180,4 +183,89 @@ class PhoneStoreIntegrationTest {
             assertNull(phone.generationDetails(lead, 1, "reply-1"))
         }
     }
+    @Test fun shippedPhotosStayWithExactMessagesAndOnlyTheVisibleChapter() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val thread = ThreadKey(PhoneScope("photo-world", "photo-campaign", "photo-persona"), "photo-contact")
+        val other = thread.copy(contactId = "other-contact")
+        val alternate = thread.copy(scope = thread.scope.copy(campaignId = "alternate"))
+        val first = Base64.decode(PHOTO_A, Base64.NO_WRAP)
+        val second = Base64.decode(PHOTO_B, Base64.NO_WRAP)
+        PhoneStore(context).use { phone ->
+            for (key in listOf(thread, other, alternate)) phone.registerContact(key, ContactRole.LEAD, "Same name")
+            val supplied = first.copyOf()
+            phone.savePersonaText(thread, "out", 2, "  ", 10, supplied)
+            supplied.fill(0)
+            assertNull(phone.readPhoto(thread, 1, "out"))
+            assertNull(phone.readPhoto(other, 2, "out"))
+            assertNull(phone.readPhoto(alternate, 2, "out"))
+            assertArrayEquals(first, phone.readPhoto(thread, 2, "out"))
+            assertEquals(PhoneStore.PHOTO_ONLY_TEXT, phone.historyPage(thread, 2, 1).messages.single().text)
+            assertTrue(phone.history(thread, 2, 1).single().hasPhoto)
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.savePersonaText(thread, "out", 2, " ", 10, second)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.commitContactReply(thread, "absent", "bad", 2, "Wrong source", 12, photo = second)
+            }
+            assertNull(phone.visibleMessage(thread, 2, "bad"))
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.savePersonaText(thread, "bad-file", 2, "Unsupported", 12, ByteArray(100))
+            }
+            assertNull(phone.visibleMessage(thread, 2, "bad-file"))
+            phone.commitContactReply(thread, "out", "in", 2, "Here.", 11, photo = second)
+        }
+        PhoneStore(context).use { phone ->
+            assertArrayEquals(second, phone.readPhoto(thread, 2, "in"))
+            val continuation = phone.prepareRegeneration(thread, 2, "in", continuation = true)
+            phone.commitRegeneration(thread, 2, continuation, "There's the door.")
+            assertArrayEquals(second, phone.readPhoto(thread, 2, "in"))
+            val regenerate = phone.prepareRegeneration(thread, 2, "in")
+            phone.commitRegeneration(thread, 2, regenerate, "A different answer.")
+            assertFalse(phone.visibleMessage(thread, 2, "in")!!.hasPhoto)
+            assertNull(phone.readPhoto(thread, 2, "in"))
+            phone.deleteMessage(thread, 2, phone.visibleMessage(thread, 2, "out")!!)
+            assertNull(phone.readPhoto(thread, 2, "out"))
+        }
+    }
+
+    @Test fun v2UpgradeAndLogicalPhotoArchivesRoundTripAndRejectUnrelatedRows() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val thread = ThreadKey(PhoneScope("photo-v2", "camera", "lens"), "contact")
+        val photo = Base64.decode(PHOTO_A, Base64.NO_WRAP)
+        PhoneStore(context).use { phone ->
+            phone.registerContact(thread, ContactRole.LEAD, "Camera")
+            phone.savePersonaText(thread, "legacy", 1, "Existing V2 text", 1)
+            phone.writableDatabase.execSQL("DROP TABLE phone_photo")
+            phone.writableDatabase.version = 2
+        }
+        PhoneStore(context).use { phone ->
+            assertEquals("Existing V2 text", phone.history(thread, 1, 1).single().text)
+            assertFalse(phone.history(thread, 1, 1).single().hasPhoto)
+            phone.savePersonaText(thread, "photo", 2, "New V3 text", 2, photo)
+            val exported = phone.exportBackupRows { it == thread }
+            assertEquals(1, exported.getJSONArray("phone_photo").length())
+            phone.validateBackupRows(exported) { it == thread }
+            val wrong = JSONObject(exported.toString())
+            wrong.getJSONArray("phone_photo").getJSONObject(0).put("contact", "other-contact")
+            assertThrows(IllegalArgumentException::class.java) { phone.validateBackupRows(wrong) { true } }
+            val legacy = JSONObject(exported.toString()).apply { remove("phone_photo") }
+            phone.replaceBackupRows(legacy) { it == thread }
+            assertNull(phone.readPhoto(thread, 2, "photo"))
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.importWorldRows(JSONObject(exported.toString()), emptySet())
+            }
+            phone.replaceBackupRows(exported) { it == thread }
+            assertArrayEquals(photo, phone.readPhoto(thread, 2, "photo"))
+            val mismatched = JSONObject(exported.toString())
+            mismatched.getJSONArray("phone_photo").getJSONObject(0).put("message", "unknown")
+            assertThrows(IllegalArgumentException::class.java) { phone.replaceBackupRows(mismatched) { true } }
+            assertArrayEquals(photo, phone.readPhoto(thread, 2, "photo"))
+        }
+    }
+
+    private companion object {
+        const val PHOTO_A = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/APJ6/9k="
+        const val PHOTO_B = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AOPr/9k="
+    }
+
 }

@@ -30,6 +30,7 @@ class StoryPhoneActions(
         com.example.domain.repository.AppDataMaintenanceCoordinator.Global
 ) : AutoCloseable {
     private val phone = PhoneStore(context)
+    private val photoBank = CharacterPhotoBank(context.applicationContext)
     private val textIdentity = PhoneTextIdentity(database)
     private val narrativeContext = PhoneNarrativeContext(database)
     private val pulseDirectory = context.noBackupFilesDir.toPath().resolve("phone-pulse")
@@ -49,7 +50,9 @@ class StoryPhoneActions(
         val request: PhoneTextRequest, internal val binding: String,
         internal val thread: ThreadKey, internal val revision: AppDataRevision,
         internal val regeneration: PhoneStore.Regeneration? = null,
-        internal val textContext: PhoneTextContext = PhoneTextContext()
+        internal val textContext: PhoneTextContext = PhoneTextContext(),
+        internal val outgoingPhoto: ByteArray? = null,
+        internal val contactName: String? = null
     ) {
         internal val portrayal: String get() = textContext.identity.joinToString("\n")
     }
@@ -97,12 +100,19 @@ class StoryPhoneActions(
         phone.visibleMessage(state.thread(contactId), state.textChapter(contactId), messageId)
     }
 
-    /** Persists the outgoing text and prepares one contained request, but does not send it. */
-    suspend fun prepareText(target: Target, contactId: String, messageId: String, text: String, timestamp: Long): PendingText = local {
-        val state=resolve(target)
-        val thread=register(state,contactId)
+    suspend fun messagePhoto(target: Target, contactId: String, messageId: String): ByteArray? = local {
+        val state = resolve(target)
+        phone.readPhoto(state.thread(contactId), state.textChapter(contactId), messageId)
+    }
+
+    /** Persists the exact outgoing message and its picked attachment, but does not invoke a model. */
+    suspend fun prepareText(
+        target: Target, contactId: String, messageId: String, text: String, timestamp: Long, photo: ByteArray? = null
+    ): PendingText = local {
+        val state = resolve(target)
+        val thread = register(state, contactId)
         val context = assembleTextContext(target, contactId, text, historical = false)
-        phone.savePersonaText(thread,messageId,state.textChapter(contactId),text,timestamp)
+        phone.savePersonaText(thread, messageId, state.textChapter(contactId), text, timestamp, photo)
         prepareExistingReply(state, target, contactId, messageId, timestamp, context)
     }
 
@@ -117,12 +127,15 @@ class StoryPhoneActions(
             assembleTextContext(target, contactId, current.text, historical = true))
     }
 
-    internal suspend fun previewText(target: Target, contactId: String, draft: String): PhoneTextInput = local {
+    internal suspend fun previewText(
+        target: Target, contactId: String, draft: String, photo: ByteArray? = null
+    ): PhoneTextInput = local {
         val state = resolve(target)
         val thread = state.thread(contactId)
         val displayName = state.available.first { it.id == contactId }.name
-        PhoneTextInput(phone.previewReply(thread, state.textChapter(contactId), displayName, draft),
-            assembleTextContext(target, contactId, draft, historical = false))
+        val storedBody = draft.takeUnless { it.isBlank() && photo != null } ?: PhonePhotoContract.PHOTO_ONLY
+        PhoneTextInput(phone.previewReply(thread, state.textChapter(contactId), displayName, storedBody),
+            assembleTextContext(target, contactId, draft, historical = false), outgoingPhoto = photo)
     }
 
     suspend fun editText(target: Target, contactId: String, expectedMessage: PhoneMessage, text: String) = local {
@@ -144,7 +157,9 @@ class StoryPhoneActions(
         val source = regeneration.originalPersonaText
         PendingText(target, contactId, source.id, source.timestamp, regeneration.request, state.chapterId,
             thread, dataCoordinator.captureRevision(), regeneration,
-            assembleTextContext(target, contactId, source.text, historical = true))
+            assembleTextContext(target, contactId, source.text, historical = true),
+            outgoingPhoto = phone.readPhoto(thread, state.textChapter(contactId), source.id),
+            contactName = state.available.first { it.id == contactId }.name)
     }
 
     private suspend fun prepareExistingReply(
@@ -154,7 +169,9 @@ class StoryPhoneActions(
         return PendingText(target, contactId, messageId, timestamp,
             phone.prepareReply(thread, state.textChapter(contactId), messageId),
             state.chapterId, thread, dataCoordinator.captureRevision(),
-            textContext = context)
+            textContext = context,
+            outgoingPhoto = phone.readPhoto(thread, state.textChapter(contactId), messageId),
+            contactName = state.available.first { it.id == contactId }.name)
     }
 
     private suspend fun assembleTextContext(
@@ -162,9 +179,15 @@ class StoryPhoneActions(
     ): PhoneTextContext {
         val eligible = narrativeContext.retrieve(target.chatId, target.personaId, contactId, outgoing, historical)
         val identity = textIdentity.forContact(target.chatId, target.personaId, contactId, historical)
+        val bankEntries = if (historical) emptyList() else characterBankId(contactId)?.let { character ->
+            photoBank.entries(character).take(PhonePhotoContract.MAX_OFFERED)
+        }.orEmpty()
         return PhoneTextContext(identity, eligible.sharedTurns, eligible.memories,
-            eligible.world, eligible.lore, eligible.scope, historical)
+            eligible.world, eligible.lore, eligible.scope, historical, bankEntries)
     }
+
+    private fun characterBankId(contactId: String): String? =
+        contactId.takeIf { it.startsWith("character:") }?.substringAfter(':')?.takeIf(String::isNotBlank)
 
     suspend fun textGenerationDetails(
         target: Target, contactId: String, replyId: String
@@ -176,7 +199,7 @@ class StoryPhoneActions(
     /** A complete reply updates its exact target or appends once to the current pending text. */
     suspend fun storeContactReply(
         pending: PendingText, replyId: String, text: String, timestamp: Long,
-        details: PhoneGenerationDetails? = null
+        details: PhoneGenerationDetails? = null, photoSelection: Int? = null
     ) = local(pending.revision) {
         val state = resolve(pending.target)
         val thread = state.thread(pending.contactId)
@@ -186,7 +209,16 @@ class StoryPhoneActions(
         val cutoff = state.textChapter(pending.contactId)
         val regeneration = pending.regeneration
         if (regeneration == null) {
-            phone.commitContactReply(thread, pending.messageId, replyId, cutoff, text, timestamp, pending.request, details)
+            val entry = photoSelection?.let { pending.textContext.bankEntries.getOrNull(it - 1) }
+            val copiedPhoto = entry?.let { chosen ->
+                characterBankId(pending.contactId)?.let { photoBank.read(it, chosen.id) }
+            }
+            val body = text.ifBlank {
+                require(copiedPhoto != null) { "No complete text or available photo came back. Tap Retry reply." }
+                PhonePhotoContract.PHOTO_ONLY
+            }
+            phone.commitContactReply(thread, pending.messageId, replyId, cutoff, body, timestamp,
+                pending.request, details, copiedPhoto)
         } else {
             phone.commitRegeneration(thread, cutoff, regeneration, text, details)
         }

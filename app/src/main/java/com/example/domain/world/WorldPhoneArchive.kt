@@ -16,11 +16,12 @@ import org.json.JSONObject
 internal object WorldPhoneArchive {
     const val PATH = "assets/phone/history.json"
     private val identityFields = setOf("world", "campaign", "persona", "contact")
-    private val rowTables = listOf("phone_contact", "phone_text", "phone_carry", "phone_source", "phone_generation")
+    private val rowTables = listOf("phone_contact", "phone_text", "phone_carry", "phone_source", "phone_generation", "phone_photo")
 
     fun capture(context: Context, state: WorldArchiveStateV1): String? {
         val scope = Scopes(state)
         val rows = PhoneStore(context).use { it.exportBackupRows { thread -> scope.accepts(thread) } }
+        filterPhotos(rows, scope, strict = false)
         val pulse = JSONObject()
         scope.pulseWorlds.forEach { (oldWorld, oldCampaigns) ->
             val saved = pulseFile(context, oldWorld)
@@ -51,6 +52,7 @@ internal object WorldPhoneArchive {
         val scopes = Scopes(source)
         val oldRows = payload.getJSONObject("rows")
         PhoneStore(context).use { it.validateBackupRows(oldRows) { key -> scopes.accepts(key) } }
+        filterPhotos(oldRows, scopes, strict = true)
         val remappedScopes = Scopes(target)
         val remapped = JSONObject()
         val keys = linkedSetOf<ThreadKey>()
@@ -59,7 +61,7 @@ internal object WorldPhoneArchive {
                 key.scope.personaId, key.contactId, old).joinToString("\u0000").toByteArray()
         ).toString()
         for (table in rowTables) {
-            val list = oldRows.getJSONArray(table)
+            val list = if (table == "phone_photo" && !oldRows.has(table)) JSONArray() else oldRows.getJSONArray(table)
             val result = JSONArray()
             for (i in 0 until list.length()) {
                 val row = JSONObject(list.getJSONObject(i).toString())
@@ -71,7 +73,7 @@ internal object WorldPhoneArchive {
                 val idFields = when (table) {
                     "phone_text", "phone_carry" -> listOf("id")
                     "phone_source" -> listOf("carry", "message")
-                    "phone_generation" -> listOf("message")
+                    "phone_generation", "phone_photo" -> listOf("message")
                     else -> emptyList()
                 }
                 idFields.forEach { id -> row.put(id, newTextId(sourceKey, row.getString(id))) }
@@ -81,6 +83,7 @@ internal object WorldPhoneArchive {
             remapped.put(table, result)
         }
         PhoneStore(context).use { it.validateBackupRows(remapped) { key -> remappedScopes.accepts(key) } }
+        filterPhotos(remapped, remappedScopes, strict = true)
         val personaMap = source.personas.associate { it.personaId to plan.get(WorldArchiveIdKind.PERSONA, it.personaId) }
         val archivedPulse = payload.getJSONObject("pulse")
         val pulse = archivedPulse.keys().asSequence().associate { oldScope ->
@@ -93,6 +96,27 @@ internal object WorldPhoneArchive {
             newScope to projectPulse(archivedPulse.get(oldScope) as String, newCampaigns, personaMap, strictScope = true)
         }
         return Projection(remapped, keys, pulse)
+    }
+
+    /** A matching contact alone does not admit pictures sent in an unselected/deleted chapter. */
+    private fun filterPhotos(rows: JSONObject, scopes: Scopes, strict: Boolean) {
+        val serialized = rows.optJSONArray("phone_photo") ?: return // Legacy photo-less World archive.
+        if (serialized.length() == 0) return
+        val texts = rows.getJSONArray("phone_text")
+        val chapters = (0 until texts.length()).associate { index ->
+            val row = texts.getJSONObject(index)
+            (keyFrom(row) to row.getString("id")) to row.getInt("chapter")
+        }
+        val filtered = JSONArray()
+        repeat(serialized.length()) { index ->
+            val row = serialized.getJSONObject(index)
+            val thread = keyFrom(row)
+            val chapter = chapters[thread to row.getString("message")]
+            val allowed = chapter != null && scopes.acceptsPhotoChapter(thread, chapter)
+            if (strict) require(allowed) { "Phone photo belongs to an unselected Story chapter." }
+            if (allowed) filtered.put(row)
+        }
+        rows.put("phone_photo", filtered)
     }
 
     fun rowKeys(rows: JSONObject): Set<ThreadKey> {
@@ -134,6 +158,16 @@ internal object WorldPhoneArchive {
             return relevant.any { chat -> scope.personaId in memberIds[chat].orEmpty() &&
                 (key.contactId in characterIds[chat].orEmpty() || key.contactId in npcIds[chat].orEmpty() ||
                     key.contactId in authored[chat].orEmpty()) }
+        }
+
+        fun acceptsPhotoChapter(key: ThreadKey, ordinal: Int): Boolean {
+            if (!accepts(key)) return false
+            val scope = key.scope
+            if (scope.worldId == scope.campaignId && scope.worldId in localChats) return ordinal == 1
+            return state.campaignChapters.any { chapter ->
+                chapter.campaignId == scope.campaignId && chapter.ordinal == ordinal.toLong() &&
+                    scope.personaId in memberIds[chapter.chatId].orEmpty()
+            }
         }
 
         fun newWorldScope(old: String, plan: WorldArchiveIdRemapPlan): String =

@@ -135,12 +135,22 @@ class WorldArchiveTransferCoordinatorTest {
         val hidden = com.example.phone.StoryPhoneActions.Target(siblingChat, player)
         val contactId = "character:$contact"
         val password = "a secure world password"
+        val jpeg = android.util.Base64.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/APJ6/9k=", android.util.Base64.NO_WRAP)
+        val hiddenJpeg = android.util.Base64.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AOPr/9k=", android.util.Base64.NO_WRAP)
+        val sourceKey = com.example.phonelab.systems.ThreadKey(
+            com.example.phonelab.systems.PhoneScope(sourceWorldId, selected.campaignId, player), contactId)
+        val hiddenKey = com.example.phonelab.systems.ThreadKey(
+            com.example.phonelab.systems.PhoneScope(sibling, otherCampaign.campaignId, player), contactId)
         com.example.phone.StoryPhoneActions(database, context, coordinator).use { phone ->
-            val pending = phone.prepareText(chosen, contactId, "out", "Selected private text.", 100)
-            phone.storeContactReply(pending, "reply", "Selected reply.", 101,
-                com.example.phonelab.systems.PhoneGenerationDetails(provider = "Fixture", promptTokens = 17))
+            phone.prepareText(chosen, contactId, "out", "Selected private text.", 100)
+            com.example.phonelab.systems.PhoneStore(context).use {
+                it.commitContactReply(sourceKey, "out", "reply", 1, "Selected reply.", 101,
+                    details = com.example.phonelab.systems.PhoneGenerationDetails(provider = "Fixture", promptTokens = 17),
+                    photo = jpeg)
+                it.registerContact(hiddenKey, com.example.phonelab.systems.ContactRole.LEAD, "Lead")
+                it.savePersonaText(hiddenKey, "out", 1, "Do not export this text.", 100, photo = hiddenJpeg)
+            }
             phone.addTextToStory(chosen, contactId, "reply", "Reviewed appointment.")
-            phone.prepareText(hidden, contactId, "out", "Do not export this text.", 100)
 
             val template = phone.createDefaultFeed(chosen)
             phone.postAsPersona(chosen, template, "timeline", "Selected Pulse post.", false)
@@ -160,6 +170,7 @@ class WorldArchiveTransferCoordinatorTest {
             WorldArchiveEncryptedIO(context.cacheDir).inspectEncrypted(archive.inputStream(), password.toCharArray()).use { verified ->
                 val text = verified.assetFiles.getValue(WorldPhoneArchive.PATH).readText()
                 assertFalse(text.contains("Do not export"))
+                assertFalse(text.contains(android.util.Base64.encodeToString(hiddenJpeg, android.util.Base64.NO_WRAP)))
                 val namespace = "offline-phone-failure-$sessionId"
                 val ids = verified.planNewWorldImport(namespace)
                 val failed = runCatching {
@@ -193,6 +204,14 @@ class WorldArchiveTransferCoordinatorTest {
                 val texts = phone.messages(target, newContact)
                 assertEquals(listOf("Selected private text.", "Selected reply."), texts.map { it.text })
                 assertNotEquals("reply", texts.last().id)
+                assertTrue(texts.last().hasPhoto)
+                val newKey = com.example.phonelab.systems.ThreadKey(
+                    com.example.phonelab.systems.PhoneScope(result.worldId, newCampaign.campaignId, newPersona), newContact)
+                com.example.phonelab.systems.PhoneStore(context).use {
+                    assertArrayEquals(jpeg, it.readPhoto(newKey, 1, texts.last().id))
+                    assertArrayEquals(jpeg, it.readPhoto(sourceKey, 1, "reply"))
+                    assertNull(it.readPhoto(newKey, 1, "reply"))
+                }
                 assertEquals(17, phone.textGenerationDetails(target, newContact, texts.last().id)?.promptTokens)
                 assertEquals(listOf("Reviewed appointment."), phone.sceneContext(target, newContact).participantMemory)
                 val pulse = phone.feed(target).single().channels.single().posts.single()

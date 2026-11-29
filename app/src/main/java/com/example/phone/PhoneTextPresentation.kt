@@ -14,12 +14,18 @@ internal object PhoneTextPresentation {
     )
     private val decoratedStatus = Regex("""(?i)^[ \t]*(?:typing|is typing)[.!… \t]*\r?\n""")
 
-    fun outgoingFromModel(raw: String): String {
+    fun outgoingFromModel(raw: String, contactName: String? = null): String {
+        val name = contactName?.trim()?.takeIf { it.isNotEmpty() }?.let(Regex::escape)
+        val authorLine = name?.let {
+            Regex("""(?i)^(?:#{1,6}[ \t]+)?(?:[*_]{1,2})?(?:message|text|reply) from $it(?:[*_]{1,2})?(?::(?:[*_]{1,2})?\s*|[ \t]*\r?\n+|$)""")
+        }
         var text = raw.trim()
         repeat(8) {
             val cue = wrappedHead.find(text)
             val words = cue?.groupValues?.drop(1)?.firstOrNull { it.isNotEmpty() }?.trim().orEmpty()
+            val label = authorLine?.find(text)
             text = when {
+                label != null -> text.substring(label.range.last + 1).trimStart()
                 cue != null && (typing.matches(words) || waiting.containsMatchIn(words) || stage.containsMatchIn(words)) ->
                     text.substring(cue.range.last + 1).trimStart()
                 decoratedStatus.containsMatchIn(text) -> text.replaceFirst(decoratedStatus, "").trimStart()

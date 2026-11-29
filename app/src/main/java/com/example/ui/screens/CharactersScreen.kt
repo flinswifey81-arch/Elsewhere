@@ -20,6 +20,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.model.CharacterEntity
 import com.example.data.model.ManualCharacterFields
+import com.example.phone.CharacterPhotoBankPage
 import com.example.domain.repository.CharacterRepository
 import com.example.domain.repository.ProfileImageKind
 import com.example.domain.repository.ProfileImageRepository
@@ -400,6 +401,11 @@ private fun ManualCharacterEditor(
     modifier: Modifier = Modifier
 ) {
     var fields by remember(initialFields) { mutableStateOf(initialFields) }
+    var showPhotoBank by rememberSaveable(profileId) { mutableStateOf(false) }
+    if (showPhotoBank && profileId != null) {
+        CharacterPhotoBankPage(profileId, fields.name.ifBlank { "Character" }, onClose = { showPhotoBank = false })
+        return
+    }
 
     Scaffold(
         topBar = {
@@ -438,6 +444,14 @@ private fun ManualCharacterEditor(
                     displayName = fields.name.ifBlank { "Character" },
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+            if (profileId != null && com.example.BuildConfig.BUILD_TYPE == "phoneIntegration") {
+                item {
+                    OutlinedButton(onClick = { showPhotoBank = true },
+                        modifier = Modifier.fillMaxWidth().testTag("open_character_photo_bank")) {
+                        Text("Photo Bank")
+                    }
+                }
             }
             item { EditorSectionTitle("Identity & Opening") }
             item {

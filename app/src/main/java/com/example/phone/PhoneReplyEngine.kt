@@ -15,8 +15,9 @@ internal class PhoneReplyEngine(
     private val provider: ModelProvider,
     private val phone: StoryPhoneActions
 ) {
-    suspend fun inspectDraft(target: StoryPhoneActions.Target, contactId: String, text: String): PhoneTextInspection =
-        inspect(target, phone.previewText(target, contactId, text))
+    suspend fun inspectDraft(
+        target: StoryPhoneActions.Target, contactId: String, text: String, photo: ByteArray? = null
+    ): PhoneTextInspection = inspect(target, phone.previewText(target, contactId, text, photo))
 
     suspend fun inspectRetry(target: StoryPhoneActions.Target, contactId: String, pendingId: String): PhoneTextInspection =
         inspectPending(phone.retryText(target, contactId, pendingId))
@@ -26,7 +27,8 @@ internal class PhoneReplyEngine(
     ): PhoneTextInspection = inspectPending(phone.prepareRegeneration(target, contactId, replyId, continuation))
 
     private suspend fun inspectPending(pending: StoryPhoneActions.PendingText): PhoneTextInspection =
-        inspect(pending.target, PhoneTextInput(pending.request, pending.textContext, pending.regeneration?.continuation == true))
+        inspect(pending.target, PhoneTextInput(pending.request, pending.textContext,
+            pending.regeneration?.continuation == true, pending.outgoingPhoto))
 
     private suspend fun inspect(target: StoryPhoneActions.Target, input: PhoneTextInput): PhoneTextInspection {
         val settings = requireNotNull(chats.getEffectiveChatSettings(target.chatId)) {
@@ -35,8 +37,9 @@ internal class PhoneReplyEngine(
         require(settings.providerRoutingMode != ProviderRoutingMode.LOCK || !settings.providerEndpoint.isNullOrBlank()) {
             "Choose a provider endpoint in Story settings before retrying."
         }
-        return PhoneTextContextAssembler.assemble(input, settings,
-            provider.cachedContextLength(settings.selectedModelId ?: "openrouter/auto"))
+        val model = settings.selectedModelId ?: "openrouter/auto"
+        val canSeePhoto = input.outgoingPhoto != null && provider.supportsImageInput(model) == true
+        return PhoneTextContextAssembler.assemble(input, settings, provider.cachedContextLength(model), canSeePhoto)
     }
 
     suspend fun reply(pending: StoryPhoneActions.PendingText): String {
@@ -81,18 +84,18 @@ internal class PhoneReplyEngine(
                 is StreamEvent.Metadata -> mergeMetadata(it.metadata)
             }
         }
-        val text = PhoneTextPresentation.outgoingFromModel(out.toString())
+        val result = PhonePhotoContract.parse(out.toString(), assembled.offeredPhotos, pending.contactName)
         val metadata = latestMetadata
         val finishReason = metadata?.finishReason
         check(finishReason !in setOf("length", "max_tokens")) {
             "The Story engine ran out of room before finishing this text. Try a shorter text or another Story engine, then tap Retry reply."
         }
         check(finishReason != "content_filter") { "The Story engine filtered this reply. Edit your next text or choose another Story engine." }
-        check(ended && text.isNotBlank()) {
+        check(ended && (result.text.isNotBlank() || result.selection != null)) {
             "No complete text came back. Tap Retry reply, or choose another Story engine in Story settings."
         }
         val replyId = pending.regeneration?.previousReply?.id ?: UUID.randomUUID().toString()
-        phone.storeContactReply(pending, replyId, text, System.currentTimeMillis(),
+        phone.storeContactReply(pending, replyId, result.text, System.currentTimeMillis(),
             PhoneGenerationDetails(
                 requestedModel = options.modelId,
                 resolvedModel = metadata?.resolvedModelId,
@@ -105,7 +108,7 @@ internal class PhoneReplyEngine(
                 reportedCost = metadata?.reportedCost,
                 finishReason = finishReason,
                 durationMs = metadata?.generationTimeMs ?: (SystemClock.elapsedRealtime() - started)
-            )
+            ), photoSelection = result.selection
         )
         return replyId
     }

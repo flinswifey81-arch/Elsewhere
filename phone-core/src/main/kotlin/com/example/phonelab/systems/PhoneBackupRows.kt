@@ -3,12 +3,16 @@ package com.example.phonelab.systems
 import android.content.ContentValues
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** Logical row transport. Never execute SQL or open any database supplied by a backup. */
 internal object PhoneBackupRows {
     private const val MAX_ROWS = 100_000
+    private const val MAX_PHOTO_TRANSPORT_BYTES = 20 * 1024 * 1024
+    private const val MAX_ENCODED_PHOTO = (PhoneSentPhoto.MAX_BYTES + 2) / 3 * 4
+    private const val PHOTO_TABLE = "phone_photo"
     private const val KEYS = "world campaign persona contact"
     private const val ORDER = "world,campaign,persona,contact"
     private data class Table(val name: String, val columns: List<String>, val order: String)
@@ -19,7 +23,8 @@ internal object PhoneBackupRows {
         table("phone_text", "seq id chapter speaker body stamp", "seq"),
         table("phone_carry", "id dest body chapter", "rowid"),
         table("phone_source", "carry message position"),
-        table("phone_generation", "message requested resolved provider prompt completion total reasoning cached cost finish duration")
+        table("phone_generation", "message requested resolved provider prompt completion total reasoning cached cost finish duration"),
+        table(PHOTO_TABLE, "message jpeg")
     )
     private val intFields = setOf("seq", "chapter", "stamp", "position", "prompt", "completion", "total", "reasoning", "cached", "duration")
     private val optional = setOf("requested", "resolved", "provider", "prompt", "completion", "total", "reasoning", "cached", "cost", "finish", "duration")
@@ -29,6 +34,7 @@ internal object PhoneBackupRows {
     fun read(db: SQLiteDatabase, include: (ThreadKey) -> Boolean): JSONObject {
         val result = JSONObject()
         var count = 0
+        var photoBytes = 0
         tables.forEach { table ->
             val items = JSONArray()
             db.query(table.name, table.columns.toTypedArray(), null, null, null, null, table.order).use { cursor ->
@@ -42,6 +48,13 @@ internal object PhoneBackupRows {
                         Cursor.FIELD_TYPE_INTEGER -> cursor.getLong(i)
                         Cursor.FIELD_TYPE_FLOAT -> cursor.getDouble(i)
                         Cursor.FIELD_TYPE_STRING -> cursor.getString(i)
+                        Cursor.FIELD_TYPE_BLOB -> {
+                            require(table.name == PHOTO_TABLE && name == "jpeg")
+                            val bytes = cursor.getBlob(i)
+                            photoBytes += bytes.size
+                            require(photoBytes <= MAX_PHOTO_TRANSPORT_BYTES) { "Phone photos exceed the archive size limit." }
+                            Base64.encodeToString(bytes, Base64.NO_WRAP)
+                        }
                         else -> error("Unexpected Phone backup value.")
                     }) }
                     items.put(item)
@@ -60,9 +73,13 @@ internal object PhoneBackupRows {
     fun insert(
         db: SQLiteDatabase, state: JSONObject, allowed: (ThreadKey) -> Boolean, preserveSqliteSequence: Boolean
     ) {
-        require(state.keys().asSequence().toSet() == tables.map { it.name }.toSet()) { "Unknown Phone backup data." }
+        val savedTables = state.keys().asSequence().toSet()
+        val currentTables = tables.map { it.name }.toSet()
+        require(savedTables == currentTables || savedTables == currentTables - PHOTO_TABLE) { "Unknown Phone backup data." }
         var count = 0
+        var photoBytes = 0
         tables.forEach { table ->
+            if (table.name == PHOTO_TABLE && !state.has(PHOTO_TABLE)) return@forEach // Older text-only archives.
             val items = state.getJSONArray(table.name)
             repeat(items.length()) { i ->
                 require(++count <= MAX_ROWS) { "Phone backup has too many saved records." }
@@ -90,6 +107,15 @@ internal object PhoneBackupRows {
                             }) { "Invalid Phone number." }
                             if (field != "seq" || preserveSqliteSequence) values.put(field, n)
                         }
+                        field == "jpeg" -> {
+                            val encoded = row.typedString(field)
+                            require(encoded.length in 1..MAX_ENCODED_PHOTO) { "Invalid Phone photo encoding." }
+                            val bytes = PhoneSentPhoto.copyValidated(Base64.decode(encoded, Base64.NO_WRAP))
+                            require(Base64.encodeToString(bytes, Base64.NO_WRAP) == encoded) { "Invalid Phone photo encoding." }
+                            photoBytes += bytes.size
+                            require(photoBytes <= MAX_PHOTO_TRANSPORT_BYTES) { "Phone photos exceed the archive size limit." }
+                            values.put(field, bytes)
+                        }
                         field == "cost" -> {
                             require(value is Number && value.toDouble().isFinite() && value.toDouble() >= 0)
                             values.put(field, value.toDouble())
@@ -110,6 +136,13 @@ internal object PhoneBackupRows {
                             values.put(field, text)
                         }
                     }
+                }
+                if (table.name == PHOTO_TABLE) {
+                    val live = db.rawQuery(
+                        "SELECT 1 FROM phone_text WHERE world=? AND campaign=? AND persona=? AND contact=? AND id=? AND body<>''",
+                        arrayOf(key.scope.worldId, key.scope.campaignId, key.scope.personaId, key.contactId, row.typedString("message"))
+                    ).use { it.moveToFirst() }
+                    require(live) { "A Phone photo refers to a missing or deleted text." }
                 }
                 db.insertOrThrow(table.name, null, values)
             }

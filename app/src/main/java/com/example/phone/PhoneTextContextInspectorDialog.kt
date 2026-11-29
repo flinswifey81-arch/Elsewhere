@@ -86,6 +86,7 @@ internal fun PhoneTextContextInspectorDialog(
                             Column(Modifier.padding(bottom = 6.dp).testTag("phone_text_context_part_$index")) {
                                 Text("${index + 1}. ${message.role.name}", style = MaterialTheme.typography.labelMedium)
                                 message.name?.takeIf(String::isNotBlank)?.let { Text(it) }
+                                if (message.images.isNotEmpty()) Text("Includes ${message.images.size} image attachment(s).")
                                 SelectionContainer { Text(message.content, style = MaterialTheme.typography.bodySmall) }
                             }
                         }
