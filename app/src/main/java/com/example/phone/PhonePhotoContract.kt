@@ -20,6 +20,7 @@ internal object PhonePhotoContract {
 
     fun describe(index: Int, label: String): String {
         val singleLine = label.replace(Regex("""[\p{C}\s]+"""), " ").trim().take(100)
-        return "$index. " + org.json.JSONObject.quote(singleLine)
+        val quoted = singleLine.replace("\\", "\\\\").replace("\"", "\\\"")
+        return "$index. \"$quoted\""
     }
 }
