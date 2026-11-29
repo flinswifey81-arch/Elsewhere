@@ -96,17 +96,8 @@ class PersonaRepository(
         require(!replaceExisting || !importAsNew) {
             "Cannot replace an existing Persona while importing it as a new copy."
         }
-        val schemaVersion = (rootMap["schema_version"] as? Number)?.toInt()
-            ?: throw IllegalArgumentException("Missing required field: schema_version")
         var personaId = rootMap["persona_id"] as? String
             ?: throw IllegalArgumentException("Missing required field: persona_id")
-        val displayName = rootMap["display_name"] as? String 
-            ?: throw IllegalArgumentException("Missing required field: display_name")
-        val personaName = rootMap["persona_name"] as? String 
-            ?: throw IllegalArgumentException("Missing required field: persona_name")
-        
-        val aliases = (rootMap["aliases"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
-        
         if (importAsNew) personaId = UUID.randomUUID().toString()
         // Under the same app-data mutation lease, the existing row is looked up
         // BEFORE a write. No REPLACE insert may ever delete its FK dependents.
@@ -119,30 +110,17 @@ class PersonaRepository(
             throw DuplicateIdException("Persona ID already exists", personaId)
         }
 
-        val knownKeys = setOf(
-            "schema_version", "persona_id", "display_name", "persona_name", "aliases",
-            "identity", "appearance", "personality", "roleplay_profile", "background",
-            "world_context", "private_notes"
-        )
-        
-        val extensions = rootMap.filterKeys { it !in knownKeys }
-        
-        val entity = PersonaEntity(
-            personaId = personaId,
-            displayName = displayName,
-            personaName = personaName,
-            aliases = aliases,
-            importSchemaVersion = schemaVersion,
-            identityJson = rootMap["identity"]?.let { moshi.adapter(Any::class.java).toJson(it) },
-            appearanceJson = rootMap["appearance"]?.let { moshi.adapter(Any::class.java).toJson(it) },
-            personalityJson = rootMap["personality"]?.let { moshi.adapter(Any::class.java).toJson(it) },
-            roleplayProfileJson = rootMap["roleplay_profile"]?.let { moshi.adapter(Any::class.java).toJson(it) },
-            backgroundJson = rootMap["background"]?.let { moshi.adapter(Any::class.java).toJson(it) },
-            worldContextJson = rootMap["world_context"]?.let { moshi.adapter(Any::class.java).toJson(it) },
-            privateNotesJson = rootMap["private_notes"]?.let { moshi.adapter(Any::class.java).toJson(it) },
-            extensionFieldsJson = if (extensions.isNotEmpty()) moshi.adapter(Any::class.java).toJson(extensions) else null
-        )
-        
+        val schemaVersion = (rootMap["schema_version"] as? Number)?.toInt()
+            ?: throw IllegalArgumentException("Missing required field: schema_version")
+        val displayName = rootMap["display_name"] as? String
+            ?: throw IllegalArgumentException("Missing required field: display_name")
+        val personaName = rootMap["persona_name"] as? String
+            ?: throw IllegalArgumentException("Missing required field: persona_name")
+
+        val aliases = (rootMap["aliases"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList()
+
+        val entity = profileEntity(rootMap, personaId, displayName, personaName, aliases, schemaVersion)
+
         if (replaceExisting) {
             val original = requireNotNull(existing)
             // Room @Update changes the row in place; it DOES NOT execute SQLite
@@ -159,8 +137,83 @@ class PersonaRepository(
         personaId
     }
 
+    private fun profileEntity(
+        rootMap: Map<String, Any?>, personaId: String, displayName: String, personaName: String,
+        aliases: List<String>, schemaVersion: Int
+    ): PersonaEntity {
+        val knownKeys = setOf(
+            "schema_version", "persona_id", "display_name", "persona_name", "aliases",
+            "identity", "appearance", "personality", "roleplay_profile", "background",
+            "world_context", "private_notes"
+        )
+        
+        val extensions = rootMap.filterKeys { it !in knownKeys }
+        
+        return PersonaEntity(
+            personaId = personaId,
+            displayName = displayName,
+            personaName = personaName,
+            aliases = aliases,
+            importSchemaVersion = schemaVersion,
+            identityJson = rootMap["identity"]?.let { moshi.adapter(Any::class.java).toJson(it) },
+            appearanceJson = rootMap["appearance"]?.let { moshi.adapter(Any::class.java).toJson(it) },
+            personalityJson = rootMap["personality"]?.let { moshi.adapter(Any::class.java).toJson(it) },
+            roleplayProfileJson = rootMap["roleplay_profile"]?.let { moshi.adapter(Any::class.java).toJson(it) },
+            backgroundJson = rootMap["background"]?.let { moshi.adapter(Any::class.java).toJson(it) },
+            worldContextJson = rootMap["world_context"]?.let { moshi.adapter(Any::class.java).toJson(it) },
+            privateNotesJson = rootMap["private_notes"]?.let { moshi.adapter(Any::class.java).toJson(it) },
+            extensionFieldsJson = if (extensions.isNotEmpty()) moshi.adapter(Any::class.java).toJson(extensions) else null
+        )
+    }
+
+    internal suspend fun reviewPersonaFieldUpdate(id: String, json: String): ProfileFieldUpdate =
+        dataCoordinator.withMutation {
+            val revision = dataCoordinator.captureRevision()
+            val original = requireNotNull(getPersonaById(id)) { "The original Persona no longer exists." }
+            val input = requireNotNull(mapAdapter.fromJson(json)) { "Invalid JSON format." }
+            require(input["persona_id"] == id) { "The incoming JSON must match the existing Persona ID." }
+            val layers = input.profileLayers()
+            val display = suppliedProfileName(layers, listOf("display_name"), original.displayName)
+            val name = suppliedProfileName(layers, listOf("persona_name"), original.personaName)
+            val aliases = readProfileAliases(input, original.aliases)
+            val version = readProfileVersion(input, original.importSchemaVersion)
+            val normalized = normalizeProfileSections(input, setOf("identity", "appearance", "personality",
+                "roleplay_profile", "background", "world_context", "private_notes"))
+            val combined = mergeProfileFields(profileMap(original), normalized)
+            val candidate = profileEntity(combined, id, display, name, aliases, version)
+            val incoming = profileEntity(normalized - ManualPersonaFieldsCodec.EXTENSION_KEY,
+                id, display, name, aliases, version)
+            val manual = input[ManualPersonaFieldsCodec.EXTENSION_KEY] as? Map<*, *>
+            val presence = ProfileFieldPresence(normalized)
+            val old = getManualFields(original)
+            val desired = old.copy(name = name, backstoryInstructions = when {
+                manual?.containsKey("backstory_instructions") == true -> readGreeting(manual["backstory_instructions"])
+                presence.slot("roleplay_profile", "persona_instructions", "backstory_instructions", "instructions", "summary", plain = true) ||
+                    presence.slot("background", "backstory", "summary", "description", plain = true) ||
+                    presence.root("backstory_instructions", "persona_instructions", "instructions", "description") ->
+                    getManualFields(incoming).backstoryInstructions
+                else -> old.backstoryInstructions
+            })
+            val proposed = if (desired != old || manual != null) {
+                candidate.copy(extensionFieldsJson = ManualPersonaFieldsCodec.write(candidate.extensionFieldsJson, desired))
+            } else candidate
+            val after = proposed.copy(createdAt = original.createdAt, isArchived = original.isArchived)
+            fun reviewMap(entity: PersonaEntity) = profileMap(entity) - ManualPersonaFieldsCodec.EXTENSION_KEY +
+                ("editable_backstory_instructions" to getManualFields(entity).backstoryInstructions)
+            ProfileFieldUpdate(profileFieldChanges(reviewMap(original), reviewMap(after), moshi.adapter(Any::class.java))) {
+                dataCoordinator.withMutation(revision) {
+                    if (getPersonaById(id) != original) throw StaleProfileFieldUpdate()
+                    personaDao.updatePersona(after.copy(updatedAt = System.currentTimeMillis()))
+                }
+            }
+        }
+
     suspend fun exportPersonaJson(personaId: String): String {
         val entity = getPersonaById(personaId) ?: throw IllegalArgumentException("Persona not found")
+        return mapAdapter.indent("  ").toJson(profileMap(entity))
+    }
+
+    private fun profileMap(entity: PersonaEntity): Map<String, Any?> {
         val rootMap = mutableMapOf<String, Any?>()
         
         rootMap["schema_version"] = entity.importSchemaVersion
@@ -183,6 +236,6 @@ class PersonaRepository(
             extensions?.forEach { (k, v) -> rootMap[k] = v }
         }
         
-        return mapAdapter.indent("  ").toJson(rootMap)
+        return rootMap
     }
 }

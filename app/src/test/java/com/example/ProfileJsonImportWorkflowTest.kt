@@ -5,6 +5,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.example.domain.repository.DuplicateIdException
+import com.example.domain.repository.ProfileFieldChange
+import com.example.domain.repository.ProfileFieldUpdate
 import com.example.ui.screens.ProfileJsonImportWorkflow
 import org.junit.Assert.*
 import org.junit.Rule
@@ -50,6 +52,37 @@ class ProfileJsonImportWorkflowTest {
         compose.onNodeWithTag("confirm_replace_character_json").performClick()
         compose.waitUntil(8_000) { current.contains("same-bot-id") }
         assertEquals(listOf(false to false, true to false), calls)
+        compose.onNodeWithText("Character Import").assertExists()
+    }
+
+    @Test fun suppliedFieldReviewShowsTheChangeAndAppliesOnlyOnConfirmation() {
+        var applied = false
+        compose.setContent {
+            var open by remember { mutableStateOf(true) }
+            MaterialTheme {
+                ProfileJsonImportWorkflow(
+                    type = "Character",
+                    showOptions = open,
+                    onCloseOptions = { open = false },
+                    importProfile = { _, _, _ -> throw DuplicateIdException("Matching ID", "mira") },
+                    findExistingName = { "Mira" },
+                    reviewFieldUpdate = { _, _ ->
+                        ProfileFieldUpdate(listOf(ProfileFieldChange("Personality", "Reserved", "Curious"))) {
+                            applied = true
+                        }
+                    }
+                )
+            }
+        }
+        compose.onNodeWithText("Paste JSON").performClick()
+        compose.onNodeWithText("JSON Content").performTextInput("""{"character_id":"mira","personality":"Curious"}""")
+        compose.onNodeWithText("Import").performClick()
+        compose.onNodeWithText("Current: Reserved").assertExists()
+        compose.onNodeWithText("Incoming: Curious").assertExists()
+        assertFalse(applied)
+        compose.onNodeWithTag("confirm_update_fields_character_json").assertIsEnabled().performClick()
+        compose.waitForIdle()
+        assertTrue(applied)
         compose.onNodeWithText("Character Import").assertExists()
     }
 

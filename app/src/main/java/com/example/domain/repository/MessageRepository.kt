@@ -75,6 +75,9 @@ class MessageRepository(
         )
     }
 
+    internal suspend fun countPrimaryThrough(chatId: String, boundary: Long? = null): Int =
+        messageDao.countPrimaryThrough(chatId, boundary)
+
     /** Unlike chat scrollback, counts the full selected archived transcript. */
     suspend fun countSelectedTurnsForPdf(chatId: String): Int =
         messageDao.countSelectedTurnsForPdf(chatId)

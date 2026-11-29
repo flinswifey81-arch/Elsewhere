@@ -10,12 +10,23 @@ class PulseModelSettings(context: Context) {
     suspend fun getModel(): String? = withContext(Dispatchers.IO) { prefs.getString("model", null) }
     suspend fun saveModel(value: String) = withContext(Dispatchers.IO) {
         val id = value.trim()
-        require(id.isBlank() || (id.length <= 180 && MODEL.matches(id) && !id.equals("openrouter/auto", true))) {
+        require(isValidModelId(id)) {
             "Choose a specific model in provider/model format, not Auto."
         }
+        com.example.domain.repository.AppDataMaintenanceCoordinator.Global.withMutation {
+            replaceBackupModel(id)
+        }
+    }
+    internal fun replaceBackupModel(id: String) {
+        require(isValidModelId(id))
         val edit = prefs.edit()
         if (id.isEmpty()) edit.remove("model") else edit.putString("model", id)
         check(edit.commit()) { "Could not save the Pulse model." }
     }
-    private companion object { val MODEL = Regex("[A-Za-z0-9._-]+/[A-Za-z0-9._:-]+") }
+
+    internal companion object {
+        private val MODEL = Regex("[A-Za-z0-9._-]+/[A-Za-z0-9._:-]+")
+        fun isValidModelId(id: String): Boolean =
+            id.isBlank() || (id.length <= 180 && MODEL.matches(id) && !id.equals("openrouter/auto", true))
+    }
 }

@@ -8,12 +8,24 @@ import android.database.sqlite.SQLiteOpenHelper
 
 /** Private Lab store. No access to the production database or model provider. */
 class PhoneStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "elsewhere-phone-lab-private.db", null, 1) {
+    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, 2) {
+    private val databaseFile = context.applicationContext.getDatabasePath(DATABASE_NAME)
+
+    fun existsOnDisk(): Boolean = databaseFile.isFile
+
     data class Contact(val id: String, val role: ContactRole, val name: String)
+
+    data class Regeneration internal constructor(
+        val previousReply: PhoneMessage,
+        val originalPersonaText: PhoneMessage,
+        val request: PhoneTextRequest,
+        val continuation: Boolean
+    )
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
     override fun onCreate(db: SQLiteDatabase) { SCHEMA.forEach { db.execSQL(it) } }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        error("No Phone Lab migration from $oldVersion to $newVersion")
+        require(oldVersion == 1 && newVersion == 2) { "No Phone Lab migration from $oldVersion to $newVersion" }
+        db.execSQL(SCHEMA_DETAILS)
     }
 
     fun registerContact(key: ThreadKey, role: ContactRole, name: String) {
@@ -22,6 +34,10 @@ class PhoneStore(context: Context) :
             if (update("phone_contact", value, THREAD, key.args()) == 0) insertOrThrow("phone_contact", null, value)
         }
     }
+    fun hasContact(key: ThreadKey): Boolean = readableDatabase.queryList(
+        "SELECT 1 FROM phone_contact WHERE $THREAD LIMIT 1", key.args()
+    ) { getInt(0) }.isNotEmpty()
+
     fun contacts(scope: PhoneScope): List<Contact> = readableDatabase.queryList(
         "SELECT contact,role,name FROM phone_contact WHERE world=? AND campaign=? AND persona=? ORDER BY role,name,contact",
         arrayOf(scope.worldId, scope.campaignId, scope.personaId)
@@ -43,7 +59,11 @@ class PhoneStore(context: Context) :
     }
 
     /** Commit a provider or fixture reply only while its source is the current outgoing text. */
-    fun commitContactReply(key: ThreadKey, sourceId: String, replyId: String, ordinal: Int, text: String, timestamp: Long) {
+    fun commitContactReply(
+        key: ThreadKey, sourceId: String, replyId: String, ordinal: Int, text: String, timestamp: Long,
+        expectedRequest: PhoneTextRequest? = null,
+        details: PhoneGenerationDetails? = null
+    ) {
         val row = PhoneMessage(stableId(replyId), chapter(ordinal), Speaker.CONTACT, boundedText(text, 4000), timestamp)
         writableDatabase.inTransaction {
             val existing = find(key, replyId)
@@ -53,7 +73,11 @@ class PhoneStore(context: Context) :
                 require(current != null && current.id == stableId(sourceId) && current.speaker == Speaker.PERSONA) {
                     "This reply belongs to an older outgoing text."
                 }
+                require(expectedRequest == null || prepareReply(key, ordinal, sourceId) == expectedRequest) {
+                    "This thread changed before the reply arrived. Retry the current text."
+                }
                 saveContactReply(key, replyId, ordinal, text, timestamp)
+                if (details != null) putDetails(key, replyId, details)
             }
         }
     }
@@ -73,11 +97,125 @@ class PhoneStore(context: Context) :
             PhoneTextRequest.compile(contact.name, pendingPersonaMessageId, history(key, ordinal, PhoneTextRequest.MAX_ITEMS))
         }
 
+    fun editMessage(key: ThreadKey, cutoff: Int, expectedMessage: PhoneMessage, text: String) =
+        writeMessageBody(key, cutoff, expectedMessage, boundedText(text, 4000))
+
+    /**
+     * Remove the body and hide the text from all threads and future provider requests. An empty
+     * row retains only identity/order/provenance, so accepted notes keep their stable source ID
+     * and regeneration cannot silently substitute a different earlier Persona text after deletion.
+     */
+    fun deleteMessage(key: ThreadKey, cutoff: Int, expectedMessage: PhoneMessage) =
+        writeMessageBody(key, cutoff, expectedMessage, body = "")
+
+    private fun writeMessageBody(key: ThreadKey, cutoff: Int, expected: PhoneMessage, body: String) {
+        writableDatabase.inTransaction {
+            requireEditableMessage(key, cutoff, expected)
+            replaceBody(key, expected.id, body)
+            if (body.isEmpty()) delete("phone_generation", "$THREAD AND message=?", key.args(expected.id))
+        }
+    }
+
+    fun prepareRegeneration(
+        key: ThreadKey, cutoff: Int, replyId: String, continuation: Boolean = false
+    ): Regeneration = readableDatabase.inTransaction { regeneration(key, cutoff, replyId, continuation) }
+
+    fun commitRegeneration(
+        key: ThreadKey, cutoff: Int, expected: Regeneration, text: String, details: PhoneGenerationDetails? = null
+    ) {
+        val body = boundedText(
+            if (expected.continuation) expected.previousReply.text + "\n" + text else text, 4000
+        )
+        writableDatabase.inTransaction {
+            require(regeneration(key, cutoff, expected.previousReply.id, expected.continuation) == expected) {
+                "That reply or its preceding texts changed. Try regenerating again."
+            }
+            replaceBody(key, expected.previousReply.id, body)
+            if (details != null) putDetails(key, expected.previousReply.id, details)
+        }
+    }
+
+    private fun SQLiteDatabase.requireEditableMessage(key: ThreadKey, cutoff: Int, expected: PhoneMessage) {
+        val current = find(key, stableId(expected.id))
+        require(current == expected && current.chapter <= chapter(cutoff) && current.text.isNotBlank()) {
+            "This text has changed or is no longer in the current thread."
+        }
+    }
+
+    private fun SQLiteDatabase.replaceBody(key: ThreadKey, id: String, text: String) {
+        val changed = update("phone_text", ContentValues().apply { put("body", text) }, "$THREAD AND id=?", key.args(id))
+        check(changed == 1) { "This text no longer exists." }
+    }
+
+    private fun SQLiteDatabase.regeneration(
+        key: ThreadKey, cutoff: Int, replyId: String, continuation: Boolean
+    ): Regeneration {
+        val reply = find(key, stableId(replyId))
+        require(reply != null && reply.speaker == Speaker.CONTACT && reply.chapter <= chapter(cutoff) && reply.text.isNotBlank()) {
+            "Only a contact reply in this thread can be regenerated."
+        }
+        require(!continuation || history(key, cutoff, 1).singleOrNull() == reply) {
+            "Continue is available only for the latest contact reply."
+        }
+        val seq = queryList("SELECT seq FROM phone_text WHERE $THREAD AND id=?", key.args(reply.id)) { getLong(0) }.single()
+        // The immediately preceding row is intentionally read including deleted rows.
+        // A deleted or different source must never cause regeneration of some other exchange.
+        val source = queryList(
+            "SELECT id,chapter,speaker,body,stamp FROM phone_text WHERE $THREAD AND chapter=? AND seq<? " +
+                "ORDER BY seq DESC LIMIT 1",
+            key.args(reply.chapter.toString(), seq.toString()), { message() }
+        ).singleOrNull()
+        require(source != null && source.speaker == Speaker.PERSONA && source.text.isNotBlank()) {
+            "Regenerate needs the original Persona text before this reply."
+        }
+        val prefix = queryList(
+            "SELECT id,chapter,speaker,body,stamp FROM phone_text WHERE $THREAD AND " +
+                "(chapter<? OR (chapter=? AND seq<?)) AND body<>'' ORDER BY chapter DESC,seq DESC LIMIT ?",
+            key.args(reply.chapter.toString(), reply.chapter.toString(), seq.toString(), PhoneTextRequest.MAX_ITEMS.toString()),
+            { message() }
+        ).asReversed()
+        val name = queryList("SELECT name FROM phone_contact WHERE $THREAD", key.args()) { getString(0) }.single()
+        val request = PhoneTextRequest.compile(name, source.id, prefix)
+        val continuationRequest = if (!continuation) request else request.copy(history = request.history +
+            PhoneTextRequest.Turn(PhoneTextRequest.Role.ASSISTANT, reply.text) +
+            PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
+                "[APP DIRECTION] Continue your last text. Only write the new words, without repeating it."))
+        return Regeneration(reply, source, continuationRequest, continuation)
+    }
+
+    fun generationDetails(key: ThreadKey, cutoff: Int, id: String): PhoneGenerationDetails? =
+        readableDatabase.inTransaction {
+            val row = find(key, stableId(id))
+            if (row == null || row.chapter > chapter(cutoff) || row.speaker != Speaker.CONTACT || row.text.isBlank()) {
+                return@inTransaction null
+            }
+            queryList("SELECT requested,resolved,provider,prompt,completion,total,reasoning,cached,cost,finish,duration" +
+                " FROM phone_generation WHERE $THREAD AND message=?", key.args(id)) {
+                PhoneGenerationDetails(
+                    requestedModel = getString(0), resolvedModel = getString(1), provider = getString(2),
+                    promptTokens = nullableInt(3), completionTokens = nullableInt(4), totalTokens = nullableInt(5),
+                    reasoningTokens = nullableInt(6), cachedTokens = nullableInt(7),
+                    reportedCost = if (isNull(8)) null else getDouble(8), finishReason = getString(9),
+                    durationMs = if (isNull(10)) null else getLong(10)
+                )
+            }.singleOrNull()
+        }
+
+    private fun SQLiteDatabase.putDetails(key: ThreadKey, messageId: String, details: PhoneGenerationDetails) {
+        check(insertWithOnConflict("phone_generation", null, key.values().apply {
+            put("message", messageId)
+            put("requested", details.requestedModel); put("resolved", details.resolvedModel); put("provider", details.provider)
+            put("prompt", details.promptTokens); put("completion", details.completionTokens); put("total", details.totalTokens)
+            put("reasoning", details.reasoningTokens); put("cached", details.cachedTokens)
+            put("cost", details.reportedCost); put("finish", details.finishReason); put("duration", details.durationMs)
+        }, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "Could not save generation details." }
+    }
+
     /** Earlier chapters cannot see later texts. */
     fun history(key: ThreadKey, cutoff: Int, maxItems: Int): List<PhoneMessage> {
         require(maxItems in 1..200) { "Invalid history limit" }
         return readableDatabase.queryList(
-            "SELECT id,chapter,speaker,body,stamp FROM phone_text WHERE $THREAD AND chapter<=? ORDER BY chapter DESC,seq DESC LIMIT ?",
+            "SELECT id,chapter,speaker,body,stamp FROM phone_text WHERE $THREAD AND chapter<=? AND body<>'' ORDER BY chapter DESC,seq DESC LIMIT ?",
             key.args(chapter(cutoff).toString(), maxItems.toString()), { message() }
         ).asReversed()
     }
@@ -92,7 +230,7 @@ class PhoneStore(context: Context) :
             val previous = carry(key, saveId)
             if (previous != null) require(previous == candidate) { "Save ID already used" }
             else {
-                require(ids.all { find(key, it)?.chapter?.let { sourceChapter -> sourceChapter <= ordinal } == true }) {
+                require(ids.all { find(key, it)?.let { source -> source.chapter <= ordinal && source.text.isNotBlank() } == true }) {
                     "Source is outside this thread or chapter"
                 }
                 insertOrThrow("phone_carry", null, key.values().apply {
@@ -133,13 +271,40 @@ class PhoneStore(context: Context) :
                 stableId(eligibleActorId), eligibleActorId)
         ) { getString(0) }
 
+    /** Exact participant thread; keep the model-facing lookup small even for long-running stories. */
+    fun recentApprovedStoryCarries(key: ThreadKey, cutoff: Int): List<PhoneCarry> =
+        readableDatabase.inTransaction {
+            queryList(
+                "SELECT id FROM phone_carry WHERE $THREAD AND dest='STORY_MEMORY' AND chapter<=? " +
+                    "ORDER BY chapter DESC,rowid DESC LIMIT 8",
+                key.args(chapter(cutoff).toString())
+            ) { getString(0) }.mapNotNull { carry(key, it) }
+        }
+
     fun approvedPlaythroughLore(scope: PhoneScope, cutoff: Int): List<String> =
         readableDatabase.queryList(
             "SELECT body FROM phone_carry WHERE world=? AND campaign=? AND chapter<=? AND dest='PLAYTHROUGH_LORE' ORDER BY chapter,rowid",
             arrayOf(scope.worldId, scope.campaignId, chapter(cutoff).toString())
         ) { getString(0) }
 
+    fun exportBackupRows(include: (ThreadKey) -> Boolean): org.json.JSONObject =
+        if (!existsOnDisk()) PhoneBackupRows.empty() else
+            readableDatabase.inTransaction { PhoneBackupRows.read(this, include) }
+
+    fun validateBackupRows(state: org.json.JSONObject, allowed: (ThreadKey) -> Boolean) {
+        SQLiteDatabase.create(null).use { isolated ->
+            isolated.setForeignKeyConstraintsEnabled(true)
+            SCHEMA.forEach(isolated::execSQL)
+            isolated.inTransaction { PhoneBackupRows.replace(this, state, allowed) }
+        }
+    }
+
+    fun replaceBackupRows(state: org.json.JSONObject, allowed: (ThreadKey) -> Boolean) {
+        writableDatabase.inTransaction { PhoneBackupRows.replace(this, state, allowed) }
+    }
+
     private companion object {
+        const val DATABASE_NAME = "elsewhere-phone-lab-private.db"
         const val THREAD = "world=? AND campaign=? AND persona=? AND contact=?"
         const val SCHEMA_CONTACTS = "CREATE TABLE phone_contact (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('LEAD','NPC')),name TEXT NOT NULL,PRIMARY KEY(world,campaign,persona,contact))"
         const val SCHEMA_TEXTS = "CREATE TABLE phone_text (seq INTEGER PRIMARY KEY AUTOINCREMENT,world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,id TEXT NOT NULL,chapter INTEGER NOT NULL CHECK(chapter >= 1),speaker TEXT NOT NULL CHECK(speaker IN ('PERSONA','CONTACT')),body TEXT NOT NULL,stamp INTEGER NOT NULL,UNIQUE(world,campaign,persona,contact,id),FOREIGN KEY(world,campaign,persona,contact) REFERENCES phone_contact(world,campaign,persona,contact) ON DELETE CASCADE)"
@@ -147,7 +312,9 @@ class PhoneStore(context: Context) :
         const val SCHEMA_SOURCE = "CREATE TABLE phone_source (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,carry TEXT NOT NULL,message TEXT NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(world,campaign,persona,contact,carry,message),FOREIGN KEY(world,campaign,persona,contact,carry) REFERENCES phone_carry(world,campaign,persona,contact,id) ON DELETE CASCADE,FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id))"
         const val SCHEMA_TIMELINE = "CREATE INDEX phone_timeline ON phone_text(world,campaign,persona,contact,chapter,seq)"
         const val SCHEMA_PROJECTION = "CREATE INDEX phone_projection ON phone_carry(world,campaign,dest,chapter,persona,contact)"
-        val SCHEMA = listOf(SCHEMA_CONTACTS, SCHEMA_TEXTS, SCHEMA_CARRY, SCHEMA_SOURCE, SCHEMA_TIMELINE, SCHEMA_PROJECTION)
+        const val SCHEMA_DETAILS = "CREATE TABLE phone_generation (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,message TEXT NOT NULL,requested TEXT,resolved TEXT,provider TEXT,prompt INTEGER,completion INTEGER,total INTEGER,reasoning INTEGER,cached INTEGER,cost REAL,finish TEXT,duration INTEGER,PRIMARY KEY(world,campaign,persona,contact,message),FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)"
+        val SCHEMA = listOf(SCHEMA_CONTACTS, SCHEMA_TEXTS, SCHEMA_CARRY, SCHEMA_SOURCE, SCHEMA_TIMELINE, SCHEMA_PROJECTION, SCHEMA_DETAILS)
+        fun Cursor.nullableInt(index: Int): Int? = if (isNull(index)) null else getInt(index)
 
         fun ThreadKey.args(vararg extra: String) = arrayOf(scope.worldId, scope.campaignId, scope.personaId, contactId, *extra)
         fun ThreadKey.values() = ContentValues().apply {

@@ -27,19 +27,19 @@ class PulseRefreshPlanner(private val store: PulseImportStore) {
             "Select 1 to 8 different public events."
         }
         require(maxPosts in 1..8) { "Choose a batch of 1 to 8 posts." }
-        val starter = requireNotNull(store.campaignStarters(worldId, campaignId)[starterId]) {
-            "This starter is not approved in this playthrough."
-        }
-        val template = requireNotNull(store.templates(worldId)[starter.templateId]) { "World template is unavailable." }
+        val starter = store.campaignStarters(worldId, campaignId)[starterId]
+        val template = requireNotNull(store.templates(worldId)[starter?.templateId ?: starterId]) { "World template is unavailable." }
         val config = PulseJson.parse(template)
         val platform = requireNotNull(objects(config, "platforms").firstOrNull { it["id"] == platformId }) {
             "Selected platform is not in this Feed Pack."
         }
-        val events = objects(PulseJson.parse(starter.stateJson), "publicEvents")
-            .filter { it["visibility"] == "public" }.associateBy { it["id"] }
+        val participation = store.participation(worldId, campaignId, starterId, platformId)
+        val events = starter?.let { objects(PulseJson.parse(it.stateJson), "publicEvents") }.orEmpty()
+            .filter { it["visibility"] == "public" }.associate { (it["id"] as String) to (it["summary"] as String) } +
+            participation.posts.filter { it.sharedEvent && participation.revisions[it.id]?.deleted != true }
+                .associate { it.id to (participation.revisions[it.id]?.text ?: it.text) }
         val selected = selectedEventIds.map { id ->
-            val event = requireNotNull(events[id]) { "Selected event is not in the approved public starter." }
-            PublicEvent(id, requireNotNull(event["summary"] as? String))
+            PublicEvent(id, requireNotNull(events[id]) { "Selected event isn't approved for this feed." })
         }
         require(selected.sumOf { it.summary.length } <= 4800) { "Select fewer events to keep the request small." }
         // Deliberately exclude existing feed text, rumors, bios, arbitrary imported account voice,

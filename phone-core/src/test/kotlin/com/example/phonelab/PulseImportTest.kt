@@ -10,6 +10,34 @@ private inline fun rejects(label: String, run: () -> Any?) {
 }
 
 class PulseImportTest {
+@Test fun templateOnlyPersonaActivityCanGenerateWithoutCreatingPhantomStarters() {
+    val path = Files.createTempDirectory("pulse-persona")
+    try {
+        val membership = object : PulseImportStore.Membership {
+            override fun worldExists(worldId: String) = worldId == "world"
+            override fun campaignBelongsToWorld(worldId: String, campaignId: String) = campaignId in setOf("story", "other")
+        }
+        val store = PulseImportStore(path, membership)
+        val json = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Town","platforms":[{"id":"timeline","name":"Board","style":"forum"}],"accounts":[{"id":"npc","platformId":"timeline","handle":"npc","displayName":"Clerk","role":"Community"}]}"""
+        val feed = store.apply(store.preview(json.toByteArray(), "world", "story")).templateId
+        val event = store.publishAsPersona("world", "story", feed, "timeline", "persona", "Casey", "The fair is open.", true)
+        val request = PulseRefreshPlanner(store).prepareManualRefresh("world", "story", feed, "timeline", listOf(event))
+        check(request.events.single().summary == "The fair is open.")
+        val reply = PulseGeneratedBatch.parse("""{"posts":[{"accountId":"npc","eventId":"$event","kind":"reaction","text":"See you there."}]}""", request)
+        check(store.publishReviewedBatch("world", "story", feed, "timeline", setOf(event), 4, reply) == 1)
+        store.replyAsPersona("world", "story", feed, "timeline", event, "Great!", "Casey", "Thanks.")
+        check(store.toggleLike("world", "story", feed, "timeline", event, "persona"))
+        val reopen = PulseImportStore(path, membership)
+        check(reopen.campaignStarters("world", "story").isEmpty())
+        check(reopen.publishedPosts("world", "story", feed, "timeline").single().eventId == event)
+        check(reopen.participation("world", "story", feed, "timeline").likes[event] == setOf("persona"))
+        check(reopen.participation("world", "other", feed, "timeline").posts.isEmpty())
+        rejects("other playthrough's post") { reopen.toggleLike("world", "other", feed, "timeline", event, "persona") }
+    } finally {
+        Files.walk(path).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+    }
+}
+
 @Test fun verifiesSchemaPrivacyAndDurableScopedImports() {
     val sample = checkNotNull(javaClass.getResourceAsStream("/PulseAfterglow.feed-pack.json"))
         .bufferedReader().use { it.readText() }

@@ -1304,9 +1304,93 @@ class BackupRepositoryTest {
         assertEquals(postRestoreMessage, target.database.messageDao().getMessageById(postRestoreMessage.messageId))
     }
 
+    @Test
+    fun encryptedPhoneBackupRestoresTextPulseAndWallpaperAndRollsThemBackTogetherOnFailure() = runBlocking<Unit> {
+        val source = environment(phoneBackup = true)
+        source.insert(completePayload().copy(messageAttachments = emptyList()))
+        val target = com.example.phone.StoryPhoneActions.Target(CHAT_ID, PERSONA_ID)
+        val contact = "character:$CHARACTER_ID"
+        val store = com.example.phone.PhoneAppearanceStore(context)
+        val model = com.example.phone.PulseModelSettings(context)
+        val fixtureJpeg = File.createTempFile("phone-test-wallpaper", ".jpg", context.cacheDir)
+        try {
+            Bitmap.createBitmap(12, 10, Bitmap.Config.ARGB_8888).also { bitmap ->
+                bitmap.eraseColor(Color.BLUE)
+                fixtureJpeg.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+                bitmap.recycle()
+            }
+            val revision = store.importPhoto(PERSONA_ID, android.net.Uri.fromFile(fixtureJpeg))
+            val photo = store.file(PERSONA_ID)!!.readBytes()
+            store.save(PERSONA_ID, store.read(PERSONA_ID).copy(
+                mode = com.example.phone.PhoneMode.LIGHT, accent = 0xFFAA5500, pulseEnabled = false
+            ))
+            model.saveModel("test/pulse")
+            val pack = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Backup Feed","platforms":[{"id":"board","name":"The Board","style":"forum"}],"accounts":[{"id":"member","platformId":"board","handle":"member","displayName":"Member","role":"Reporter"}],"starterState":{"publicEvents":[],"posts":[{"id":"news","accountId":"member","kind":"ambient","text":"Archive story bulletin."}]}}"""
+            com.example.phone.StoryPhoneActions(source.database, context).use { phone ->
+                val pending = phone.prepareText(target, contact, "fixture-out", "Secret fixture phone text.", 100)
+                phone.storeContactReply(pending, "fixture-in", "Synthetic reply.", 101,
+                    com.example.phonelab.systems.PhoneGenerationDetails(requestedModel = "test/story", promptTokens = 16))
+                phone.addTextToStory(target, contact, "fixture-in", "An explicitly reviewed memory.")
+                phone.importReviewedPack(phone.previewFeedPack(target, pack.toByteArray()), true)
+            }
+            // An older thread can be dormant after cast changes. It is still transported with its exact key.
+            val dormant = com.example.phonelab.systems.ThreadKey(
+                com.example.phonelab.systems.PhoneScope("deleted-world","deleted-campaign",PERSONA_ID),
+                "npc:dormant-contact"
+            )
+            com.example.phonelab.systems.PhoneStore(context).use { phone ->
+                phone.registerContact(dormant, com.example.phonelab.systems.ContactRole.NPC, "Dormant")
+                phone.savePersonaText(dormant, "prior", 1, "Dormant history", 102)
+            }
+            val encrypted = ByteArrayOutputStream()
+            val preview = source.repository.exportEncrypted(encrypted, PASSPHRASE.toCharArray())
+            assertTrue(preview.includesPhone)
+            val bytes = encrypted.toByteArray()
+            val before = environment(phoneBackup = true, faultInjector = {
+                if (it == RestoreStage.AFTER_PROFILE_IMAGES_REPLACED) error("Injected failure after Phone changed")
+            })
+            before.insert(completePayload().copy(messageAttachments = emptyList()))
+            val oldLook = store.read(PERSONA_ID).copy(photoRevision = null, mode = com.example.phone.PhoneMode.DARK)
+            store.save(PERSONA_ID, oldLook)
+            model.saveModel("test/prior-pulse")
+            com.example.phone.StoryPhoneActions(before.database, context).use { phone ->
+                phone.prepareText(target, contact, "before-restore", "Kept on rollback.", 200)
+                val failure = runCatching {
+                    before.repository.restoreEncrypted(ByteArrayInputStream(bytes), PASSPHRASE.toCharArray())
+                }.exceptionOrNull()
+                assertTrue(failure?.message.orEmpty().contains("previous local data was recovered"))
+                assertEquals("Kept on rollback.", phone.messages(target, contact).last().text)
+                assertEquals(oldLook, store.read(PERSONA_ID))
+                assertEquals("test/prior-pulse", model.getModel())
+
+                val stale = phone.retryText(target, contact, "before-restore")
+                val fresh = environment(phoneBackup = true)
+                fresh.repository.restoreEncrypted(ByteArrayInputStream(bytes), PASSPHRASE.toCharArray())
+                com.example.phone.StoryPhoneActions(fresh.database, context).use { restored ->
+                    assertEquals(listOf("Secret fixture phone text.", "Synthetic reply."), restored.messages(target, contact).map { it.text })
+                    assertEquals(listOf("An explicitly reviewed memory."), restored.sceneContext(target, contact).participantMemory)
+                    assertEquals(16, restored.textGenerationDetails(target, contact, "fixture-in")?.promptTokens)
+                    assertEquals("Archive story bulletin.", restored.feed(target).single().channels.single().posts.single().text)
+                    assertEquals("test/pulse", model.getModel())
+                    assertEquals(revision, store.read(PERSONA_ID).photoRevision)
+                    assertEquals(com.example.phone.PhoneMode.LIGHT, store.read(PERSONA_ID).mode)
+                    assertFalse(store.read(PERSONA_ID).pulseEnabled)
+                    assertArrayEquals(photo, store.file(PERSONA_ID)!!.readBytes())
+                    assertTrue(runCatching {
+                        restored.storeContactReply(stale, "stale-reply", "Cannot write after restore.", 201)
+                    }.exceptionOrNull() is StaleAppDataMutationException)
+                }
+            }
+            com.example.phonelab.systems.PhoneStore(context).use { phone ->
+                assertEquals("Dormant history", phone.history(dormant, 1, 10).single().text)
+            }
+        } finally { fixtureJpeg.delete() }
+    }
+
     private fun environment(
         faultInjector: (RestoreStage) -> Unit = {},
-        snapshotHook: suspend () -> Unit = {}
+        snapshotHook: suspend () -> Unit = {},
+        phoneBackup: Boolean = false
     ): Environment {
         val database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
@@ -1333,7 +1417,8 @@ class BackupRepositoryTest {
                 moshi,
                 faultInjector = faultInjector,
                 dataCoordinator = AppDataMaintenanceCoordinator.Global,
-                snapshotHook = snapshotHook
+                snapshotHook = snapshotHook,
+                includePhoneInSnapshot = phoneBackup
             )
         )
     }
@@ -1734,6 +1819,11 @@ class BackupRepositoryTest {
         .joinToString("") { "%02x".format(it) }
 
     private fun cleanPrivateBackupFiles() {
+        context.deleteDatabase("elsewhere-phone-lab-private.db")
+        listOf("phone-pulse", "phone-wallpapers").forEach { File(context.noBackupFilesDir, it).deleteRecursively() }
+        listOf("persona_phone_appearance", "world_pulse_model").forEach {
+            context.getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit()
+        }
         listOf("restore_safety", "message_attachments", "profile_images").forEach {
             File(context.filesDir, it).deleteRecursively()
         }

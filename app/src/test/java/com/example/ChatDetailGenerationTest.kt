@@ -108,6 +108,49 @@ class ChatDetailGenerationTest {
     }
 
     @Test
+    fun dedicatedStoryRequestUsesOnlyExplicitlySavedPhoneAndPulseContent() = runBlocking {
+        val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+        val characters = CharacterRepository(database.characterDao(), moshi, dataCoordinator = dataCoordinator)
+        val personas = PersonaRepository(database.personaDao(), moshi, dataCoordinator = dataCoordinator)
+        val chats = ChatRepository(database.chatDao(), dataCoordinator = dataCoordinator)
+        val messages = MessageRepository(database.messageDao(), dataCoordinator)
+        val storyMemories = StoryMemoryRepository(database, dataCoordinator)
+        database.characterDao().insertCharacter(character())
+        database.personaDao().insertPersona(persona())
+        val chatId = chats.createSoloChat("Synthetic Phone carry", "persona-1", "character-1")
+        chats.insertChatSettings(ChatSettingsEntity(chatId = chatId, selectedModelId = "mock/story"))
+        val provider = RecordingStreamingProvider()
+        com.example.phone.StoryPhoneActions(database, context, dataCoordinator).use { phone ->
+            val target = com.example.phone.StoryPhoneActions.Target(chatId, "persona-1")
+            val contact = "character:character-1"
+            val sent = phone.prepareText(target, contact, "fixture-out", "Unselected private question", 100L)
+            phone.storeContactReply(sent, "fixture-in", "Meet by the station clock.", 101L)
+            phone.addTextToStory(target, contact, "fixture-in", "Meet by the station clock.")
+            val feed = phone.createDefaultFeed(target)
+            val public = phone.postAsPersona(target, feed, "timeline", "The station gate is open tonight.", false)
+            phone.postAsPersona(target, feed, "timeline", "Unselected public weather post.", false)
+            phone.savePulseToStory(target, feed, "timeline", public)
+            val vm = viewModels.create(ChatDetailViewModel::class.java) {
+                ChatDetailViewModel(
+                    chatId = chatId, chatRepository = chats, messageRepository = messages,
+                    characterRepository = characters, personaRepository = personas,
+                    modelProvider = provider, memoryRepository = MemoryRepository(database.memoryDao(), dataCoordinator),
+                    dataCoordinator = dataCoordinator, storyMemoryRepository = storyMemories, storyPhone = phone
+                )
+            }
+            withTimeout(15_000) { vm.uiState.first { it is ChatUiState.Success } }
+            vm.onDraftChanged("I look for you at the station gate.")
+            vm.sendMessage()
+            withTimeout(15_000) { messages.getMessagesForChat(chatId).first { it.size >= 2 } }
+            val context = provider.messages.joinToString("\n") { it.content }
+            assertTrue(context.contains("PRIVATE TEXT EXCHANGE] Meet by the station clock."))
+            assertTrue(context.contains("The station gate is open tonight."))
+            assertFalse(context.contains("Unselected private question"))
+            assertFalse(context.contains("Unselected public weather post."))
+        }
+    }
+
+    @Test
     fun streamedResponseIsPersistedAndCompiledContextIncludesMemory() = runBlocking {
         val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
         val characterRepository = CharacterRepository(database.characterDao(), moshi, dataCoordinator = dataCoordinator)

@@ -107,7 +107,8 @@ fun ElsewhereApp(
                 unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 indicatorColor = if (isLightPalette) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer
             )
-            if (activeRoute != "persona_phone/{chatId}") NavigationBar(
+            val hideStoryNavigation = BuildConfig.BUILD_TYPE == "phoneIntegration" && activeRoute == "chat_detail/{chatId}"
+            if (activeRoute != "persona_phone/{chatId}" && !hideStoryNavigation) NavigationBar(
                 containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 tonalElevation = 3.dp
@@ -271,7 +272,19 @@ fun ElsewhereApp(
                     chatRepository = container.chatRepository,
                     modelProvider = container.modelProvider,
                     backupRepository = container.backupRepository,
-                    pulseModelSettings = container.pulseModelSettings
+                    pulseModelSettings = container.pulseModelSettings,
+                    combinedResourceImport = container.combinedResourceImport,
+                    openDataResource = if (BuildConfig.BUILD_TYPE == "phoneIntegration") ({ resource ->
+                        val destination = when (resource) {
+                            "Characters" -> Screen.Characters.route
+                            "Personas" -> Screen.Personas.route
+                            "Lorebooks" -> Screen.Lorebooks.route
+                            "Scenarios" -> Screen.Scenarios.route
+                            "Worlds" -> Screen.Worlds.route
+                            else -> "npc_bank_picker"
+                        }
+                        navController.navigate(destination)
+                    }) else null
                 ) 
             }
             

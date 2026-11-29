@@ -5,8 +5,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import androidx.room.withTransaction
 import com.example.data.AppDatabase
+import com.example.domain.repository.AppDataRevision
 import com.example.data.model.WorldContinuityEventEntity
 import com.example.data.model.CampaignContinuityItemEntity
+import com.example.data.model.ManualCharacterFieldsCodec
+import com.example.data.model.ScenarioCodec
 import com.example.phonelab.PulseImportStore
 import com.example.phonelab.PulseGeneratedPost
 import com.example.phonelab.PulseRefreshPlanner
@@ -20,81 +23,146 @@ import java.security.MessageDigest
  * Layout-independent actions for the Lab variant. The existing Elsewhere DB is resolved
  * by the application, never opened by the offline proof of concept. No network or key access here.
  */
-class StoryPhoneActions(private val database: AppDatabase, context: Context) : AutoCloseable {
+class StoryPhoneActions(
+    private val database: AppDatabase, context: Context,
+    private val dataCoordinator: com.example.domain.repository.AppDataMaintenanceCoordinator =
+        com.example.domain.repository.AppDataMaintenanceCoordinator.Global
+) : AutoCloseable {
     private val phone = PhoneStore(context)
     private val pulseDirectory = context.noBackupFilesDir.toPath().resolve("phone-pulse")
 
     data class Target(val chatId: String, val personaId: String)
-    data class Contact(val id: String, val name: String, val role: ContactRole, val introducedIn: String? = null)
-    data class Inbox(val worldId: String, val campaignId: String, val chapterId: String, val contacts: List<Contact>)
+    data class Contact(
+        val id: String, val name: String, val role: ContactRole, val introducedIn: String? = null,
+        val latest: PhoneMessage? = null, val linkedPortraitId: String? = null
+    )
+    data class Inbox(
+        val worldId: String, val campaignId: String, val chapterId: String, val contacts: List<Contact>,
+        val campaignLinked: Boolean, val pulseCampaignLinked: Boolean
+    )
     data class SceneContext(val participantMemory: List<String>, val playthroughLore: List<String>)
     data class PendingText internal constructor(
         val target: Target, val contactId: String, val messageId: String, val timestamp: Long,
-        val request: PhoneTextRequest, internal val binding: String, internal val portrayal: String
+        val request: PhoneTextRequest, internal val binding: String, internal val portrayal: String,
+        internal val thread: ThreadKey, internal val revision: AppDataRevision,
+        internal val regeneration: PhoneStore.Regeneration? = null
     )
 
     class FeedPreview internal constructor(
         internal val target: Target,
         internal val store: PulseImportStore,
         val content: PulseImportStore.Preview,
+        internal val revision: AppDataRevision
     )
 
     private data class Resolved(
         val scope: PhoneScope, val chapterId: String, val ordinal: Int,
-        val available: List<Contact>, val currentActors: Set<String>
+        val available: List<Contact>, val currentActors: Set<String>,
+        val campaignLinked: Boolean, val localScope: PhoneScope, val localThreads: Set<String>,
+        val authoredPortrayals: Map<String, String>
     )
 
-    /** A phone requires an actual chapter and a Persona attached to it. */
+    /** An active Persona can text in a standalone story; publishing still requires a real Campaign. */
     suspend fun inbox(target: Target): Inbox = local {
         val state = resolve(target)
-        Inbox(state.scope.worldId,state.scope.campaignId,state.chapterId,state.available)
+        // A damaged Pulse cache must not block a separate feature like Texting.
+        val pulseShared = state.campaignLinked && runCatching { pulseScope(state) == state.scope }.getOrDefault(true)
+        val contacts = state.available.map { contact ->
+            val latest = if (!phone.existsOnDisk()) null else
+                phone.history(state.thread(contact.id), state.textChapter(contact.id), 1).lastOrNull()
+            contact.copy(latest = latest)
+        }.sortedWith(compareByDescending<Contact> { it.latest?.timestamp ?: Long.MIN_VALUE }.thenBy { it.name.lowercase() })
+        Inbox(state.scope.worldId, state.scope.campaignId, state.chapterId, contacts, state.campaignLinked, pulseShared)
     }
 
     suspend fun messages(target: Target, contactId: String): List<PhoneMessage> = local {
         val state=resolve(target)
-        phone.history(state.thread(contactId),state.ordinal,120)
+        phone.history(state.thread(contactId), state.textChapter(contactId), 120)
     }
 
     /** Persists the outgoing text and prepares one contained request, but does not send it. */
     suspend fun prepareText(target: Target, contactId: String, messageId: String, text: String, timestamp: Long): PendingText = local {
         val state=resolve(target)
         val thread=register(state,contactId)
-        phone.savePersonaText(thread,messageId,state.ordinal,text,timestamp)
+        phone.savePersonaText(thread,messageId,state.textChapter(contactId),text,timestamp)
         prepareExistingReply(state, target, contactId, messageId, timestamp)
     }
 
     suspend fun retryText(target: Target, contactId: String, pendingId: String): PendingText = local {
         val state = resolve(target)
-        val current = phone.history(state.thread(contactId), state.ordinal, 1).singleOrNull()
-        require(current != null && current.id == pendingId && current.speaker == Speaker.PERSONA && current.chapter == state.ordinal) {
+        val ordinal = state.textChapter(contactId)
+        val current = phone.history(state.thread(contactId), ordinal, 1).singleOrNull()
+        require(current != null && current.id == pendingId && current.speaker == Speaker.PERSONA && current.chapter == ordinal) {
             "This text can't be retried from this chapter."
         }
         prepareExistingReply(state, target, contactId, pendingId, current.timestamp)
+    }
+
+    suspend fun editText(target: Target, contactId: String, expectedMessage: PhoneMessage, text: String) = local {
+        val state = resolve(target)
+        phone.editMessage(state.thread(contactId), state.textChapter(contactId), expectedMessage, text.trim())
+    }
+
+    suspend fun deleteText(target: Target, contactId: String, expectedMessage: PhoneMessage) = local {
+        val state = resolve(target)
+        phone.deleteMessage(state.thread(contactId), state.textChapter(contactId), expectedMessage)
+    }
+
+    suspend fun prepareRegeneration(
+        target: Target, contactId: String, replyId: String, continuation: Boolean = false
+    ): PendingText = local {
+        val state = resolve(target)
+        val thread = state.thread(contactId)
+        val regeneration = phone.prepareRegeneration(thread, state.textChapter(contactId), replyId, continuation)
+        val source = regeneration.originalPersonaText
+        PendingText(target, contactId, source.id, source.timestamp, regeneration.request, state.chapterId,
+            contactPortrayal(state, contactId), thread, dataCoordinator.captureRevision(), regeneration)
     }
 
     private suspend fun prepareExistingReply(
         state: Resolved, target: Target, contactId: String, messageId: String, timestamp: Long
     ): PendingText {
         val thread = state.thread(contactId)
-        val portrayal = when {
-            contactId.startsWith("character:") -> database.characterDao().getCharacterById(contactId.substringAfter(':'))?.let {
-                listOf("Name: ${it.characterName}", it.personalityJson, it.voiceJson)
-            }
-            contactId.startsWith("npc:") -> database.npcDao().getDossier(contactId.substringAfter(':'))?.let {
-                listOf("Name: ${it.displayName}", it.role, it.personality)
-            }
-            else -> null
-        }.orEmpty().filterNotNull().filter(String::isNotBlank).joinToString("\n").take(2400)
-        return PendingText(target, contactId, messageId, timestamp, phone.prepareReply(thread,state.ordinal,messageId),
-            state.chapterId, portrayal)
+        return PendingText(target, contactId, messageId, timestamp,
+            phone.prepareReply(thread, state.textChapter(contactId), messageId),
+            state.chapterId, contactPortrayal(state, contactId), thread, dataCoordinator.captureRevision())
     }
 
-    /** For mock/testing or a future explicitly invoked provider adapter; never writes a Persona reply. */
-    suspend fun storeContactReply(pending: PendingText, replyId: String, text: String, timestamp: Long) = local {
-        val state=resolve(pending.target)
-        require(pending.binding == state.chapterId) { "The chapter changed before this reply arrived." }
-        val thread=register(state,pending.contactId)
-        phone.commitContactReply(thread,pending.messageId,replyId,state.ordinal,text,timestamp)
+    private suspend fun contactPortrayal(state: Resolved, contactId: String): String = when {
+        contactId.startsWith("character:") -> database.characterDao().getCharacterById(contactId.substringAfter(':'))?.let {
+            val manual = ManualCharacterFieldsCodec.toEditableFields(it)
+            listOf("Name: ${it.characterName}", manual.personality, manual.tone, it.voiceJson)
+        }
+        contactId.startsWith("npc:") -> database.npcDao().getDossier(contactId.substringAfter(':'))?.let {
+            listOf("Name: ${it.displayName}", it.role, it.personality)
+        }
+        else -> listOfNotNull(state.authoredPortrayals[contactId])
+    }.orEmpty().filterNotNull().filter(String::isNotBlank).joinToString("\n").take(2400)
+
+    suspend fun textGenerationDetails(
+        target: Target, contactId: String, replyId: String
+    ): PhoneGenerationDetails? = local {
+        val state = resolve(target)
+        phone.generationDetails(state.thread(contactId), state.textChapter(contactId), replyId)
+    }
+
+    /** A complete reply updates its exact target or appends once to the current pending text. */
+    suspend fun storeContactReply(
+        pending: PendingText, replyId: String, text: String, timestamp: Long,
+        details: PhoneGenerationDetails? = null
+    ) = local(pending.revision) {
+        val state = resolve(pending.target)
+        val thread = state.thread(pending.contactId)
+        require(pending.binding == state.chapterId && pending.thread == thread) {
+            "The chapter or thread changed before this reply arrived."
+        }
+        val cutoff = state.textChapter(pending.contactId)
+        val regeneration = pending.regeneration
+        if (regeneration == null) {
+            phone.commitContactReply(thread, pending.messageId, replyId, cutoff, text, timestamp, pending.request, details)
+        } else {
+            phone.commitRegeneration(thread, cutoff, regeneration, text, details)
+        }
     }
 
     suspend fun saveSelected(
@@ -102,15 +170,73 @@ class StoryPhoneActions(private val database: AppDatabase, context: Context) : A
         reviewedText: String, destination: Destination
     ): PhoneCarry = local {
         val state=resolve(target)
+        require(state.campaignLinked || destination == Destination.STORY_MEMORY) { CAMPAIGN_REQUIRED }
         val thread=state.thread(contactId)
-        phone.saveApproved(thread,approvedId,state.ordinal,destination,reviewedText,selectedIds)
+        phone.saveApproved(thread,approvedId,state.textChapter(contactId),destination,reviewedText,selectedIds)
+    }
+
+    /**
+     * Record only the specific reviewed note for the Persona and contact. A repeated confirmation
+     * of identical content and provenance is idempotent; no text is sent and no Story turn is added.
+     */
+    suspend fun addTextToStory(
+        target: Target, contactId: String, selectedId: String, reviewedText: String
+    ): PhoneCarry = addTextToStory(target, contactId, listOf(selectedId), reviewedText)
+
+    suspend fun addTextToStory(
+        target: Target, contactId: String, selectedIds: List<String>, reviewedText: String
+    ): PhoneCarry = local {
+        val state = resolve(target)
+        require(contactId.startsWith("character:") && contactId in state.currentActors) {
+            "Only Story Characters can recall these notes in their own Story replies."
+        }
+        val thread = state.thread(contactId)
+        val ordinal = state.textChapter(contactId)
+        val note = reviewedText.trim()
+        require(note.isNotEmpty() && note.length <= 4000) {
+            "Use a text memory of 1 to 4,000 characters."
+        }
+        val id = "text-story-note-" + digest(listOf(ordinal.toString()) + selectedIds + note)
+        phone.saveApproved(thread, id, ordinal, Destination.STORY_MEMORY, note, selectedIds)
+    }
+
+    /** Only exact active Character recipients may read the Persona's reviewed text notes. */
+    internal suspend fun approvedTextCarriesForCharacter(
+        target: Target, characterId: String
+    ): List<PhoneCarry> = local {
+        if (!phone.existsOnDisk()) return@local emptyList()
+        // Ordinary Story generation is a hot path. Resolve just the exact active
+        // participants and current chapter, not every NPC/contact in the Campaign inbox.
+        database.withTransaction {
+            val chats = database.chatDao()
+            val chat = chats.getChatById(target.chatId)
+            if (chat == null || chat.contextResetOrderIndex != null ||
+                chats.getChatParticipant(target.chatId, characterId)?.isActive != true ||
+                chats.getPersonaParticipantsForChat(target.chatId).first()
+                    .none { it.isActive && it.personaId == target.personaId }
+            ) return@withTransaction emptyList()
+            val contactId = "character:$characterId"
+            val localId = "story-only:" + digest(listOf(target.chatId))
+            val localThread = ThreadKey(PhoneScope(localId, localId, target.personaId), contactId)
+            val campaignDao = database.campaignDao()
+            val chapter = campaignDao.chapterForChat(target.chatId)
+            if (chapter == null || phone.hasContact(localThread)) {
+                return@withTransaction phone.recentApprovedStoryCarries(localThread, 1)
+            }
+            val campaign = campaignDao.getCampaign(chapter.campaignId)
+                ?: return@withTransaction emptyList()
+            if (chapter.ordinal !in 1..Int.MAX_VALUE.toLong()) return@withTransaction emptyList()
+            val linkedThread = ThreadKey(PhoneScope(campaign.worldId, campaign.campaignId, target.personaId), contactId)
+            phone.recentApprovedStoryCarries(linkedThread, chapter.ordinal.toInt())
+        }
     }
 
     /** Stores the reviewed note on this playthrough's Campaign, not a narrator-wide or World prompt. */
     suspend fun saveCampaignNote(target: Target, contactId: String, carryId: String, title: String): String = local {
         require(title.isNotBlank() && title.length <= 160) { "Use a title of 1 to 160 characters." }
         val state = resolve(target)
-        val source = requireNotNull(phone.playthroughNote(state.thread(contactId), carryId, state.ordinal)) {
+        require(state.campaignLinked) { CAMPAIGN_REQUIRED }
+        val source = requireNotNull(phone.playthroughNote(state.thread(contactId), carryId, state.textChapter(contactId))) {
             "Select a reviewed note from this thread."
         }
         val itemId = "phone-note-" + digest(listOf(state.scope.worldId,state.scope.campaignId,state.scope.personaId,contactId,carryId))
@@ -126,7 +252,7 @@ class StoryPhoneActions(private val database: AppDatabase, context: Context) : A
 
     suspend fun pendingCanonDraftIds(target: Target, contactId: String): List<String> = local {
         val state=resolve(target)
-        phone.pendingWorldDrafts(state.thread(contactId),state.ordinal).map { it.id }
+        phone.pendingWorldDrafts(state.thread(contactId),state.textChapter(contactId)).map { it.id }
     }
 
     /**
@@ -136,7 +262,8 @@ class StoryPhoneActions(private val database: AppDatabase, context: Context) : A
     suspend fun queueWorldReview(target: Target, contactId: String, approvedId: String, title: String): String = local {
         require(title.isNotBlank() && title.length <= 160) { "Use a title of 1 to 160 characters." }
         val state=resolve(target)
-        val source=requireNotNull(phone.pendingWorldDrafts(state.thread(contactId),state.ordinal).find { it.id==approvedId }) {
+        require(state.campaignLinked) { CAMPAIGN_REQUIRED }
+        val source=requireNotNull(phone.pendingWorldDrafts(state.thread(contactId),state.textChapter(contactId)).find { it.id==approvedId }) {
             "Select a saved World Canon draft from this contact."
         }
         val eventId="phone-draft-" + digest(listOf(state.scope.worldId,state.scope.campaignId,state.scope.personaId,contactId,approvedId))
@@ -154,20 +281,24 @@ class StoryPhoneActions(private val database: AppDatabase, context: Context) : A
     suspend fun sceneContext(target: Target, actorContactId: String?, replay: Boolean = false): SceneContext = local {
         if (replay) return@local SceneContext(emptyList(),emptyList())
         val state=resolve(target)
-        val memory = if (actorContactId != null && actorContactId in state.currentActors)
-            phone.approvedStoryMemory(state.scope,actorContactId,state.ordinal) else emptyList()
+        val memory = if (actorContactId != null && actorContactId in state.currentActors) {
+            val key = state.thread(actorContactId)
+            phone.approvedStoryMemory(key.scope, actorContactId, state.textChapter(actorContactId))
+        } else emptyList()
         SceneContext(memory,phone.approvedPlaythroughLore(state.scope,state.ordinal))
     }
 
     suspend fun previewFeedPack(target: Target, bytes: ByteArray): FeedPreview = local {
         val state=resolve(target)
-        val store=storeFor(state)
-        FeedPreview(target,store,store.preview(bytes,state.scope.worldId,state.scope.campaignId))
+        val scope = pulseScope(state)
+        val store = storeFor(scope)
+        FeedPreview(target, store, store.preview(bytes, scope.worldId, scope.campaignId), dataCoordinator.captureRevision())
     }
 
-    suspend fun importReviewedPack(preview: FeedPreview, useStarter: Boolean): PulseImportStore.Receipt = local {
+    suspend fun importReviewedPack(preview: FeedPreview, useStarter: Boolean): PulseImportStore.Receipt = local(preview.revision) {
         val state=resolve(preview.target)
-        require(state.scope.worldId==preview.content.worldId && state.scope.campaignId==preview.content.campaignId) {
+        val scope = pulseScope(state)
+        require(scope.worldId == preview.content.worldId && scope.campaignId == preview.content.campaignId) {
             "The chapter changed after preview. Open the import again."
         }
         preview.store.apply(preview.content,useStarter)
@@ -175,46 +306,137 @@ class StoryPhoneActions(private val database: AppDatabase, context: Context) : A
 
     suspend fun manualFeedPreview(target: Target, starter: String, platform: String, events: List<String>) = local {
         val state=resolve(target)
-        PulseRefreshPlanner(storeFor(state)).prepareManualRefresh(state.scope.worldId,state.scope.campaignId,starter,platform,events)
+        val scope = pulseScope(state)
+        PulseRefreshPlanner(storeFor(scope)).prepareManualRefresh(scope.worldId, scope.campaignId, starter, platform, events)
     }
 
     class PendingPulse internal constructor(
         internal val target: Target, internal val world: String, internal val campaign: String,
         internal val chapter: String, internal val starter: String, internal val platform: String,
-        val request: PulseRefreshPlanner.RequestPreview
+        val request: PulseRefreshPlanner.RequestPreview,
+        internal val revision: AppDataRevision
     )
 
     suspend fun preparePulse(target: Target, starter: String, platform: String, events: List<String>): PendingPulse = local {
         val state = resolve(target)
-        val world = state.scope.worldId
-        val campaign = state.scope.campaignId
+        val scope = pulseScope(state)
+        val world = scope.worldId
+        val campaign = scope.campaignId
         PendingPulse(target, world, campaign, state.chapterId, starter, platform,
-            PulseRefreshPlanner(storeFor(state)).prepareManualRefresh(world, campaign, starter, platform, events))
+            PulseRefreshPlanner(storeFor(scope)).prepareManualRefresh(world, campaign, starter, platform, events),
+            dataCoordinator.captureRevision())
     }
 
-    suspend fun publishPulse(pending: PendingPulse, posts: List<PulseGeneratedPost>): Int = local {
+    suspend fun publishPulse(pending: PendingPulse, posts: List<PulseGeneratedPost>, details: Map<String, String> = emptyMap()): Int = local(pending.revision) {
         val state = resolve(pending.target)
-        require(state.scope.worldId == pending.world && state.scope.campaignId == pending.campaign &&
+        val scope = pulseScope(state)
+        require(scope.worldId == pending.world && scope.campaignId == pending.campaign &&
             state.chapterId == pending.chapter) { "The playthrough changed. Open the feed and start a new preview." }
-        storeFor(state).publishReviewedBatch(pending.world, pending.campaign, pending.starter, pending.platform,
-            pending.request.events.map { it.id }.toSet(), pending.request.maxPosts, posts)
+        storeFor(scope).publishReviewedBatch(pending.world, pending.campaign, pending.starter, pending.platform,
+            pending.request.events.map { it.id }.toSet(), pending.request.maxPosts, posts, details)
     }
 
-    data class FeedReply(val byline: String, val kind: String, val text: String)
-    data class FeedPost(val id: String, val byline: String, val kind: String, val text: String, val replies: List<FeedReply>)
-    data class FeedChannel(val id: String, val name: String, val posts: List<FeedPost>)
+    data class PulseGeneration(val accountId: String, val eventId: String)
+    data class FeedReply(val byline: String, val kind: String, val text: String, val id: String,
+        val generation: PulseGeneration? = null, val details: Map<String, String> = emptyMap())
+    data class FeedPost(
+        val id: String, val byline: String, val kind: String, val text: String, val replies: List<FeedReply>,
+        val liked: Boolean = false, val likes: Int = 0, val sharedEvent: Boolean = false,
+        val generation: PulseGeneration? = null, val details: Map<String, String> = emptyMap()
+    )
+    data class FeedChannel(
+        val id: String, val name: String, val posts: List<FeedPost>,
+        val publicEvents: List<PulseRefreshPlanner.PublicEvent> = emptyList(),
+        val canGenerate: Boolean = false,
+        val style: String = "timeline"
+    )
     data class FeedPack(
         val id: String, val name: String, val channels: List<FeedChannel>,
         val publicEvents: List<PulseRefreshPlanner.PublicEvent> = emptyList()
     )
 
-    /** Display only the selected campaign's reviewed starter. World-only templates have no posts. */
+    /** A standalone feed can be used without a hand-authored pack. Import adds richer platforms/voices. */
+    suspend fun createDefaultFeed(target: Target): String = local {
+        val state = resolve(target)
+        val scope = pulseScope(state)
+        val store = storeFor(scope)
+        val config = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Story Feed","platforms":[{"id":"timeline","name":"Timeline","style":"timeline"}],"accounts":[{"id":"local_regular","platformId":"timeline","handle":"localregular","displayName":"Local Regular","role":"Public commenter"}]}"""
+        // Do not put a newly created feed into the whole linked World: keep its participation in this playthrough.
+        store.apply(store.preview(config.toByteArray(), scope.worldId, scope.campaignId)).templateId
+    }
+
+    suspend fun postAsPersona(target: Target, pack: String, channel: String, text: String, sharePublicEvent: Boolean) = local {
+        val state = resolve(target)
+        val scope = pulseScope(state)
+        storeFor(scope).publishAsPersona(scope.worldId, scope.campaignId, pack, channel,
+            target.personaId, personaPublicName(target), text, sharePublicEvent)
+    }
+
+    suspend fun replyAsPersona(target: Target, pack: String, channel: String, post: String, text: String) = local {
+        val state = resolve(target)
+        val scope = pulseScope(state)
+        storeFor(scope).replyAsPersona(scope.worldId, scope.campaignId, pack, channel, post,
+            target.personaId, personaPublicName(target), text)
+    }
+
+    suspend fun togglePulseLike(target: Target, pack: String, channel: String, post: String): Boolean = local {
+        val state = resolve(target)
+        val scope = pulseScope(state)
+        storeFor(scope).toggleLike(scope.worldId, scope.campaignId, pack, channel, post, target.personaId)
+    }
+
+    suspend fun editPulseMessage(target: Target, pack: String, channel: String, post: String,
+                                  reply: String?, original: String, replacement: String?,
+                                  details: Map<String, String>? = null,
+                                  expectedRevision: AppDataRevision = dataCoordinator.captureRevision()) = local(expectedRevision) {
+        val scope = pulseScope(resolve(target))
+        storeFor(scope).editMessage(scope.worldId, scope.campaignId, pack, channel, post,
+            reply, original, replacement, details)
+    }
+
+    suspend fun preparePulseFromMessage(target: Target, pack: String, channel: String, generation: PulseGeneration): PendingPulse =
+        local {
+            val state = resolve(target)
+            val scope = pulseScope(state)
+            val request = PulseRefreshPlanner(storeFor(scope)).prepareManualRefresh(
+                scope.worldId, scope.campaignId, pack, channel, listOf(generation.eventId), maxPosts = 1
+            )
+            val owner = requireNotNull(request.accounts.firstOrNull { it.id == generation.accountId }) {
+                "This account is no longer available."
+            }
+            PendingPulse(target, scope.worldId, scope.campaignId, state.chapterId, pack, channel,
+                request.copy(accounts = listOf(owner)), dataCoordinator.captureRevision())
+        }
+
+    private suspend fun personaPublicName(target: Target): String =
+        requireNotNull(database.personaDao().getPersonaById(target.personaId)) { "This Persona no longer exists." }
+            .personaName.trim().take(120).ifBlank { "Persona" }
+
+    suspend fun savePulseToStory(target: Target, packId: String, channelId: String, postId: String, replyId: String? = null): Unit = local {
+        val channel = feed(target).firstOrNull { it.id == packId }?.channels?.firstOrNull { it.id == channelId }
+        val post = requireNotNull(channel?.posts?.firstOrNull { it.id == postId }) { "This post is no longer in the feed." }
+        val reply = replyId?.let { id -> requireNotNull(post.replies.firstOrNull { it.id == id }) { "This reply is no longer in the feed." } }
+        val selectedKind = reply?.kind ?: post.kind
+        val rumor = selectedKind == "rumor"
+        val byline = reply?.byline ?: post.byline
+        val text = reply?.text ?: post.text
+        val note = if (rumor) "Unverified public rumor by $byline on World Pulse (do not treat as established fact): $text"
+            else "Public World Pulse ${if (reply == null) "post" else "reply"} by $byline: $text"
+        com.example.domain.repository.StoryMemoryRepository(database, dataCoordinator).savePublicPulse(
+            target.chatId, "pulse-" + digest(listOf(target.chatId, packId, channelId, postId, replyId.orEmpty())), note, rumor
+        )
+    }
+
+    /** Display only this story or playthrough's reviewed starter, not posts from sibling stories. */
     suspend fun feed(target: Target): List<FeedPack> = local {
         val state = resolve(target)
-        val store = storeFor(state)
-        val templates = store.templates(state.scope.worldId)
-        val starters = store.campaignStarters(state.scope.worldId, state.scope.campaignId)
-        val pure = templates.filterKeys { id -> starters.values.none { it.templateId == id } }
+        val scope = pulseScope(state)
+        val store = storeFor(scope)
+        val templates = store.templates(scope.worldId)
+        val starters = store.campaignStarters(scope.worldId, scope.campaignId)
+        val pure = templates.filterKeys { id -> starters.values.none { it.templateId == id } ||
+            // A template-only feed with player activity must stay visible if a starter is imported later.
+            hasPulseParticipation(store, scope, id, templates.getValue(id)) }
             .map { (id, template) -> Triple(id, template, null) }
         val withPosts = starters.mapNotNull { (id, starter) ->
             templates[starter.templateId]?.let { Triple(id, it, starter.stateJson) }
@@ -227,38 +449,74 @@ class StoryPhoneActions(private val database: AppDatabase, context: Context) : A
             val events = starterObject?.getJSONArray("publicEvents")?.objects().orEmpty()
                 .filter { it.getString("visibility") == "public" }
                 .map { PulseRefreshPlanner.PublicEvent(it.getString("id"), it.getString("summary")) }
-            val generated = if (starter == null) emptyList() else
-                store.publishedPosts(state.scope.worldId, state.scope.campaignId, id)
             fun byline(account: JSONObject) = "${account.getString("displayName")} · @" + account.getString("handle").removePrefix("@")
-            FeedPack(id, config.getString("name"), config.getJSONArray("platforms").objects().map { platform ->
+            val channels = config.getJSONArray("platforms").objects().map { platform ->
                 val platformId = platform.getString("id")
-                val generatedHere = generated.asReversed().mapNotNull { post ->
-                    val owner = accounts[post.accountId]?.takeIf { it.getString("platformId") == platformId }
-                        ?: return@mapNotNull null
-                    FeedPost(post.id, byline(owner), post.kind, post.text, emptyList())
+                val participation = store.participation(scope.worldId, scope.campaignId, id, platformId)
+                val generatedHere = store.publishedPosts(scope.worldId, scope.campaignId, id, platformId)
+                    .asReversed().filter { accounts[it.accountId]?.getString("platformId") == platformId }
+                val personaIds = participation.posts.map { it.id }.toSet()
+                fun withEngagement(post: FeedPost): FeedPost? {
+                    val revision = participation.revisions[post.id]
+                    if (revision?.deleted == true) return null
+                    val likes = participation.likes[post.id].orEmpty()
+                    val replies = participation.replies[post.id].orEmpty().map { FeedReply(it.name, "persona", it.text, it.id) }
+                    return post.copy(text = revision?.text ?: post.text,
+                        kind = if (post.kind == "rumor" || revision?.details?.get("_rumor") == "true") "rumor" else post.kind,
+                        details = (revision?.details?.takeIf { it.isNotEmpty() } ?: post.details) - "_rumor",
+                        likes = likes.size, liked = target.personaId in likes,
+                        replies = (post.replies + replies).mapNotNull { reply ->
+                            val edit = participation.revisions[store.messageKey(post.id, reply.id)]
+                            if (edit?.deleted == true) null else reply.copy(text = edit?.text ?: reply.text,
+                                kind = if (reply.kind == "rumor" || edit?.details?.get("_rumor") == "true") "rumor" else reply.kind,
+                                details = (edit?.details?.takeIf { it.isNotEmpty() } ?: reply.details) - "_rumor")
+                        })
                 }
-                FeedChannel(platformId, platform.getString("name"), generatedHere + posts.mapNotNull { post ->
+                val personaPosts = participation.posts.asReversed().mapNotNull { post ->
+                    val reactions = generatedHere.filter { it.eventId == post.id }.map {
+                        FeedReply(byline(accounts.getValue(it.accountId)), it.kind, it.text, it.id,
+                            PulseGeneration(it.accountId, it.eventId), it.details)
+                    }
+                    withEngagement(FeedPost(post.id, post.name, "persona", post.text, reactions, sharedEvent = post.sharedEvent))
+                }
+                val generated = generatedHere.filterNot { it.eventId in personaIds }.mapNotNull { post ->
+                    withEngagement(FeedPost(post.id, byline(accounts.getValue(post.accountId)), post.kind, post.text, emptyList(),
+                        generation = PulseGeneration(post.accountId, post.eventId), details = post.details))
+                }
+                val starterPosts = posts.mapNotNull { post ->
                     val owner = accounts[post.getString("accountId")]?.takeIf { it.getString("platformId") == platformId }
                         ?: return@mapNotNull null
-                    FeedPost(post.getString("id"), byline(owner), post.getString("kind"), post.getString("text"),
+                    withEngagement(FeedPost(post.getString("id"), byline(owner), post.getString("kind"), post.getString("text"),
                         post.optJSONArray("replies")?.objects().orEmpty().mapNotNull { reply ->
                             accounts[reply.getString("accountId")]?.let { author ->
-                                FeedReply(byline(author), reply.getString("kind"), reply.getString("text"))
+                                FeedReply(byline(author), reply.getString("kind"), reply.getString("text"), reply.getString("id"))
                             }
-                        })
-                })
-            }, events)
+                        }))
+                }
+                val shared = personaPosts.filter { it.sharedEvent }.map { PulseRefreshPlanner.PublicEvent(it.id, it.text) }
+                FeedChannel(platformId, platform.getString("name"), personaPosts + generated + starterPosts,
+                    events + shared, accounts.values.any { it.getString("platformId") == platformId }, platform.getString("style"))
+            }
+            FeedPack(id, config.getString("name"), channels, events)
         }
     }
+
+    private fun hasPulseParticipation(store: PulseImportStore, scope: PhoneScope, id: String, template: String): Boolean =
+        JSONObject(template).getJSONArray("platforms").objects().any { row ->
+            val social = store.participation(scope.worldId, scope.campaignId, id, row.getString("id"))
+            social.posts.isNotEmpty() || social.replies.isNotEmpty() || social.likes.isNotEmpty()
+        }
 
     private fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObject(it) }
 
     private suspend fun resolve(target: Target): Resolved = database.withTransaction {
         val chats=database.chatDao()
         val campaignDao=database.campaignDao()
-        val chapter=requireNotNull(campaignDao.chapterForChat(target.chatId)) { "Link this chat as a campaign chapter to use the Phone." }
-        val campaign=requireNotNull(campaignDao.getCampaign(chapter.campaignId))
-        require(chapter.ordinal in 1..Int.MAX_VALUE.toLong()) { "Chapter number is out of range." }
+        val chapter = campaignDao.chapterForChat(target.chatId)
+        val campaign = chapter?.let { requireNotNull(campaignDao.getCampaign(it.campaignId)) }
+        if (chapter != null) require(chapter.ordinal in 1..Int.MAX_VALUE.toLong()) { "Chapter number is out of range." }
+        val localId = "story-only:" + digest(listOf(target.chatId))
+        val localScope = PhoneScope(localId, localId, target.personaId)
         require(chats.getPersonaParticipantsForChat(target.chatId).first().any { it.personaId==target.personaId && it.isActive }) {
             "This Persona is not active in the selected chapter."
         }
@@ -267,38 +525,68 @@ class StoryPhoneActions(private val database: AppDatabase, context: Context) : A
         val leads=summary.characters.filter { it.characterId in leadIds }.map {
             Contact("character:${it.characterId}",it.displayName,ContactRole.LEAD)
         }
-        val prior=campaignDao.chapters(campaign.campaignId).filter { it.ordinal<=chapter.ordinal }
-        val npcs=prior.flatMap { earlier ->
-            val eligible=earlier.chatId==target.chatId || chats.getPersonaParticipantsForChat(earlier.chatId).first()
-                .any { it.personaId==target.personaId && it.isActive }
-            if(!eligible) emptyList() else database.npcDao().getDossiers(earlier.chatId).map {
-                Contact("npc:${it.npcId}",it.displayName,ContactRole.NPC,earlier.title)
+        val chapters = if (chapter != null && campaign != null)
+            campaignDao.chapters(campaign.campaignId).filter { it.ordinal <= chapter.ordinal }
+                .map { it.chatId to it.title }
+        else listOf(target.chatId to null)
+        val npcs = chapters.flatMap { (chatId, title) ->
+            val eligible = chatId == target.chatId || chats.getPersonaParticipantsForChat(chatId).first()
+                .any { it.personaId == target.personaId && it.isActive }
+            if (!eligible) emptyList() else database.npcDao().getDossiers(chatId).map {
+                Contact("npc:${it.npcId}", it.displayName, ContactRole.NPC, title)
             }
         }
-        val currentNpcIds=database.npcDao().getDossiers(target.chatId).map { "npc:${it.npcId}" }
-        Resolved(PhoneScope(campaign.worldId,campaign.campaignId,target.personaId),chapter.chapterId,chapter.ordinal.toInt(),
-            leads+npcs,(leads.map { it.id } + currentNpcIds).toSet())
+        val currentNpcIds = database.npcDao().getDossiers(target.chatId).map { "npc:${it.npcId}" }
+        val authored = database.scenarioDao().session(target.chatId)?.let { ScenarioCodec.decode(it.definitionJson).npcs }.orEmpty()
+        // Scenario templates can be reused; their authored NPC IDs are local to this Story.
+        val authoredById = authored.associateBy { "scenario:" + digest(listOf(target.chatId, it.npcId)) }
+        val authoredContacts = authoredById.map { (id, npc) ->
+            Contact(id, npc.name.ifBlank { "NPC" }, ContactRole.NPC, chapter?.title, linkedPortraitId = npc.sourceCharacterId)
+        }
+        val scope = if (campaign == null) localScope else PhoneScope(campaign.worldId, campaign.campaignId, target.personaId)
+        Resolved(scope, chapter?.chapterId ?: localId, chapter?.ordinal?.toInt() ?: 1,
+            (leads + npcs + authoredContacts).distinctBy { it.id },
+            (leads.map { it.id } + currentNpcIds + authoredById.keys).toSet(),
+            campaign != null, localScope,
+            if (campaign == null) emptySet() else phone.contacts(localScope).map { it.id }.toSet(),
+            authoredById.mapValues { (_, npc) ->
+                listOf("Name: ${npc.name}", npc.personality, npc.narrativeRole).filter(String::isNotBlank).joinToString("\n")
+            })
     }
 
     private fun Resolved.thread(contactId: String): ThreadKey {
         require(available.any { it.id==contactId }) { "This contact is not available in the selected chapter." }
-        return ThreadKey(scope,contactId)
+        return ThreadKey(if (contactId in localThreads) localScope else scope, contactId)
     }
+    private fun Resolved.textChapter(contactId: String): Int = if (contactId in localThreads) 1 else ordinal
 
     private fun register(state: Resolved, contactId: String): ThreadKey = state.thread(contactId).also { key ->
         val contact=state.available.first { it.id==contactId }
-        phone.registerContact(key,contact.role,contact.name)
+        phone.registerContact(key,contact.role,contact.name.take(120).ifBlank { "Contact" })
     }
 
-    private fun storeFor(state: Resolved) = PulseImportStore(pulseDirectory,object:PulseImportStore.Membership {
-        override fun worldExists(worldId: String) = state.scope.worldId==worldId
+    // An already-populated local feed stays with its Story if one later links a Campaign.
+    // Never promote previously local posts to a shared timeline just by linking the Story.
+    private fun pulseScope(state: Resolved): PhoneScope =
+        if (!state.campaignLinked || storeFor(state.localScope).templates(state.localScope.worldId).isNotEmpty())
+            state.localScope else state.scope
+
+    private fun storeFor(scope: PhoneScope) = PulseImportStore(pulseDirectory, object : PulseImportStore.Membership {
+        override fun worldExists(worldId: String) = scope.worldId == worldId
         override fun campaignBelongsToWorld(worldId: String, campaignId: String) =
-            state.scope.worldId==worldId && state.scope.campaignId==campaignId
+            scope.worldId == worldId && scope.campaignId == campaignId
     })
+
+    private companion object {
+        const val CAMPAIGN_REQUIRED = "Link this Story to a Campaign to save texts to Campaign lore or World Canon."
+    }
 
     private fun digest(parts: List<String>): String =
         MessageDigest.getInstance("SHA-256").digest(parts.joinToString("\u0000").toByteArray()).joinToString("") { "%02x".format(it) }
 
-    private suspend fun <T> local(block: suspend () -> T): T = withContext(Dispatchers.IO) { block() }
+    private suspend fun <T> local(
+        revision: AppDataRevision = dataCoordinator.captureRevision(),
+        block: suspend () -> T
+    ): T = withContext(Dispatchers.IO) { dataCoordinator.withMutation(revision, block) }
     override fun close() = phone.close()
 }

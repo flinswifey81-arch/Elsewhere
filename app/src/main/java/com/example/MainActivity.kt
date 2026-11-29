@@ -9,6 +9,8 @@ import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
 import androidx.compose.runtime.mutableStateOf
 import com.example.domain.repository.AppearanceSettings
 import com.example.domain.repository.ThemeMode
@@ -49,6 +51,11 @@ class MainActivity : ComponentActivity() {
                 ThemeMode.LIGHT -> false
             }
             
+            SideEffect {
+                // The app can use a dark theme even when the device theme is light.
+                WindowCompat.getInsetsController(window, window.decorView)
+                    .isAppearanceLightStatusBars = !darkTheme
+            }
             AppTheme(
                 darkTheme = darkTheme,
                 appearanceSettings = appearanceSettings

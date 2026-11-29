@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.MoreVert
@@ -102,7 +103,8 @@ fun ChatDetailScreen(
     onNavigateToNpcBank: () -> Unit = {},
     onNavigateToScenarioSessionEditor: () -> Unit = {},
     modifier: Modifier = Modifier,
-    onNavigateToPhone: (() -> Unit)? = null
+    onNavigateToPhone: (() -> Unit)? = null,
+    keyboardInsets: WindowInsets = WindowInsets.ime
 ) {
     // Navigation ordinarily destroys a screen-scoped ViewModel on exit. Use one application-
     // owned store per chat so switching chats cannot cancel a pending provider response.
@@ -131,7 +133,8 @@ fun ChatDetailScreen(
             npcRepository = appContainer.npcRepository,
             npcOutputParser = appContainer.npcOutputParser,
             generationLifecycle = appContainer.generationNotifications,
-            storyMemoryRepository = appContainer.storyMemoryRepository
+            storyMemoryRepository = appContainer.storyMemoryRepository,
+            storyPhone = appContainer.storyPhone
         )
     )
 
@@ -145,7 +148,7 @@ fun ChatDetailScreen(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { /* Notification denial never blocks generation. */ }
-    val askForNotificationPermissionOnce = {
+    val askForNotificationPermissionOnce: () -> Unit = {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED
@@ -155,12 +158,21 @@ fun ChatDetailScreen(
             )
             if (!preferences.getBoolean("permission_asked", false)) {
                 preferences.edit().putBoolean("permission_asked", true).apply()
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                // An unavailable permission dialog must never swallow a Send.
+                runCatching { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
             }
         }
     }
 
     val uiState by viewModel.uiState.collectAsState()
+    val linkedStoryLabel by produceState<String?>(null, chatId, onNavigateToPhone != null) {
+        if (onNavigateToPhone == null) return@produceState
+        val campaigns = appContainer.campaignRepository
+        val campaign = campaigns?.campaignForChat(chatId) ?: return@produceState
+        val chapter = campaigns?.chapters(campaign.campaignId)?.firstOrNull { it.chatId == chatId }
+        val world = appContainer.worldRepository?.getWorld(campaign.worldId)
+        value = listOfNotNull(world?.title, campaign.title, chapter?.title).joinToString(" · ")
+    }
     val npcFlow = remember(chatId, appContainer.npcRepository) {
         appContainer.npcRepository?.observeProjectedDossiers(chatId)
     }
@@ -322,8 +334,18 @@ fun ChatDetailScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    val title = (uiState as? ChatUiState.Success)?.chatSummary?.chat?.displayName ?: "Chat"
-                    Text(text = title, maxLines = 1)
+                    val story = (uiState as? ChatUiState.Success)?.chatSummary?.chat
+                    if (onNavigateToPhone == null) Text(text = story?.displayName ?: "Chat", maxLines = 1)
+                    else Column {
+                        Text(text = story?.displayName ?: "Story", maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                        story?.chatType?.let { type ->
+                            val mode = type.name.lowercase().replaceFirstChar { it.uppercaseChar() }
+                            Text(listOfNotNull(mode, linkedStoryLabel).joinToString(" · "), maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
                 },
                 navigationIcon = {
                     IconButton(onClick = onNavigateBack) {
@@ -331,6 +353,10 @@ fun ChatDetailScreen(
                     }
                 },
                 actions = {
+                    if (onNavigateToPhone != null) IconButton(onClick = onNavigateToPhone,
+                        modifier = Modifier.testTag("story_phone_shortcut")) {
+                        Icon(Icons.Default.PhoneAndroid, "Persona’s Phone")
+                    }
                     Box {
                         val successState = uiState as? ChatUiState.Success
                         val toolActionsEnabled = successState != null &&
@@ -473,6 +499,11 @@ fun ChatDetailScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                // Resize the transcript's viewport, not the composer itself.
+                // Padding a growing focused field can move the whole window
+                // above the status bar when Android pans to reveal its caret.
+                .windowInsetsPadding(keyboardInsets)
         ) {
             when (val state = uiState) {
                 is ChatUiState.Loading -> {
@@ -662,8 +693,7 @@ fun ChatDetailScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(8.dp)
-                                    .imePadding(),
+                                    .padding(8.dp),
                                 horizontalArrangement = Arrangement.SpaceEvenly
                             ) {
                                 Button(
@@ -724,6 +754,11 @@ fun ChatDetailScreen(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Column(modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                                    if (onNavigateToPhone != null) state.chatSummary.personas.firstOrNull()?.let { owner ->
+                                        Text("Writing as ${owner.personaName}", Modifier.padding(start = 8.dp, bottom = 4.dp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            style = MaterialTheme.typography.labelMedium)
+                                    }
                                     if (state.draftAttachments.isNotEmpty()) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -764,7 +799,7 @@ fun ChatDetailScreen(
                                         OutlinedTextField(
                                         value = draft,
                                         onValueChange = viewModel::onDraftChanged,
-                                        modifier = Modifier.weight(1f),
+                                        modifier = Modifier.weight(1f).testTag("story_text_composer"),
                                         placeholder = { Text("Type a message...") },
                                         maxLines = 5,
                                         shape = MaterialTheme.shapes.medium,
@@ -1836,7 +1871,8 @@ fun MessageMenu(
     onContinue: (() -> Unit)?,
     onShowMetadata: (() -> Unit)?,
     mutationsEnabled: Boolean = true,
-    onSaveMemory: (() -> Unit)? = null
+    onSaveMemory: (() -> Unit)? = null,
+    saveMemoryLabel: String = "Save as Story Memory"
 ) {
     DropdownMenu(
         expanded = expanded,
@@ -1848,7 +1884,7 @@ fun MessageMenu(
         )
         if (onSaveMemory != null) {
             DropdownMenuItem(
-                text = { Text("Save as Story Memory") },
+                text = { Text(saveMemoryLabel) },
                 onClick = { onDismiss(); onSaveMemory() },
                 enabled = mutationsEnabled
             )

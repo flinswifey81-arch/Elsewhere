@@ -26,8 +26,8 @@ import com.example.domain.memory.StoryMemoryPromptBudget
 import com.example.domain.compiler.PromptOptionalContextFitter
 import com.example.domain.compiler.PromptOptionalContextChoices
 import com.example.domain.compiler.PromptOptionalContextFit
-import com.example.domain.compiler.ScenarioPromptDetail
-import com.example.domain.compiler.ScenarioPromptBudget
+import com.example.domain.compiler.ScenarioRequestAssembler
+import com.example.domain.compiler.ScenarioRequestBlocked
 import com.example.domain.memory.StoryMemoryRecord
 import com.example.domain.coop.CoopGenerationCommand
 import com.example.domain.coop.CoopGenerationRequestPayload
@@ -192,7 +192,8 @@ class ChatDetailViewModel(
     private val scenarioRepository: com.example.domain.repository.ScenarioRepository? = null,
     private val storyOutputParserFactory: () -> StoryOutputParser = ::StoryOutputParser,
     private val generationLifecycle: GenerationLifecycleReporter? = null,
-    private val storyMemoryRepository: StoryMemoryRepository? = null
+    private val storyMemoryRepository: StoryMemoryRepository? = null,
+    private val storyPhone: com.example.phone.StoryPhoneActions? = null
 ) : ViewModel() {
 
     private companion object {
@@ -1456,146 +1457,30 @@ class ChatDetailViewModel(
     }
 
     private suspend fun prepareScenario(
+        chat: ChatSummary, settings: ChatSettingsEntity,
         current: MessageEntity, history: List<MessageEntity>, continuation: Boolean,
         includePlaythrough: Boolean, historicalReplay: Boolean
     ): PreparedGeneration? {
-        val settings = chatRepository.getEffectiveChatSettings(chatId) ?: currentChatSettings ?: return null
-        val session = scenarioRepository?.session(chatId)
-        if (session == null) {
-            updateSuccessState { it.copy(generationError = "This playthrough's scenario configuration is unavailable.") }
-            return null
-        }
-        val latestPersonaMessage = current.takeIf { it.speakerType == SpeakerType.PERSONA }
-            ?: history.lastOrNull { it.speakerType == SpeakerType.PERSONA }
-        val personaId = latestPersonaMessage?.speakerId
-            ?: chatSummary?.personas?.firstOrNull()?.personaId ?: return null
-        val persona = personaRepository.getPersonaById(personaId) ?: return null
-        if (settings.providerRoutingMode == com.example.data.model.ProviderRoutingMode.LOCK && settings.providerEndpoint.isNullOrBlank()) {
-            updateSuccessState { it.copy(generationError = "Locked routing requires a selected provider endpoint.") }
-            return null
-        }
-        val modelId = settings.selectedModelId ?: "openrouter/auto"
-        val source = latestPersonaMessage?.takeUnless { continuation }
-        val images = source?.let { messageAttachmentRepository?.providerImagesForMessage(it.messageId) }.orEmpty()
-        if (images.isNotEmpty() && modelProvider.supportsImageInput(modelId) != true) {
-            updateSuccessState { it.copy(generationError = "Choose a model with confirmed image input support, then retry.") }
-            return null
-        }
-        val summary = ContextResetPolicy.eligibleSummary(memoryRepository.getSummaryOnce(chatId), chatSummary?.chat?.contextResetOrderIndex)
-            ?.takeIf { it.summarizedThroughOrderIndex < current.orderIndex }?.summary
-        val selectedStoryMemories = storyMemoryRepository?.retrieveForGeneration(
-            chatId = chatId,
-            recipient = StoryActorRef(StoryActorKind.NARRATOR, "narrator:$chatId"),
-            sceneText = searchScene(history, current)
-        )?.selected.orEmpty()
-        val scenarioLegacyCandidates = memoryRepository.getMemoriesOnce(chatId, "narrator:$chatId")
-        val legacyMemories = LegacyMemoryEligibilityFilter.eligible(
-            memories = scenarioLegacyCandidates,
-            chatId = chatId,
-            recipient = StoryActorRef(StoryActorKind.NARRATOR, "narrator:$chatId"),
-            boundary = chatSummary?.chat?.contextResetOrderIndex,
-            archivedMessages = messageRepository.getLegacyMemoryProvenance(chatId, scenarioLegacyCandidates)
-        )
-        val activeLore = lorebookRepository?.resolveActiveLore(
-            chatId, history, current, AutomaticMemoryManager.DEFAULT_RECENT_MESSAGE_LIMIT
-        ).orEmpty()
-        val worldContext = scenarioRepository?.worldContextForChat(chatId)
-        // A replay is tied to the preceding player turn, never the later
-        // narration/variant timestamp or the current clock. A scripted opening
-        // with no eligible player turn has no historical playthrough context.
-        val playthroughEntries = if (includePlaythrough) latestPersonaMessage?.let { playerTurn ->
-            scenarioRepository?.approvedPlaythroughEntries(chatId, playerTurn.createdAt, historicalReplay)
-        }.orEmpty() else emptyList()
-        val scenarioDefinition = com.example.data.model.ScenarioCodec.decode(session.definitionJson)
-        // The link is a stable authored Character ID, NOT a name match and never a
-        // license to pull history or knowledge from that Character's other chats.
-        val linkedCharacters = mutableMapOf<String, com.example.data.model.CharacterEntity>()
-        for (linkedId in scenarioDefinition.npcs.mapNotNull { it.sourceCharacterId }.distinct()) {
-            val definition = characterRepository.getCharacterById(linkedId)
-            if (definition == null) {
-                val npcName = scenarioDefinition.npcs.first { it.sourceCharacterId == linkedId }.name
-                updateSuccessState {
-                    it.copy(generationError =
-                        "Scenario NPC $npcName links a Character that no longer exists. " +
-                        "Edit this playthrough to replace or unlink that Character. " +
-                        "No model request was sent.")
-                }
-                return null
-            }
-            linkedCharacters[linkedId] = definition
-        }
-        val scenarioCompiler = com.example.domain.compiler.ScenarioContextCompiler()
-        fun compileWithMemories(
-            story: List<StoryMemoryRecord>,
-            includeLegacy: Boolean = true,
-            includeSummary: Boolean = true,
-            playthroughContext: String? = null,
-            detail: ScenarioPromptDetail = ScenarioPromptDetail.FULL
-        ) = scenarioCompiler.compile(
-            scenarioDefinition, persona, settings, history, current,
-            summary = if (includeSummary) summary else null,
-            memories = if (includeLegacy) legacyMemories else emptyList(),
-            lore = activeLore,
-            continuation = continuation, worldContext = worldContext,
-            storyMemories = story,
-            linkedCharacters = linkedCharacters,
-            playthroughContext = playthroughContext,
-            detail = detail
-        )
-        fun attachCurrentImages(messages: List<RoleplayMessage>) = messages.map {
-            if (it.sourceMessageId == source?.messageId && images.isNotEmpty()) {
-                it.copy(images = images)
-            } else it
-        }
-        // The full authored prompt may admit no memories even when a shorter
-        // Scenario tier has room. Budget the same pre-screened records once
-        // per tried tier, against that tier's actual authored baseline.
-        val memoryByDetail = mutableMapOf<ScenarioPromptDetail, List<StoryMemoryRecord>>()
-        val window = modelProvider.cachedContextLength(modelId)
-        fun admittedMemories(detail: ScenarioPromptDetail): List<StoryMemoryRecord> {
-            if (selectedStoryMemories.isEmpty()) return emptyList()
-            return memoryByDetail.getOrPut(detail) {
-                val baseline = attachCurrentImages(compileWithMemories(
-                    emptyList(), includeLegacy = false, includeSummary = false, detail = detail
-                ))
-                StoryMemoryPromptBudget.select(
-                    baseline, selectedStoryMemories, window,
-                    modelWindowOnly = coopSessionManager?.state?.value?.room?.chatId != chatId
-                ).selected
-            }
-        }
         val modelWindowOnly = coopSessionManager?.state?.value?.room?.chatId != chatId
-        val fitted = acceptPromptFit(ScenarioPromptBudget.fit(
-            available = PromptOptionalContextChoices(
-                includeLegacyMemories = legacyMemories.isNotEmpty(),
-                includeStoryMemories = selectedStoryMemories.isNotEmpty(),
-                includeSummary = !summary.isNullOrBlank()
-            ),
-            entries = playthroughEntries,
-            modelWindow = window,
-            modelWindowOnly = modelWindowOnly
-        ) { choices, continuity, detail ->
-            attachCurrentImages(compileWithMemories(
-                if (choices.includeStoryMemories) admittedMemories(detail) else emptyList(),
-                includeLegacy = choices.includeLegacyMemories,
-                includeSummary = choices.includeSummary,
-                playthroughContext = continuity,
-                detail = detail
-            ))
-        }, modelWindowOnly) ?: return null
+        val request = try {
+            ScenarioRequestAssembler(
+                scenarioRepository, personaRepository, characterRepository, memoryRepository,
+                messageRepository, storyMemoryRepository, lorebookRepository,
+                messageAttachmentRepository, modelProvider
+            ).prepare(chat, settings, current, history, continuation, includePlaythrough,
+                historicalReplay, modelWindowOnly)
+        } catch (blocked: ScenarioRequestBlocked) {
+            updateSuccessState { it.copy(generationError = blocked.message) }
+            return null
+        }
+        val fitted = acceptPromptFit(request.fit, modelWindowOnly) ?: return null
         return PreparedGeneration(
             ResponseSpeaker("narrator:$chatId", "Narrator", SpeakerType.NARRATOR),
             fitted.messages,
-            GenerationOptions(
-                modelId = modelId,
-                routing = ModelRouting.fromSettings(
-                    settings.providerRoutingMode, settings.providerEndpoint
-                ),
-                temperature = settings.temperature, topP = settings.topP, maxTokens = null
-            ),
-            activePersonaId = personaId,
+            request.options,
+            activePersonaId = request.personaId,
             ensembleNarrationEnabled = true,
-            knownNpcSpeakers = scenarioDefinition.npcs.map { StorySpeakerIdentity(it.npcId, it.name.trim()) },
+            knownNpcSpeakers = request.speakers,
             contextReductionNotice = fitted.countsOnlyNotice()
         )
     }
@@ -1611,7 +1496,8 @@ class ChatDetailViewModel(
         val summary = chatSummary ?: return null
         val settings = chatRepository.getEffectiveChatSettings(chatId) ?: currentChatSettings ?: return null
         if (summary.chat.chatType == ChatType.SCENARIO) return prepareScenario(
-            currentMessage, history, isContinuation, includeScenarioPlaythrough, replayScenarioPlaythrough
+            summary, settings, currentMessage, history, isContinuation,
+            includeScenarioPlaythrough, replayScenarioPlaythrough
         )
         val activeCoopRoom = coopSessionManager?.state?.value?.room?.takeIf { it.chatId == chatId }
         val naturalSoloCast = NaturalSoloCast.enabled(
@@ -1721,6 +1607,17 @@ class ChatDetailViewModel(
             (naturalSoloCast || settings.narratorEnabled ||
                 (npcBankEnabled && (presentNpcs.isNotEmpty() || settings.coLeadEnsembleEnabled))) &&
             activeCoopRoom == null
+        val privatePhoneMemories = com.example.phone.approvedPhoneMemoriesForReply(
+            phone = storyPhone,
+            target = com.example.phone.StoryPhoneActions.Target(chatId, fullPersona.personaId),
+            characterId = fullCharacter.characterId,
+            // A fallback Persona can render a regular prompt, but is not evidence
+            // that a private phone note belongs in this specific response.
+            sharedRequest = relevantPersonaMessage == null || activeCoopRoom != null ||
+                settings.narratorEnabled || ensembleNarrationEnabled,
+            historicalReplay = replayScenarioPlaythrough || isContinuation,
+            wackBoundary = summary.chat.contextResetOrderIndex
+        )
         // A linked NPC stays on its dossier identity for portraits and continuity.
         // Active cards not covered by the enabled Bank are advertised without private notes.
         val coveredCharacterIds = projectedNpcDossiers.mapNotNull { it.linkedCharacterId }.toSet() +
@@ -1866,7 +1763,7 @@ class ChatDetailViewModel(
             emptyList(), includeLegacy = false, includeSummary = false
         )
         val allowedStoryMemories = StoryMemoryPromptBudget.select(
-            baseline, selectedStoryMemories, modelProvider.cachedContextLength(modelId),
+            baseline, privatePhoneMemories + selectedStoryMemories, modelProvider.cachedContextLength(modelId),
             modelWindowOnly = activeCoopRoom == null
         ).selected
         val imageSourceMessage = relevantPersonaMessage?.takeIf { !isContinuation && activeCoopRoom == null }
@@ -2921,7 +2818,8 @@ class ChatDetailViewModel(
         private val npcOutputParser: NpcStructuredOutputParser? = null,
         private val scenarioRepository: com.example.domain.repository.ScenarioRepository? = null,
         private val generationLifecycle: GenerationLifecycleReporter? = null,
-        private val storyMemoryRepository: StoryMemoryRepository? = null
+        private val storyMemoryRepository: StoryMemoryRepository? = null,
+        private val storyPhone: com.example.phone.StoryPhoneActions? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -2934,7 +2832,8 @@ class ChatDetailViewModel(
                 npcOutputParser,
                 scenarioRepository = scenarioRepository,
                 generationLifecycle = generationLifecycle,
-                storyMemoryRepository = storyMemoryRepository
+                storyMemoryRepository = storyMemoryRepository,
+                storyPhone = storyPhone
             ) as T
         }
     }

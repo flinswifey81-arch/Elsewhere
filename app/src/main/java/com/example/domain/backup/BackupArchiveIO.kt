@@ -69,7 +69,8 @@ internal class BackupArchiveIO(
                     val entryLimit = when (name) {
                         MANIFEST_ENTRY -> MAX_MANIFEST_BYTES
                         PAYLOAD_ENTRY -> MAX_PAYLOAD_BYTES
-                        else -> MAX_SINGLE_ENTRY_BYTES
+                        PhoneBackupSection.STATE_PATH -> PhoneBackupSection.MAX_STATE_BYTES
+                        else -> if (name.startsWith("files/phone/pulse/")) PhoneBackupSection.MAX_PULSE_BYTES else MAX_SINGLE_ENTRY_BYTES
                     }
                     while (true) {
                         val read = zip.read(buffer)
@@ -141,7 +142,12 @@ internal class BackupArchiveIO(
             if (!file.entryName.startsWith("files/")) {
                 throw BackupValidationException("Backup binary entry is outside the files directory.")
             }
-            if (file.ownerId.isBlank() || file.byteSize !in 1..MAX_SINGLE_ENTRY_BYTES) {
+            val maxBytes = when (file.kind) {
+                BackupFileKind.PHONE_STATE -> PhoneBackupSection.MAX_STATE_BYTES
+                BackupFileKind.PHONE_PULSE -> PhoneBackupSection.MAX_PULSE_BYTES
+                else -> MAX_SINGLE_ENTRY_BYTES
+            }
+            if (file.ownerId.isBlank() || file.byteSize !in 1..maxBytes) {
                 throw BackupValidationException("Backup file metadata is invalid: ${file.entryName}")
             }
             if (!file.sha256.matches(Regex("[0-9A-F]{64}"))) {

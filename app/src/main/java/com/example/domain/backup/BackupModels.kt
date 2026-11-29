@@ -36,7 +36,10 @@ enum class BackupFileKind {
     NPC_LIBRARY_AVATAR,
     CHAT_COVER,
     WORLD_COVER,
-    CAMPAIGN_COVER
+    CAMPAIGN_COVER,
+    PHONE_STATE,
+    PHONE_PULSE,
+    PHONE_WALLPAPER
 }
 
 @JsonClass(generateAdapter = true)
@@ -125,7 +128,8 @@ data class BackupPreview(
     val campaigns: Int = 0,
     val campaignJournalEntries: Int = 0,
     val campaignContinuityItems: Int = 0,
-    val campaignMemoryShares: Int = 0
+    val campaignMemoryShares: Int = 0,
+    val includesPhone: Boolean = false
 )
 
 data class BackupInspection(

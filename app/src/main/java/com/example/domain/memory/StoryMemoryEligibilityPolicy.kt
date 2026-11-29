@@ -66,7 +66,9 @@ data class StoryMemoryRecord(
     val userEditedAt: Long? = null,
     // User-authored, recipient-specific in-fiction perspective. This is NOT
     // an authorization grant and cannot replace the ordinary knowledge gate.
-    val perspectives: Map<StoryActorRef, StoryCharacterPerspective> = emptyMap()
+    val perspectives: Map<StoryActorRef, StoryCharacterPerspective> = emptyMap(),
+    /** Request-only provenance for an explicitly reviewed Phone note; not persisted in Story Memory. */
+    val privatePhoneExchange: Boolean = false
 )
 
 /**

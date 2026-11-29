@@ -80,6 +80,9 @@ class RedesignHomeTest {
             compose.onAllNodesWithTag("home_screen").fetchSemanticsNodes().isEmpty() &&
                 compose.onAllNodesWithText("Garage at midnight").fetchSemanticsNodes().isNotEmpty()
         }
+        compose.onNodeWithTag("bottom_nav_library").assertDoesNotExist()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.waitUntil(10000) { compose.onAllNodesWithTag("bottom_nav_library").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithTag("bottom_nav_library").performClick()
         compose.onNodeWithTag("library_hub").assertExists()
         compose.onNodeWithTag("bottom_nav_chats").performClick()

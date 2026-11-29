@@ -30,6 +30,7 @@ import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 
 interface AppContainer {
+    val combinedResourceImport: com.example.domain.imports.CombinedResourceImport? get() = null
     val identityCollections: com.example.domain.repository.IdentityCollectionRepository? get() = null
     val pulseModelSettings: com.example.phone.PulseModelSettings? get() = null
     val storyPhone: com.example.phone.StoryPhoneActions? get() = null
@@ -112,6 +113,15 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
             .build()
     }
 
+    override val combinedResourceImport by lazy {
+        if (com.example.BuildConfig.BUILD_TYPE == "phoneIntegration")
+            com.example.domain.imports.CombinedResourceImport(
+                database, dataCoordinator, characterRepository, personaRepository, lorebookRepository,
+                scenarioRepository, npcRepository, worldRepository, moshi
+            )
+        else null
+    }
+
     override val identityCollections by lazy {
         if (com.example.BuildConfig.BUILD_TYPE == "phoneIntegration")
             com.example.domain.repository.IdentityCollectionRepository(database, dataCoordinator)
@@ -135,7 +145,7 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     }
     override val storyPhone: com.example.phone.StoryPhoneActions? by lazy {
         if (com.example.BuildConfig.BUILD_TYPE == "phoneIntegration") {
-            com.example.phone.StoryPhoneActions(database, context)
+            com.example.phone.StoryPhoneActions(database, context, dataCoordinator)
         } else null
     }
 

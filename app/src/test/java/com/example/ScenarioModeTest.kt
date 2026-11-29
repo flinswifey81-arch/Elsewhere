@@ -6,6 +6,7 @@ import com.example.data.AppDatabase
 import com.example.data.model.*
 import com.example.domain.compiler.PromptPreflight
 import com.example.domain.compiler.ScenarioContextCompiler
+import com.example.domain.compiler.ScenarioRequestAssembler
 import com.example.domain.provider.*
 import com.example.domain.story.StoryOutputParser
 import com.example.domain.story.StoryResponseCodec
@@ -120,6 +121,17 @@ class ScenarioModeTest {
         withTimeout(15000) { vm.uiState.first { it is ChatUiState.Success && it.historyLoaded } }
         return id to vm
     }
+    private suspend fun inspect(chatId: String, provider: ModelProvider, draft: String? = null) =
+        ScenarioRequestAssembler(
+            scenarios, PersonaRepository(db.personaDao(), moshi),
+            CharacterRepository(db.characterDao(), moshi), MemoryRepository(db.memoryDao(), coordinator),
+            MessageRepository(db.messageDao(), coordinator), null, null, null, provider
+        ).inspect(
+            requireNotNull(db.chatDao().getChatSummaryById(chatId)),
+            requireNotNull(ChatRepository(db.chatDao(), db.messageDao(), coordinator)
+                .getEffectiveChatSettings(chatId)).copy(draftMessage = draft),
+            modelWindowOnly = true
+        )
     private suspend fun awaitMessages(vm: ChatDetailViewModel, count: Int) = withTimeout(15000) {
         vm.uiState.first { it is ChatUiState.Success && it.messages.size == count && !it.isGenerating }
     }
@@ -252,10 +264,15 @@ class ScenarioModeTest {
         assertEquals(2, provider.requests.size)
         assertFalse(provider.requests.last().any { it.sourceMessageId == response.messageId })
         val active = MessageRepository(db.messageDao(), coordinator).getMessagesForChatOnce(id).last { it.isPrimaryVariant && it.speakerType == SpeakerType.NARRATOR }
+        val inspectedContinue = inspect(id, provider)
+        assertEquals("Continue latest narration", inspectedContinue.operation)
+        assertEquals(3, inspectedContinue.includedSavedTurns)
+        assertEquals(2, provider.requests.size)
         vm.continueMessage(active.messageId)
         withTimeout(15000) { vm.uiState.first { it is ChatUiState.Success && !it.isGenerating && it.messages.any { m -> m.messageId == active.messageId && m.content.length > active.content.length } } }
         assertEquals(3, provider.requests.size)
         val continuationPrompt = provider.requests.last()
+        assertEquals(continuationPrompt, requireNotNull(inspectedContinue.request).fit.messages)
         assertEquals(com.example.domain.provider.Role.USER, continuationPrompt.last().role)
         assertTrue(continuationPrompt.last().content.startsWith("[DIRECTOR TURN CONTROL"))
         assertTrue(continuationPrompt.last().content.contains("Continue the preceding narrator response"))
@@ -430,10 +447,21 @@ class ScenarioModeTest {
             CampaignPlaythroughField.PROGRESSION, "Long fact", detail, shareWithNarrator = true)
         campaigns.setPlaythroughState(campaign.campaignId, chapter.chapterId,
             CampaignPlaythroughField.ABILITY, "Private fact", "DO_NOT_INCLUDE_OR_COUNT_PRIVATE_FACT")
+        val inspection = inspect(chatId, provider, "Where are we?")
+        val inspected = requireNotNull(inspection.request)
+        assertEquals("Send saved draft", inspection.operation)
+        assertEquals(0, inspection.totalTurns)
+        assertEquals(0, inspection.includedSavedTurns)
+        assertEquals(1, inspected.fit.playthroughEntriesOmitted)
+        assertTrue(provider.requests.isEmpty())
+        assertTrue(MessageRepository(db.messageDao(), coordinator).getMessagesForChatOnce(chatId).isEmpty())
         vm.onDraftChanged("Where are we?")
         vm.sendMessage()
         val state = awaitMessages(vm, 2) as ChatUiState.Success
         val request = provider.requests.single()
+        assertEquals(request.map { it.copy(sourceMessageId = null) },
+            inspected.fit.messages.map { it.copy(sourceMessageId = null) })
+        assertEquals(provider.options.single(), inspected.options)
         assertTrue(request.first().content.contains("SMALL_APPROVED_FACT"))
         assertFalse(request.first().content.contains("DO_NOT_SEND_A_PARTIAL_FACT"))
         assertFalse(request.first().content.contains("DO_NOT_INCLUDE_OR_COUNT_PRIVATE_FACT"))
@@ -530,10 +558,32 @@ class ScenarioModeTest {
         val (id, vm) = model(provider)
         vm.onDraftChanged("I enter."); vm.sendMessage()
         withTimeout(15000) { vm.uiState.first { it is ChatUiState.Success && it.generationError != null } }
+        val retry = inspect(id, provider)
+        assertEquals("Retry latest player turn", retry.operation)
+        assertEquals(2, retry.includedSavedTurns)
+        assertEquals(1, provider.requests.size)
         vm.retryGeneration(); awaitMessages(vm, 3)
         assertEquals(2, provider.requests.size)
+        assertEquals(provider.requests.last(), requireNotNull(retry.request).fit.messages)
         assertEquals(1, MessageRepository(db.messageDao(), coordinator).getMessagesForChatOnce(id).count { it.speakerType == SpeakerType.PERSONA })
     }
+    @Test fun scenarioInspectorAndSendBothRejectAnOversizedCurrentTurn() = runBlocking {
+        val provider = RecordingProvider(contextWindow = 6_000)
+        val (id, vm) = model(provider, definition().copy(openingMessage = ""))
+        val draft = "Important player action ".repeat(550)
+        val inspection = inspect(id, provider, draft)
+        val fit = requireNotNull(inspection.request).fit
+        assertFalse(fit.decision.allowed)
+        assertTrue(fit.decision.estimatedInputTokens > fit.decision.inputCeilingTokens)
+        assertTrue(provider.requests.isEmpty())
+        vm.onDraftChanged(draft)
+        vm.sendMessage()
+        withTimeout(15000) { vm.uiState.first {
+            it is ChatUiState.Success && it.generationError?.contains("No API request was sent") == true
+        } }
+        assertTrue(provider.requests.isEmpty())
+    }
+
     @Test fun lockedRoutingWithoutEndpointMakesNoProviderCall() = runBlocking {
         val provider = RecordingProvider()
         val (id, vm) = model(provider)

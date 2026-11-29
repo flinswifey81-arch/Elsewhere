@@ -12,6 +12,21 @@ data class ThreadKey(val scope: PhoneScope, val contactId: String) {
     init { stableId(contactId); require(scope.personaId != contactId) { "Cannot text yourself" } }
 }
 data class PhoneMessage(val id: String, val chapter: Int, val speaker: Speaker, val text: String, val timestamp: Long)
+/** The actual most recent successful request for this reply; null fields weren't reported. */
+data class PhoneGenerationDetails(
+    val requestedModel: String? = null,
+    val resolvedModel: String? = null,
+    val provider: String? = null,
+    val promptTokens: Int? = null,
+    val completionTokens: Int? = null,
+    val totalTokens: Int? = null,
+    val reasoningTokens: Int? = null,
+    val cachedTokens: Int? = null,
+    val reportedCost: Double? = null,
+    val finishReason: String? = null,
+    val durationMs: Long? = null
+)
+
 data class PhoneCarry(
     val id: String, val thread: ThreadKey, val destination: Destination, val approvedText: String,
     val sourceMessageIds: List<String>, val chapter: Int

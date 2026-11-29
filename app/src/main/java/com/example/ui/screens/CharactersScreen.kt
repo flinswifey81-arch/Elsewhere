@@ -77,7 +77,8 @@ fun CharactersScreen(
         importProfile = { json, replaceExisting, importAsNew ->
             repository.importCharacterJson(json, replaceExisting, importAsNew)
         },
-        findExistingName = { id -> repository.getCharacterById(id)?.displayName }
+        findExistingName = { id -> repository.getCharacterById(id)?.displayName },
+        reviewFieldUpdate = repository::reviewCharacterFieldUpdate
     )
     importError?.let { message ->
         AlertDialog(

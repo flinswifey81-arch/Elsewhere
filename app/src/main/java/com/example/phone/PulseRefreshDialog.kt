@@ -22,17 +22,20 @@ internal fun PulseRefreshDialog(
     phone: StoryPhoneActions,
     settings: PulseModelSettings,
     provider: ModelProvider,
+    campaignLinked: Boolean,
+    preferredEvent: String? = null,
     onClose: () -> Unit,
     onPublished: (Int) -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val model by produceState<String?>(null, settings) { value = settings.getModel().orEmpty() }
     val engine = remember(provider) { PulseReplyEngine(provider) }
-    var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var selected by remember(preferredEvent) { mutableStateOf(setOfNotNull(preferredEvent)) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var pending by remember { mutableStateOf<StoryPhoneActions.PendingPulse?>(null) }
     var posts by remember { mutableStateOf<List<PulseGeneratedPost>>(emptyList()) }
+    var details by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
     AlertDialog(
         onDismissRequest = { if (!busy) onClose() },
         title = { Text(if (pending == null) "Generate for ${channel.name}" else "Review generated posts") },
@@ -44,7 +47,7 @@ internal fun PulseRefreshDialog(
                     Text("One request to ${model?.takeIf(String::isNotBlank) ?: "the Pulse model"}. It may use OpenRouter credits.")
                     if (model == "") Text("Choose a specific Pulse model in Settings → Default engine first.")
                     Text("Select up to 8 public events. Private texts and your main Story are never sent to Pulse.")
-                    pack.publicEvents.forEach { event ->
+                    channel.publicEvents.forEach { event ->
                         Row(verticalAlignment = Alignment.Top, modifier = Modifier.fillMaxWidth()) {
                             Checkbox(checked = event.id in selected, modifier = Modifier.testTag("pulse_event_${event.id}"), enabled = !busy &&
                                 (event.id in selected || selected.size < 8),
@@ -53,7 +56,8 @@ internal fun PulseRefreshDialog(
                         }
                     }
                 } else {
-                    Text("Nothing has been added yet. These posts will appear only in this playthrough, not in World Canon.")
+                    Text(if (campaignLinked) "Nothing has been added yet. These posts will appear only in this playthrough, not in World Canon."
+                        else "Nothing has been added yet. These posts will appear only in this Story.")
                     posts.forEach { post ->
                         Card(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -82,9 +86,11 @@ internal fun PulseRefreshDialog(
                             val existing = pending
                             if (existing == null) {
                                 val candidate = phone.preparePulse(target, pack.id, channel.id, selected.toList())
-                                posts = engine.generate(model, candidate.request)
+                                val batch = engine.generateWithDetails(model, candidate.request)
+                                posts = batch.posts
+                                details = batch.details
                                 pending = candidate
-                            } else onPublished(phone.publishPulse(existing, posts))
+                            } else onPublished(phone.publishPulse(existing, posts, details))
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { error = e.message ?: "Couldn't finish this Pulse batch." }
                         finally { busy = false }

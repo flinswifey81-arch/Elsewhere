@@ -12,7 +12,10 @@ class PulseReplyEngineTest {
         val requests = mutableListOf<Pair<List<RoleplayMessage>, GenerationOptions>>()
         val result = """{"posts":[{"accountId":"garage","eventId":"meet","kind":"rumor","text":"I heard someone might bring coffee."}]}"""
         var reply: List<StreamEvent> = listOf(
-            StreamEvent.Content("```json\n"), StreamEvent.Content(result), StreamEvent.Content("\n```"), StreamEvent.Done(null)
+            StreamEvent.Content("```json\n"), StreamEvent.Content(result), StreamEvent.Content("\n```"), StreamEvent.Done(
+                com.example.data.model.GenerationMetadataEntity("synthetic", resolvedModelId = "fake/resolved",
+                    provider = "Fake provider", completionTokens = 24, reportedCost = 0.002)
+            )
         )
         val provider = object : ModelProvider {
             override suspend fun getModels() = emptyList<OpenRouterModel>()
@@ -27,7 +30,12 @@ class PulseReplyEngineTest {
         assertTrue(runCatching { engine.generate(null, preview) }.isFailure)
         assertTrue(runCatching { engine.generate("openrouter/auto", preview) }.isFailure)
         assertTrue(requests.isEmpty())
-        assertEquals("rumor", engine.generate("example/cheap-pulse", preview).single().kind)
+        val generated = engine.generateWithDetails("example/cheap-pulse", preview)
+        assertEquals("rumor", generated.posts.single().kind)
+        assertEquals("Fake provider", generated.details["Provider"])
+        assertEquals("24", generated.details["Output tokens"])
+        assertEquals("fake/resolved", generated.details["Resolved model"])
+        assertFalse(generated.details.containsKey("Input tokens"))
         val (messages, options) = requests.single()
         assertEquals("example/cheap-pulse", options.modelId)
         assertFalse(options.routing.allowFallback)

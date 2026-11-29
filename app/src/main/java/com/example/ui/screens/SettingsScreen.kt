@@ -56,7 +56,9 @@ fun SettingsScreen(
     modelProvider: ModelProvider? = null,
     backupRepository: BackupRepository? = null,
     modifier: Modifier = Modifier,
-    pulseModelSettings: com.example.phone.PulseModelSettings? = null
+    pulseModelSettings: com.example.phone.PulseModelSettings? = null,
+    openDataResource: ((String) -> Unit)? = null,
+    combinedResourceImport: com.example.domain.imports.CombinedResourceImport? = null,
 ) {
     val coroutineScope = rememberCoroutineScope()
     var apiKey by remember { mutableStateOf("") }
@@ -100,7 +102,7 @@ fun SettingsScreen(
                     FilterChip(
                         selected = selectedTab == tab,
                         onClick = { selectedTab = tab },
-                        label = { Text(tab.label, maxLines = 1) },
+                        label = { Text(if (tab == SettingsTab.BACKUP && openDataResource != null) "Data management" else tab.label, maxLines = 1) },
                         modifier = Modifier.testTag("settings_tab_" + tab.name.lowercase())
                     )
                 }
@@ -229,8 +231,20 @@ fun SettingsScreen(
                         item { chatRepository?.let { EngineDefaultsCard(it, modelProvider) } }
                         if (pulseModelSettings != null) item { PulseModelCard(pulseModelSettings, modelProvider) }
                     }
-                    SettingsTab.BACKUP -> item {
-                        backupRepository?.let { BackupRestoreSettingsCard(it) }
+                    SettingsTab.BACKUP -> {
+                        if (openDataResource != null) item {
+                            SettingsSectionHeader("Data management", "Open a resource to import, edit, or export it.")
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                listOf("Characters", "Personas", "Lorebooks", "NPC Bank", "Scenarios", "Worlds").forEach { name ->
+                                    OutlinedButton(onClick = { openDataResource(name) },
+                                        modifier = Modifier.fillMaxWidth().testTag("data_management_${name.lowercase().replace(' ', '_')}")) {
+                                        Text(name)
+                                    }
+                                }
+                            }
+                        }
+                        if (combinedResourceImport != null) item { CombinedResourceImportCard(combinedResourceImport) }
+                        item { backupRepository?.let { BackupRestoreSettingsCard(it) } }
                     }
                     SettingsTab.ABOUT -> item {
                         SettingsSectionHeader("About Elsewhere", "Private stories, your way.")
@@ -411,7 +425,8 @@ private fun BackupRestoreSettingsCard(repository: BackupRepository) {
                     repository.exportEncrypted(output, passphrase.toCharArray())
                 } ?: error("The selected backup destination could not be opened.")
             }.onSuccess { preview ->
-                statusMessage = "Encrypted backup saved: ${preview.chats} chats and ${preview.messages} messages."
+                statusMessage = "Encrypted backup saved: ${preview.chats} chats and ${preview.messages} messages." +
+                    if (preview.includesPhone) " Includes Persona Phone." else ""
             }.onFailure { error ->
                 statusMessage = error.message ?: "Backup could not be created."
             }
@@ -616,6 +631,9 @@ private fun BackupRestoreSettingsCard(repository: BackupRepository) {
                             "${preview.npcDossiers} NPC dossiers, ${preview.messageAttachments} message images, and " +
                             "${preview.profileImages} avatars passed validation."
                     )
+                    if (preview.includesPhone) {
+                        Text("This also replaces Persona Phone texts, Pulse feeds, wallpapers, and settings.")
+                    }
                     if (preview.includesCoopHistory) {
                         Text("Co-op history will be retained offline, but rooms cannot resume without new pairing.")
                     }

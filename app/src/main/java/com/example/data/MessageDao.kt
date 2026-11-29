@@ -62,6 +62,13 @@ interface MessageDao {
         chatId: String, phrase: String, limit: Int
     ): List<MessageEntity>
 
+    @Query("""
+        SELECT COUNT(*) FROM messages
+        WHERE chatId = :chatId AND isPrimaryVariant = 1
+          AND (:boundary IS NULL OR orderIndex <= :boundary)
+    """)
+    suspend fun countPrimaryThrough(chatId: String, boundary: Long?): Int
+
     /** All saved, selected turns—including pre-Wack history—for the PDF picker. */
     @Query("SELECT COUNT(*) FROM messages WHERE chatId = :chatId AND isPrimaryVariant = 1")
     suspend fun countSelectedTurnsForPdf(chatId: String): Int

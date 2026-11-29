@@ -70,4 +70,79 @@ class PhoneStoreIntegrationTest {
             assertTrue(phone.history(lead,3,20).any { phrase in it.text })
         }
     }
+
+    @Test fun editDeleteAndHistoricalRegenerationStayOnTheExactThreadAndReply() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val lead = ThreadKey(PhoneScope("test-world", "test-campaign", "player"), "lead")
+        val sibling = lead.copy(contactId = "other-lead")
+        PhoneStore(context).use { phone ->
+            for (thread in listOf(lead, sibling)) {
+                phone.registerContact(thread, ContactRole.LEAD, "Same display name")
+                phone.savePersonaText(thread, "out1", 1, "Can you visit?", 1)
+                phone.saveContactReply(thread, "in1", 1, "Original reply", 2)
+                phone.savePersonaText(thread, "out2", 2, "Newer text", 3)
+                phone.saveContactReply(thread, "in2", 2, "Newer reply", 4)
+            }
+            val keep = phone.saveApproved(lead, "story", 2, Destination.STORY_MEMORY, "Reviewed independently", listOf("in1"))
+            val original = phone.history(lead, 2, 20)
+            val ticket = phone.prepareRegeneration(lead, 2, "in1")
+            assertEquals(listOf("Can you visit?"), ticket.request.history.map { it.text })
+            val first = original.first()
+            phone.editMessage(lead, 2, first, "Please come tomorrow.")
+            assertThrows(IllegalArgumentException::class.java) { phone.commitRegeneration(lead, 2, ticket, "Stale reply") }
+            assertEquals("Original reply", phone.history(lead, 2, 20)[1].text)
+            val refreshed = phone.prepareRegeneration(lead, 2, "in1")
+            phone.commitRegeneration(lead, 2, refreshed, "Edited exchange")
+            val revised = phone.history(lead, 2, 20)
+            assertEquals(original.map { it.id }, revised.map { it.id })
+            assertEquals(listOf("Please come tomorrow.", "Edited exchange", "Newer text", "Newer reply"), revised.map { it.text })
+            assertEquals(original, phone.history(sibling, 2, 20))
+            assertThrows(IllegalArgumentException::class.java) { phone.deleteMessage(lead, 1, revised.last()) }
+            phone.deleteMessage(lead, 2, revised[0])
+            assertThrows(IllegalArgumentException::class.java) { phone.prepareRegeneration(lead, 2, "in1") }
+            phone.deleteMessage(lead, 2, revised[1])
+            assertEquals(listOf("out2", "in2"), phone.history(lead, 2, 20).map { it.id })
+            assertEquals(keep, phone.recentApprovedStoryCarries(lead, 2).single())
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.saveApproved(lead,"new",2,Destination.STORY_MEMORY,"Cannot save a deleted source",listOf("in1"))
+            }
+            assertEquals(original, phone.history(sibling, 2, 20))
+        }
+    }
+
+    @Test fun v1TextDataSurvivesUpgradeAndLatestContinuationKeepsItsRealDetails() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val lead = ThreadKey(PhoneScope("migration-world", "campaign", "player"), "casey")
+        PhoneStore(context).use { phone ->
+            phone.registerContact(lead, ContactRole.LEAD, "Casey")
+            phone.savePersonaText(lead, "out-1", 1, "Is there room?", 1)
+            phone.saveContactReply(lead, "reply-1", 1, "Yes.", 2)
+            // Recreate the old installed schema, not an empty DB or destructive fallback.
+            phone.writableDatabase.execSQL("DROP TABLE phone_generation")
+            phone.writableDatabase.version = 1
+        }
+        val details = PhoneGenerationDetails(
+            requestedModel = "mock/request", resolvedModel = "mock/resolved", provider = "Provider One",
+            promptTokens = 27, completionTokens = 5, totalTokens = 32, reportedCost = 0.0001,
+            finishReason = "stop", durationMs = 122
+        )
+        PhoneStore(context).use { phone ->
+            assertNull(phone.generationDetails(lead, 1, "reply-1"))
+            assertEquals(listOf("Is there room?", "Yes."), phone.history(lead, 1, 20).map { it.text })
+            val continuation = phone.prepareRegeneration(lead, 1, "reply-1", continuation = true)
+            assertEquals("Yes.", continuation.request.history[1].text)
+            assertTrue(continuation.request.history.last().text.startsWith("[APP DIRECTION]"))
+            phone.commitRegeneration(lead, 1, continuation, "Come inside.", details)
+            assertEquals(listOf("out-1", "reply-1"), phone.history(lead, 1, 20).map { it.id })
+            assertEquals("Yes.\nCome inside.", phone.history(lead, 1, 20).last().text)
+            assertEquals(details, phone.generationDetails(lead, 1, "reply-1"))
+            phone.savePersonaText(lead, "out-2", 1, "On my way.", 3)
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.prepareRegeneration(lead, 1, "reply-1", continuation = true)
+            }
+            assertEquals(details, phone.generationDetails(lead, 1, "reply-1"))
+            phone.deleteMessage(lead, 1, phone.history(lead, 1, 20)[1])
+            assertNull(phone.generationDetails(lead, 1, "reply-1"))
+        }
+    }
 }

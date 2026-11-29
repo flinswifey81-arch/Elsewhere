@@ -15,6 +15,8 @@ import com.example.data.model.LorebookEntryEntity
 import com.example.data.model.MessageEntity
 import com.example.data.model.PersonaEntity
 import com.example.data.model.SpeakerType
+import com.example.data.model.ScenarioDefinition
+import com.example.domain.repository.ScenarioRepository
 import com.example.di.AppContainer
 import com.example.domain.provider.GenerationOptions
 import com.example.domain.provider.ModelProvider
@@ -302,6 +304,44 @@ class LorebookUiTest {
         composeRule.onNodeWithText("INSPECTOR_PRE_RESET_MARKER", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("INSPECTOR_STALE_SUMMARY_MARKER", substring = true).assertDoesNotExist()
         Unit
+    }
+
+    @Test
+    fun scenarioInspectorShowsSavedDraftAndEstimatedInputWithoutSending() {
+        val chats = ChatRepository(database.chatDao(), database.messageDao())
+        val messages = MessageRepository(database.messageDao())
+        val scenarios = ScenarioRepository(database)
+        val chatId = runBlocking {
+            database.personaDao().insertPersona(inspectorPersona())
+            scenarios.save("inspector-scenario", ScenarioDefinition(
+                title = "Scenario", premise = "INSPECTOR_SCENARIO_PREMISE"
+            ))
+            scenarios.start("inspector-scenario", "inspector-persona").also {
+                chats.insertChatSettings(ChatSettingsEntity(it, draftMessage = "UNSENT_INSPECTOR_DRAFT"))
+            }
+        }
+        val container = object : AppContainer {
+            override val modelProvider: ModelProvider = EmptyModelProvider
+            override val characterRepository = CharacterRepository(database.characterDao(), moshi)
+            override val personaRepository = PersonaRepository(database.personaDao(), moshi)
+            override val settingsRepository = SettingsRepository(context)
+            override val appearanceRepository = AppearanceRepository(context)
+            override val chatRepository = chats
+            override val messageRepository = messages
+            override val memoryRepository = MemoryRepository(database.memoryDao())
+            override val scenarioRepository = scenarios
+        }
+        composeRule.setContent {
+            MaterialTheme { ContextInspectorScreen(chatId, appContainer = container, onNavigateBack = {}) }
+        }
+        composeRule.waitUntil(15_000) {
+            composeRule.onAllNodesWithText("Preview: Send saved draft").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Estimated input tokens:", substring = true).assertExists()
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasText("UNSENT_INSPECTOR_DRAFT", substring = true))
+        composeRule.onNodeWithText("UNSENT_INSPECTOR_DRAFT", substring = true).assertExists()
+        assertEquals(0, runBlocking { messages.getMessagesForChatOnce(chatId).size })
+        assertEquals("UNSENT_INSPECTOR_DRAFT", runBlocking { chats.getEffectiveChatSettings(chatId)?.draftMessage })
     }
 
     private fun inspectorCharacter(id: String, name: String, knowledge: String) = CharacterEntity(

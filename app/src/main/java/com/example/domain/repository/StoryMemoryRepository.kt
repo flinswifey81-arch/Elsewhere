@@ -93,6 +93,24 @@ class StoryMemoryRepository(
         }
     }
 
+    /** Explicitly approved in-fiction public material stays in the current Story, not in World Canon. */
+    internal suspend fun savePublicPulse(chatId: String, id: String, text: String, rumor: Boolean) = dataCoordinator.withMutation {
+        require(text.isNotBlank() && text.length <= 12_000)
+        database.withTransaction {
+            val chat = requireNotNull(database.chatDao().getChatById(chatId)) { "Story no longer exists." }
+            if (dao.get(id) != null) return@withTransaction
+            val source = maxOf(database.chatDao().getLatestMessageOrderIndex(chatId) ?: -1L,
+                dao.maxSourceOrderForChat(chatId) ?: -1L, chat.contextResetOrderIndex ?: -1L)
+            require(source < Long.MAX_VALUE) { "Story memory chronology is exhausted." }
+            dao.insert(StoryMemoryEntity(
+                memoryId = id, chatId = chatId, ownerId = chatId, content = text,
+                claim = (if (rumor) StoryMemoryClaim.RUMOR else StoryMemoryClaim.EVENT).name,
+                visibility = StoryMemoryVisibility.PUBLIC.name, review = StoryMemoryReview.APPROVED.name,
+                originKind = "MANUAL", sourceOrderIndex = source + 1L
+            ))
+        }
+    }
+
     /**
      * Player-authored relationship change. Existing relationship facts stay
      * in the same story-memory archive; superseding an earlier active entry

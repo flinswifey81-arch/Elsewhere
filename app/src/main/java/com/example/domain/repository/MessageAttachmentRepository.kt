@@ -292,10 +292,15 @@ class MessageAttachmentRepository(
         }
     }
 
-    suspend fun providerImagesForMessage(messageId: String): List<ProviderImage> = withContext(Dispatchers.IO) {
-        val attachments = dao.getForMessage(messageId)
+    suspend fun providerImagesForMessage(messageId: String): List<ProviderImage> =
+        withContext(Dispatchers.IO) { providerImages(dao.getForMessage(messageId)) }
+
+    internal suspend fun providerImagesForDraft(chatId: String): List<ProviderImage> =
+        withContext(Dispatchers.IO) { providerImages(dao.getDrafts(chatId)) }
+
+    private fun providerImages(attachments: List<MessageAttachmentEntity>): List<ProviderImage> {
         validateRequestBudget(attachments)
-        attachments.map { attachment ->
+        return attachments.map { attachment ->
             val file = requireNotNull(resolveFile(attachment)) { "An image attachment is no longer available." }
             val bytes = file.readBytes()
             require(bytes.size.toLong() == attachment.byteSize && bytes.size.toLong() <= MAX_IMAGE_BYTES) {

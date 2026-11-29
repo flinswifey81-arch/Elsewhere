@@ -235,7 +235,8 @@ class ContextCompilerV1 {
                 storyMemories.forEach { memory ->
                     val scopeLabel = if (memory.scope == StoryMemoryOwnerScope.CAMPAIGN)
                         "CAMPAIGN / " else ""
-                    appendLine("- [${scopeLabel}${memory.promptClaimLabel()}] ${memory.content}")
+                    val source = if (memory.privatePhoneExchange) " / PRIVATE TEXT EXCHANGE" else ""
+                    appendLine("- [${scopeLabel}${memory.promptClaimLabel()}$source] ${memory.content}")
                 }
                 appendLine()
             }

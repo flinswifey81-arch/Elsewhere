@@ -43,7 +43,8 @@ class BackupRepository internal constructor(
     private val faultInjector: (RestoreStage) -> Unit = {},
     private val dataCoordinator: AppDataMaintenanceCoordinator = AppDataMaintenanceCoordinator.Global,
     private val snapshotHook: suspend () -> Unit = {},
-    private val beforeDataReplacement: suspend () -> Unit = {}
+    private val beforeDataReplacement: suspend () -> Unit = {},
+    private val includePhoneInSnapshot: Boolean = BuildConfig.BUILD_TYPE == "phoneIntegration"
 ) {
     private val archiveIO = BackupArchiveIO(
         moshi,
@@ -58,6 +59,7 @@ class BackupRepository internal constructor(
     private val collectionDao = database.identityCollectionDao()
     private val backupDao = database.backupDao()
     private val operationMutex = Mutex()
+    private val phoneBackup = PhoneBackupSection(context)
     private val safetyDirectory = File(context.filesDir, SAFETY_DIRECTORY)
     private val safetyBackupFile = File(safetyDirectory, SAFETY_BACKUP_NAME)
     private val restoreMarkerFile = File(safetyDirectory, RESTORE_MARKER_NAME)
@@ -231,7 +233,8 @@ class BackupRepository internal constructor(
         snapshotHook()
         val stagingDirectory = File(context.cacheDir, "elsewhere-snapshot-${UUID.randomUUID()}")
         try {
-            val binaries = collectBinarySources(payload, stagingDirectory)
+            val binaries = collectBinarySources(payload, stagingDirectory) +
+                if (includePhoneInSnapshot) phoneBackup.snapshot(payload, stagingDirectory) else emptyList()
             val payloadJson = archiveIO.payloadToJson(payload)
             val manifest = BackupManifest(
                 formatVersion = BackupArchiveIO.FORMAT_VERSION,
@@ -475,6 +478,7 @@ class BackupRepository internal constructor(
             if (injectFaults) faultInjector(RestoreStage.AFTER_DATABASE_REPLACED)
 
             replaceProfileImages(profileStage, session)
+            phoneBackup.apply(validated)
             if (injectFaults) faultInjector(RestoreStage.AFTER_PROFILE_IMAGES_REPLACED)
             appearanceRepository.replaceSettings(restoredPayload.appearance.toDomain())
             messageAttachmentRepository.reconcileOrphanFiles()
@@ -608,7 +612,8 @@ class BackupRepository internal constructor(
     }
 
     private fun BackupFileKind.profileKind(): ProfileImageKind? = when (this) {
-        BackupFileKind.MESSAGE_ATTACHMENT -> null
+        BackupFileKind.MESSAGE_ATTACHMENT, BackupFileKind.PHONE_STATE, BackupFileKind.PHONE_PULSE,
+        BackupFileKind.PHONE_WALLPAPER -> null
         BackupFileKind.SCENARIO_AVATAR -> ProfileImageKind.SCENARIO
         BackupFileKind.CHARACTER_AVATAR -> ProfileImageKind.CHARACTER
         BackupFileKind.PERSONA_AVATAR -> ProfileImageKind.PERSONA
@@ -650,6 +655,11 @@ class BackupRepository internal constructor(
     }
 
     private fun validatePayload(payload: BackupPayload, manifest: BackupManifest) {
+        if (!includePhoneInSnapshot && manifest.files.any { it.kind == BackupFileKind.PHONE_STATE }) {
+            throw BackupValidationException("Restore this Persona Phone backup in an Elsewhere build that supports Phone.")
+        }
+        runCatching { phoneBackup.validateManifest(payload, manifest) }
+            .getOrElse { throw BackupValidationException("Invalid Persona Phone backup metadata.", it) }
         val entityCount = listOf(
             payload.scenarios.size,
             payload.scenarioSessions.size,
@@ -1065,10 +1075,13 @@ class BackupRepository internal constructor(
     }
 
     private fun validateExtractedFiles(validated: ValidatedBackup) {
+        runCatching { phoneBackup.validateFiles(validated) }
+            .getOrElse { throw BackupValidationException("The Persona Phone backup data could not be validated.", it) }
         val attachments = validated.payload.messageAttachments.associateBy { it.attachmentId }
         validated.manifest.files.forEach { manifest ->
             val file = validated.extractedFiles[manifest.entryName]
                 ?: throw BackupValidationException("Backup binary data is missing.")
+            if (manifest.kind == BackupFileKind.PHONE_STATE || manifest.kind == BackupFileKind.PHONE_PULSE) return@forEach
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             file.inputStream().use { BitmapFactory.decodeStream(it, null, bounds) }
             val detectedMime = normalizeImageMime(bounds.outMimeType) ?: detectImageMime(file)
@@ -1076,6 +1089,11 @@ class BackupRepository internal constructor(
                 throw BackupValidationException("Backup contains an unreadable image: ${manifest.entryName}")
             }
             when (manifest.kind) {
+                BackupFileKind.PHONE_STATE, BackupFileKind.PHONE_PULSE -> Unit // Validated as logical data above.
+                BackupFileKind.PHONE_WALLPAPER -> require(
+                    detectedMime == "image/jpeg" && bounds.outWidth <= 3000 && bounds.outHeight <= 3000 &&
+                        bounds.outWidth.toLong() * bounds.outHeight <= 9_000_000L
+                ) { "Invalid Phone wallpaper image." }
                 BackupFileKind.MESSAGE_ATTACHMENT -> {
                     val attachment = attachments[manifest.ownerId]
                         ?: throw BackupValidationException("Backup attachment record is missing.")
@@ -1177,7 +1195,8 @@ class BackupRepository internal constructor(
         campaigns = payload.campaigns.size,
         campaignJournalEntries = payload.campaignJournalEntries.size,
         campaignContinuityItems = payload.campaignContinuityItems.size,
-        campaignMemoryShares = payload.campaignMemoryShares.size
+        campaignMemoryShares = payload.campaignMemoryShares.size,
+        includesPhone = files.any { it.kind == BackupFileKind.PHONE_STATE }
     )
 
     private fun BackupAppearanceSettings.toDomain(): AppearanceSettings = AppearanceSettings(

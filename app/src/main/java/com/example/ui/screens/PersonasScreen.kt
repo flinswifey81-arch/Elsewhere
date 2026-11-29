@@ -77,7 +77,8 @@ fun PersonasScreen(
         importProfile = { json, replaceExisting, importAsNew ->
             repository.importPersonaJson(json, replaceExisting, importAsNew)
         },
-        findExistingName = { id -> repository.getPersonaById(id)?.displayName }
+        findExistingName = { id -> repository.getPersonaById(id)?.displayName },
+        reviewFieldUpdate = repository::reviewPersonaFieldUpdate
     )
     importError?.let { message ->
         AlertDialog(

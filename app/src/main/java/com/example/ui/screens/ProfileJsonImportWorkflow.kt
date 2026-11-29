@@ -4,6 +4,8 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -11,6 +13,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.domain.repository.DuplicateIdException
+import com.example.domain.repository.ProfileFieldUpdate
+import com.example.domain.repository.StaleProfileFieldUpdate
+import com.example.domain.repository.StaleAppDataMutationException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
@@ -23,7 +29,8 @@ internal fun ProfileJsonImportWorkflow(
     showOptions: Boolean,
     onCloseOptions: () -> Unit,
     importProfile: suspend (json: String, replaceExisting: Boolean, importAsNew: Boolean) -> String,
-    findExistingName: suspend (id: String) -> String?
+    findExistingName: suspend (id: String) -> String?,
+    reviewFieldUpdate: (suspend (id: String, json: String) -> ProfileFieldUpdate)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -152,11 +159,18 @@ internal fun ProfileJsonImportWorkflow(
     }
 
     val pending = waitingForReview.firstOrNull()
-    var existingName by remember { mutableStateOf<String?>(null) }
-    LaunchedEffect(pending?.id, reviewRevision) {
-        existingName = null
-        existingName = pending?.let {
-            runCatching { findExistingName(it.id) }.getOrNull()
+    var existingName by remember(pending, reviewRevision) { mutableStateOf<String?>(null) }
+    var fieldReview by remember(pending, reviewRevision) { mutableStateOf<ProfileFieldUpdate?>(null) }
+    var reviewError by remember(pending, reviewRevision) { mutableStateOf<String?>(null) }
+    LaunchedEffect(pending, reviewRevision) {
+        if (pending == null) return@LaunchedEffect
+        try {
+            existingName = findExistingName(pending.id)
+            fieldReview = reviewFieldUpdate?.invoke(pending.id, pending.json)
+        } catch (canceled: CancellationException) {
+            throw canceled
+        } catch (failure: Exception) {
+            reviewError = failure.message ?: "Could not compare the saved and incoming fields."
         }
     }
     pending?.let { item ->
@@ -166,51 +180,97 @@ internal fun ProfileJsonImportWorkflow(
             },
             title = { Text("$type ID already exists") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text("File: ${item.fileName}")
                     Text("Existing $type: ${existingName ?: "(existing saved card)"}")
                     Text("Matching ID: ${item.id}")
+                    val alreadySaved = completed.count { it.succeeded }
+                    if (alreadySaved > 0) {
+                        val countLabel = if (alreadySaved == 1) "1 earlier file" else "$alreadySaved earlier files"
+                        Text("$countLabel already saved. Keeping this card does not undo those imports.")
+                    }
                     Text(
-                        "Replace ONLY this $type card's JSON definition? Its ID, " +
-                            "chat associations, existing messages, story memories, " +
-                            "and local avatar will be kept. The new card text will " +
-                            "be used for future responses. Existing messages are not rewritten. " +
-                            "The previous card wording is replaced, so export the old JSON first " +
-                            "if you might want to revert it."
+                        "Replace $type JSON replaces the entire definition, including removing omitted fields. " +
+                            "Both options keep the same card, chats, memories, and local avatar."
                     )
-                    Text(
-                        "Each duplicate is reviewed separately. Nothing is overwritten " +
-                            "without choosing Replace."
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    modifier = Modifier.testTag("confirm_replace_${type.lowercase()}_json"),
-                    enabled = !busy,
-                    onClick = {
-                        scope.launch {
-                            busy = true
-                            try {
-                                importProfile(item.json, true, false)
-                                finishOne(BatchImportResult(item.fileName, updated = true))
-                            } catch (failure: Exception) {
-                                // Never reinsert as a new card on a stale confirmation.
-                                error = failure.message ?: "The original card could not be updated."
-                            } finally {
-                                busy = false
+                    if (reviewFieldUpdate != null) {
+                        val review = fieldReview
+                        when {
+                            reviewError != null -> Text("Supplied fields could not be reviewed: ${reviewError.orEmpty()}")
+                            review == null -> Text("Comparing saved and incoming fields…")
+                            review.changes.isEmpty() -> Text("No supplied fields would change.")
+                            else -> {
+                                Text("Update supplied fields keeps the rest of the card as it is.")
+                                review.changes.forEach { change ->
+                                    Text(change.field, style = MaterialTheme.typography.titleSmall)
+                                    Text("Current: ${change.current}")
+                                    Text("Incoming: ${change.incoming}")
+                                }
                             }
                         }
                     }
-                ) { Text(if (busy) "Replacing…" else "Replace $type JSON") }
+                }
+            },
+            confirmButton = {
+                Column {
+                    if (reviewFieldUpdate != null) {
+                        val review = fieldReview
+                        TextButton(
+                            modifier = Modifier.testTag("confirm_update_fields_${type.lowercase()}_json"),
+                            enabled = !busy && review != null && review.changes.isNotEmpty(),
+                            onClick = {
+                                if (busy || review == null) return@TextButton
+                                busy = true
+                                scope.launch {
+                                    try {
+                                        review.apply()
+                                        finishOne(BatchImportResult(item.fileName, updated = true))
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        if (failure is StaleProfileFieldUpdate || failure is StaleAppDataMutationException) {
+                                            reviewRevision++
+                                        }
+                                        error = failure.message ?: "The supplied fields could not be saved."
+                                    } finally {
+                                        busy = false
+                                    }
+                                }
+                            }
+                        ) { Text("Update supplied fields") }
+                    }
+                    TextButton(
+                        modifier = Modifier.testTag("confirm_replace_${type.lowercase()}_json"),
+                        enabled = !busy,
+                        onClick = {
+                            if (busy) return@TextButton
+                            busy = true
+                            scope.launch {
+                                try {
+                                    importProfile(item.json, true, false)
+                                    finishOne(BatchImportResult(item.fileName, updated = true))
+                                } catch (failure: Exception) {
+                                    // Never reinsert as a new card on a stale confirmation.
+                                    error = failure.message ?: "The original card could not be updated."
+                                } finally {
+                                    busy = false
+                                }
+                            }
+                        }
+                    ) { Text(if (busy) "Replacing…" else "Replace $type JSON") }
+                }
             },
             dismissButton = {
                 Column {
                     TextButton(
                         enabled = !busy,
                         onClick = {
+                            if (busy) return@TextButton
+                            busy = true
                             scope.launch {
-                                busy = true
                                 try {
                                     importProfile(item.json, false, true)
                                     finishOne(BatchImportResult(item.fileName))
