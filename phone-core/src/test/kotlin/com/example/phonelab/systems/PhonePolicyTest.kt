@@ -42,9 +42,17 @@ class PhonePolicyTest {
             PhoneMessage("new", 2, Speaker.PERSONA, long, 5)
         )
         val request = PhoneTextRequest.compile("Bakugo", "new", thread)
-        assertEquals(listOf(PhoneTextRequest.Role.USER, PhoneTextRequest.Role.ASSISTANT, PhoneTextRequest.Role.USER),
-            request.history.map { it.role })
-        assertEquals(12000, request.history.sumOf { it.text.length })
+        assertEquals(listOf(PhoneTextRequest.Role.USER, PhoneTextRequest.Role.ASSISTANT, PhoneTextRequest.Role.USER,
+            PhoneTextRequest.Role.ASSISTANT, PhoneTextRequest.Role.USER), request.history.map { it.role })
+        assertEquals(thread.map { it.text }, request.history.map { it.text })
+        // Core preserves whole turns. The selected model's assembler owns character/token fitting.
+        val many = (1..32).map { index ->
+            PhoneMessage("p$index", 2, Speaker.PERSONA, "message $index", index.toLong())
+        }
+        val bounded = PhoneTextRequest.compile("Bakugo", "p32", many)
+        assertEquals(24, bounded.history.size)
+        assertEquals("message 9", bounded.history.first().text)
+        assertEquals("message 32", bounded.history.last().text)
         assertThrows(IllegalArgumentException::class.java) { PhoneTextRequest.compile("Bakugo", "old", thread) }
         assertThrows(IllegalArgumentException::class.java) { PhoneTextRequest.compile("Bakugo", "c", thread.dropLast(1)) }
     }

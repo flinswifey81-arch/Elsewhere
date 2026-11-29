@@ -8,7 +8,6 @@ import com.example.data.AppDatabase
 import com.example.domain.repository.AppDataRevision
 import com.example.data.model.WorldContinuityEventEntity
 import com.example.data.model.CampaignContinuityItemEntity
-import com.example.data.model.ManualCharacterFieldsCodec
 import com.example.data.model.ScenarioCodec
 import com.example.phonelab.PulseImportStore
 import com.example.phonelab.PulseGeneratedPost
@@ -31,6 +30,8 @@ class StoryPhoneActions(
         com.example.domain.repository.AppDataMaintenanceCoordinator.Global
 ) : AutoCloseable {
     private val phone = PhoneStore(context)
+    private val textIdentity = PhoneTextIdentity(database)
+    private val narrativeContext = PhoneNarrativeContext(database)
     private val pulseDirectory = context.noBackupFilesDir.toPath().resolve("phone-pulse")
 
     data class Target(val chatId: String, val personaId: String)
@@ -45,10 +46,13 @@ class StoryPhoneActions(
     data class SceneContext(val participantMemory: List<String>, val playthroughLore: List<String>)
     data class PendingText internal constructor(
         val target: Target, val contactId: String, val messageId: String, val timestamp: Long,
-        val request: PhoneTextRequest, internal val binding: String, internal val portrayal: String,
+        val request: PhoneTextRequest, internal val binding: String,
         internal val thread: ThreadKey, internal val revision: AppDataRevision,
-        internal val regeneration: PhoneStore.Regeneration? = null
-    )
+        internal val regeneration: PhoneStore.Regeneration? = null,
+        internal val textContext: PhoneTextContext = PhoneTextContext()
+    ) {
+        internal val portrayal: String get() = textContext.identity.joinToString("\n")
+    }
 
     class FeedPreview internal constructor(
         internal val target: Target,
@@ -60,8 +64,7 @@ class StoryPhoneActions(
     private data class Resolved(
         val scope: PhoneScope, val chapterId: String, val ordinal: Int,
         val available: List<Contact>, val currentActors: Set<String>,
-        val campaignLinked: Boolean, val localScope: PhoneScope, val localThreads: Set<String>,
-        val authoredPortrayals: Map<String, String>
+        val campaignLinked: Boolean, val localScope: PhoneScope, val localThreads: Set<String>
     )
 
     /** An active Persona can text in a standalone story; publishing still requires a real Campaign. */
@@ -98,8 +101,9 @@ class StoryPhoneActions(
     suspend fun prepareText(target: Target, contactId: String, messageId: String, text: String, timestamp: Long): PendingText = local {
         val state=resolve(target)
         val thread=register(state,contactId)
+        val context = assembleTextContext(target, contactId, text, historical = false)
         phone.savePersonaText(thread,messageId,state.textChapter(contactId),text,timestamp)
-        prepareExistingReply(state, target, contactId, messageId, timestamp)
+        prepareExistingReply(state, target, contactId, messageId, timestamp, context)
     }
 
     suspend fun retryText(target: Target, contactId: String, pendingId: String): PendingText = local {
@@ -109,7 +113,16 @@ class StoryPhoneActions(
         require(current != null && current.id == pendingId && current.speaker == Speaker.PERSONA && current.chapter == ordinal) {
             "This text can't be retried from this chapter."
         }
-        prepareExistingReply(state, target, contactId, pendingId, current.timestamp)
+        prepareExistingReply(state, target, contactId, pendingId, current.timestamp,
+            assembleTextContext(target, contactId, current.text, historical = true))
+    }
+
+    internal suspend fun previewText(target: Target, contactId: String, draft: String): PhoneTextInput = local {
+        val state = resolve(target)
+        val thread = state.thread(contactId)
+        val displayName = state.available.first { it.id == contactId }.name
+        PhoneTextInput(phone.previewReply(thread, state.textChapter(contactId), displayName, draft),
+            assembleTextContext(target, contactId, draft, historical = false))
     }
 
     suspend fun editText(target: Target, contactId: String, expectedMessage: PhoneMessage, text: String) = local {
@@ -130,28 +143,28 @@ class StoryPhoneActions(
         val regeneration = phone.prepareRegeneration(thread, state.textChapter(contactId), replyId, continuation)
         val source = regeneration.originalPersonaText
         PendingText(target, contactId, source.id, source.timestamp, regeneration.request, state.chapterId,
-            contactPortrayal(state, contactId), thread, dataCoordinator.captureRevision(), regeneration)
+            thread, dataCoordinator.captureRevision(), regeneration,
+            assembleTextContext(target, contactId, source.text, historical = true))
     }
 
     private suspend fun prepareExistingReply(
-        state: Resolved, target: Target, contactId: String, messageId: String, timestamp: Long
+        state: Resolved, target: Target, contactId: String, messageId: String, timestamp: Long, context: PhoneTextContext
     ): PendingText {
         val thread = state.thread(contactId)
         return PendingText(target, contactId, messageId, timestamp,
             phone.prepareReply(thread, state.textChapter(contactId), messageId),
-            state.chapterId, contactPortrayal(state, contactId), thread, dataCoordinator.captureRevision())
+            state.chapterId, thread, dataCoordinator.captureRevision(),
+            textContext = context)
     }
 
-    private suspend fun contactPortrayal(state: Resolved, contactId: String): String = when {
-        contactId.startsWith("character:") -> database.characterDao().getCharacterById(contactId.substringAfter(':'))?.let {
-            val manual = ManualCharacterFieldsCodec.toEditableFields(it)
-            listOf("Name: ${it.characterName}", manual.personality, manual.tone, it.voiceJson)
-        }
-        contactId.startsWith("npc:") -> database.npcDao().getDossier(contactId.substringAfter(':'))?.let {
-            listOf("Name: ${it.displayName}", it.role, it.personality)
-        }
-        else -> listOfNotNull(state.authoredPortrayals[contactId])
-    }.orEmpty().filterNotNull().filter(String::isNotBlank).joinToString("\n").take(2400)
+    private suspend fun assembleTextContext(
+        target: Target, contactId: String, outgoing: String, historical: Boolean
+    ): PhoneTextContext {
+        val eligible = narrativeContext.retrieve(target.chatId, target.personaId, contactId, outgoing, historical)
+        val identity = textIdentity.forContact(target.chatId, target.personaId, contactId, historical)
+        return PhoneTextContext(identity, eligible.sharedTurns, eligible.memories,
+            eligible.world, eligible.lore, eligible.scope, historical)
+    }
 
     suspend fun textGenerationDetails(
         target: Target, contactId: String, replyId: String
@@ -576,10 +589,7 @@ class StoryPhoneActions(
             (leads + npcs + authoredContacts).distinctBy { it.id },
             (leads.map { it.id } + currentNpcIds + authoredById.keys).toSet(),
             campaign != null, localScope,
-            if (campaign == null) emptySet() else phone.contacts(localScope).map { it.id }.toSet(),
-            authoredById.mapValues { (_, npc) ->
-                listOf("Name: ${npc.name}", npc.personality, npc.narrativeRole).filter(String::isNotBlank).joinToString("\n")
-            })
+            if (campaign == null) emptySet() else phone.contacts(localScope).map { it.id }.toSet())
     }
 
     private fun Resolved.thread(contactId: String): ThreadKey {

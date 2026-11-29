@@ -221,6 +221,9 @@ interface ChatDao {
     @Query("SELECT * FROM chat_persona_participants WHERE chatId = :chatId ORDER BY sortPosition ASC")
     fun getPersonaParticipantsForChat(chatId: String): Flow<List<ChatPersonaParticipantEntity>>
 
+    @Query("SELECT chatId FROM chat_persona_participants WHERE personaId = :personaId AND isActive = 1")
+    suspend fun getActivePersonaChatIds(personaId: String): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertChatSettings(settings: com.example.data.model.ChatSettingsEntity)
 

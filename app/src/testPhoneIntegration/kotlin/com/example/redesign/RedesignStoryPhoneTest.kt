@@ -253,9 +253,12 @@ class RedesignStoryPhoneTest {
         compose.waitUntil(10000) { compose.onAllNodesWithText("At the station.").fetchSemanticsNodes().isNotEmpty() }
         assertEquals(2, sent.size)
         assertTrue(sent.all { request -> request.last().content == "Where are you now?" &&
-            request.first().content.contains("Curious and always brief.") &&
             request.none { message -> "Private Story opening" in message.content }
         })
+        assertTrue(sent.first().first().content.contains("Curious and always brief."))
+        // This recorded retry has no historical profile snapshot. Never import today's
+        // profile or Story evidence into an older pending exchange by assumption.
+        assertFalse(sent.last().first().content.contains("Curious and always brief."))
         val saved = runBlocking { checkNotNull(app.storyPhone).messages(target, "character:$lead") }
         assertEquals(listOf("Where are you now?", "At the station."), saved.map { it.text })
         compose.onNodeWithText("At the station.").performClick()

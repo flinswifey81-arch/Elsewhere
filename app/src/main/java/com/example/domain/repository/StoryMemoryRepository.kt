@@ -911,7 +911,9 @@ class StoryMemoryRepository(
         sceneText: String,
         activeActors: Set<StoryActorRef> = emptySet(),
         maxMemories: Int = 8,
-        maxSelectedTextCharacters: Int = 4_000
+        maxSelectedTextCharacters: Int = 4_000,
+        /** Channel-specific visibility restrictions, applied before relevance and budget selection. */
+        eligibleForChannel: (StoryMemoryRecord) -> Boolean = { true }
     ): StoryMemorySearchResult = database.withTransaction {
         val chat = requireNotNull(database.chatDao().getChatById(chatId)) {
             "Chat no longer exists."
@@ -1031,7 +1033,7 @@ class StoryMemoryRepository(
             explicitReturns = returns
         )
         StoryMemoryLocalRetriever.searchValidated(
-            candidates = candidates + sharedCandidates,
+            candidates = (candidates + sharedCandidates).filter(eligibleForChannel),
             request = StoryMemorySearchRequest(
                 readContext = readContext,
                 sceneText = sceneText, activeActors = activeActors,

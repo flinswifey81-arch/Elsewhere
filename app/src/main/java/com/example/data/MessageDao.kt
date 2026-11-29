@@ -126,6 +126,29 @@ interface MessageDao {
     """)
     suspend fun getLatestPrimaryWindow(chatId: String, limit: Int): List<MessageEntity>
 
+    /** Keep ambiguity visible to the recipient projection so it cannot bridge an unknown audience. */
+    @Query("""
+        SELECT * FROM messages
+        WHERE chatId = :chatId AND isPrimaryVariant = 1
+          AND (:resetBoundary IS NULL OR orderIndex > :resetBoundary)
+        ORDER BY orderIndex DESC, rowid DESC
+        LIMIT :limit
+    """)
+    suspend fun getPhoneSelectedTurns(chatId: String, resetBoundary: Long?, limit: Int): List<MessageEntity>
+
+    @Query("""
+        SELECT variantGroupId FROM messages
+        WHERE chatId = :chatId AND isPrimaryVariant = 1
+        GROUP BY variantGroupId HAVING COUNT(*) > 1
+    """)
+    suspend fun getAmbiguousPhoneVariantGroups(chatId: String): List<String>
+
+    @Query("""
+        SELECT EXISTS(SELECT 1 FROM messages
+          WHERE chatId = :chatId AND speakerType = 'PERSONA' AND speakerId != :personaId)
+    """)
+    suspend fun hasOtherPersonaStoryAuthors(chatId: String, personaId: String): Boolean
+
     /** Preserve Group's most recently used Persona even when more than 24
      * Character turns have passed. A Wack must prohibit pre-reset identity
      * inference from old Persona messages.

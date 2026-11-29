@@ -268,8 +268,14 @@ private fun PhoneNotice(text: String) {
     Text(text, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
+private sealed interface PhoneTextPreview {
+    data class Draft(val text: String) : PhoneTextPreview
+    data class Retry(val id: String) : PhoneTextPreview
+    data class History(val replyId: String, val continueReply: Boolean = false) : PhoneTextPreview
+}
+
 @Composable
-private fun PhoneThread(
+internal fun PhoneThread(
     target: StoryPhoneActions.Target,
     personaName: String,
     contact: StoryPhoneActions.Contact,
@@ -295,6 +301,7 @@ private fun PhoneThread(
     var deleting by remember { mutableStateOf<PhoneMessage?>(null) }
     var mutationRunning by remember { mutableStateOf(false) }
     var detailsFor by remember { mutableStateOf<PhoneMessage?>(null) }
+    var inspection by remember(target, contact.id) { mutableStateOf<PhoneTextPreview?>(null) }
     LaunchedEffect(target, contact.id) {
         attemptPhone { phone.messagePage(target, contact.id) }
             .onSuccess { page -> messages = page.messages; older = page.older; ready = true }
@@ -419,7 +426,8 @@ private fun PhoneThread(
                                 savedNotice = null
                                 reviewing = listOf(message)
                             }) else null,
-                            saveMemoryLabel = "Add to Story"
+                            saveMemoryLabel = "Add to Story",
+                            onInspectContext = if (persona) null else ({ inspection = PhoneTextPreview.History(message.id) })
                         )
                     }
                 }
@@ -448,6 +456,16 @@ private fun PhoneThread(
         if (!requestRunning && !loadingOlder && latest?.speaker == Speaker.PERSONA) {
             TextButton(onClick = { send(latest.id) }) { Text("Retry reply") }
         }
+        TextButton(
+            onClick = {
+                inspection = if (draft.isNotBlank()) PhoneTextPreview.Draft(draft)
+                else latest?.let { PhoneTextPreview.Retry(it.id) }
+            },
+            enabled = ready && !requestRunning && !mutationRunning && !loadingOlder &&
+                ((draft.isNotBlank() && draft.length <= 4000) ||
+                    (draft.isBlank() && latest?.speaker == Speaker.PERSONA)),
+            modifier = Modifier.align(Alignment.End).padding(end = 12.dp).testTag("phone_text_inspect_context")
+        ) { Text("Context Inspector") }
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(draft, { draft = it }, modifier = Modifier.weight(1f).testTag("phone_text_composer"),
@@ -457,6 +475,31 @@ private fun PhoneThread(
                 Text("Send")
             }
         }
+    }
+    inspection?.let { operation ->
+        val result by produceState<Result<PhoneTextInspection>?>(null, target, contact.id, operation) {
+            value = null
+            value = attemptPhone {
+                when (operation) {
+                    is PhoneTextPreview.Draft -> engine.inspectDraft(target, contact.id, operation.text)
+                    is PhoneTextPreview.Retry -> engine.inspectRetry(target, contact.id, operation.id)
+                    is PhoneTextPreview.History -> engine.inspectHistorical(target, contact.id, operation.replyId, operation.continueReply)
+                }
+            }
+        }
+        val title = when (operation) {
+            is PhoneTextPreview.Draft -> "Send draft"
+            is PhoneTextPreview.Retry -> "Retry latest outgoing text"
+            is PhoneTextPreview.History -> if (operation.continueReply) "Continue saved reply" else "Regenerate saved reply"
+        }
+        PhoneTextContextInspectorDialog(contact.name, result, title,
+            switchOperation = if (operation is PhoneTextPreview.History &&
+                messages.any { it.id == operation.replyId && it.text.length < 3999 }) {
+                { inspection = operation.copy(continueReply = !operation.continueReply) }
+            } else null,
+            switchLabel = if (operation is PhoneTextPreview.History && operation.continueReply)
+                "Inspect Regenerate" else "Inspect Continue"
+        ) { inspection = null }
     }
     detailsFor?.let { message ->
         val result by produceState<Result<PhoneGenerationDetails?>?>(null, target, contact.id, message.id) {

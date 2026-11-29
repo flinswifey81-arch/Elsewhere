@@ -1872,7 +1872,8 @@ fun MessageMenu(
     onShowMetadata: (() -> Unit)?,
     mutationsEnabled: Boolean = true,
     onSaveMemory: (() -> Unit)? = null,
-    saveMemoryLabel: String = "Save as Story Memory"
+    saveMemoryLabel: String = "Save as Story Memory",
+    onInspectContext: (() -> Unit)? = null
 ) {
     DropdownMenu(
         expanded = expanded,
@@ -1905,6 +1906,13 @@ fun MessageMenu(
             DropdownMenuItem(
                 text = { Text("Continue") },
                 onClick = { onDismiss(); onContinue() },
+                enabled = mutationsEnabled
+            )
+        }
+        if (onInspectContext != null) {
+            DropdownMenuItem(
+                text = { Text("Inspect reply context") },
+                onClick = { onDismiss(); onInspectContext() },
                 enabled = mutationsEnabled
             )
         }

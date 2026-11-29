@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Offline acceptance for the consolidated Elsewhere Test app. Provider-facing
 # tests use local stand-ins and this command never signs or publishes an APK.
+# The phone.* filter includes Story-to-Texting planner/identity and Context
+# Inspector parity regressions in the phoneIntegration test source set.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ "$#" = 0 ]; then

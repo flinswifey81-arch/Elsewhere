@@ -97,6 +97,14 @@ class PhoneStore(context: Context) :
             PhoneTextRequest.compile(contact.name, pendingPersonaMessageId, history(key, ordinal, PhoneTextRequest.MAX_ITEMS))
         }
 
+    /** Build the same chronological text window as Send without creating a contact or text row. */
+    fun previewReply(key: ThreadKey, ordinal: Int, displayName: String, draft: String): PhoneTextRequest {
+        val pending = PhoneMessage("inspected-unsent-draft", chapter(ordinal), Speaker.PERSONA,
+            boundedText(draft, 4000), timestamp = 0L)
+        val saved = if (existsOnDisk()) history(key, ordinal, PhoneTextRequest.MAX_ITEMS - 1) else emptyList()
+        return PhoneTextRequest.compile(displayName, pending.id, saved + pending)
+    }
+
     fun editMessage(key: ThreadKey, cutoff: Int, expectedMessage: PhoneMessage, text: String) =
         writeMessageBody(key, cutoff, expectedMessage, boundedText(text, 4000))
 

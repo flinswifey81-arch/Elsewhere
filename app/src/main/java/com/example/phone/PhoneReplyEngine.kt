@@ -6,7 +6,6 @@ import com.example.data.model.ProviderRoutingMode
 import com.example.domain.provider.*
 import com.example.domain.repository.ChatRepository
 import com.example.phonelab.systems.PhoneGenerationDetails
-import com.example.phonelab.systems.PhoneTextRequest
 import kotlinx.coroutines.flow.collect
 import java.util.UUID
 
@@ -16,25 +15,36 @@ internal class PhoneReplyEngine(
     private val provider: ModelProvider,
     private val phone: StoryPhoneActions
 ) {
-    suspend fun reply(pending: StoryPhoneActions.PendingText): String {
-        val settings = requireNotNull(chats.getEffectiveChatSettings(pending.target.chatId)) {
+    suspend fun inspectDraft(target: StoryPhoneActions.Target, contactId: String, text: String): PhoneTextInspection =
+        inspect(target, phone.previewText(target, contactId, text))
+
+    suspend fun inspectRetry(target: StoryPhoneActions.Target, contactId: String, pendingId: String): PhoneTextInspection =
+        inspectPending(phone.retryText(target, contactId, pendingId))
+
+    suspend fun inspectHistorical(
+        target: StoryPhoneActions.Target, contactId: String, replyId: String, continuation: Boolean = false
+    ): PhoneTextInspection = inspectPending(phone.prepareRegeneration(target, contactId, replyId, continuation))
+
+    private suspend fun inspectPending(pending: StoryPhoneActions.PendingText): PhoneTextInspection =
+        inspect(pending.target, PhoneTextInput(pending.request, pending.textContext, pending.regeneration?.continuation == true))
+
+    private suspend fun inspect(target: StoryPhoneActions.Target, input: PhoneTextInput): PhoneTextInspection {
+        val settings = requireNotNull(chats.getEffectiveChatSettings(target.chatId)) {
             "Story engine settings are unavailable."
         }
         require(settings.providerRoutingMode != ProviderRoutingMode.LOCK || !settings.providerEndpoint.isNullOrBlank()) {
             "Choose a provider endpoint in Story settings before retrying."
         }
-        val messages = listOf(RoleplayMessage(Role.SYSTEM, pending.request.instructions +
-            pending.portrayal.takeIf(String::isNotBlank)?.let { "\n\nContact portrayal notes:\n$it" }.orEmpty())) +
-            pending.request.history.map {
-                RoleplayMessage(if (it.role == PhoneTextRequest.Role.USER) Role.USER else Role.ASSISTANT, it.text)
-            }
-        val options = GenerationOptions(
-            modelId = settings.selectedModelId ?: "openrouter/auto",
-            routing = ModelRouting.fromSettings(settings.providerRoutingMode, settings.providerEndpoint),
-            // The limit includes hidden reasoning on some Story engines; 450
-            // could end the request before it produced a visible text.
-            temperature = settings.temperature, topP = settings.topP, maxTokens = 2048
-        )
+        return PhoneTextContextAssembler.assemble(input, settings,
+            provider.cachedContextLength(settings.selectedModelId ?: "openrouter/auto"))
+    }
+
+    suspend fun reply(pending: StoryPhoneActions.PendingText): String {
+        val assembled = inspectPending(pending)
+        check(assembled.allowed) {
+            "This text and required context do not fit the selected Story model. No request was sent. Try a shorter text or a model with a larger context window."
+        }
+        val (messages, options) = assembled
         val out = StringBuilder()
         var ended = false
         var latestMetadata: GenerationMetadataEntity? = null
