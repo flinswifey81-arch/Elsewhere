@@ -37,6 +37,7 @@ class RedesignStoryPhoneTest {
     @Test fun storyMenuOpensRealPhoneAndTextingUsesChatOverrideWithoutPouringInTheScene() {
         val app = DefaultAppContainer(RuntimeEnvironment.getApplication())
         val sent = java.util.concurrent.CopyOnWriteArrayList<Pair<List<RoleplayMessage>, GenerationOptions>>()
+        val finishText = kotlinx.coroutines.CompletableDeferred<Unit>()
         val container = object : AppContainer by app {
             override val modelProvider: ModelProvider = object : ModelProvider {
                 override suspend fun getModels() = emptyList<OpenRouterModel>()
@@ -46,7 +47,11 @@ class RedesignStoryPhoneTest {
                     val response = if (options.modelId == "fake/pulse")
                         "```json\n" + """{"posts":[{"accountId":"board","eventId":"workshop","kind":"reaction","text":"I’ll come to the workshop."}]}""" + "\n```"
                     else "*A moment passes before the reply arrives*\n\nMeet me in the garage."
-                    return flowOf(StreamEvent.Content(response), StreamEvent.Done(null))
+                    return kotlinx.coroutines.flow.flow {
+                        if (options.modelId != "fake/pulse") finishText.await()
+                        emit(StreamEvent.Content(response))
+                        emit(StreamEvent.Done(null))
+                    }
                 }
             }
         }
@@ -127,7 +132,12 @@ class RedesignStoryPhoneTest {
         }
         compose.onNodeWithTag("phone_text_composer").performTextInput("Where are you?")
         compose.onNodeWithText("Send").performClick()
+        awaitTag("phone_typing_bubble")
+        compose.onNodeWithContentDescription("Alex is replying").assertIsDisplayed()
+        compose.onNodeWithText("Meet me in the garage.").assertDoesNotExist()
+        finishText.complete(Unit)
         compose.waitUntil(10000) { compose.onAllNodesWithText("Meet me in the garage.").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag("phone_typing_bubble").assertDoesNotExist()
         assertEquals(listOf("fake/pulse", "fake/override"), sent.map { it.second.modelId })
         val (messages, options) = sent.last()
         assertEquals("fake/override", options.modelId)

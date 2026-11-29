@@ -37,6 +37,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
@@ -296,6 +300,30 @@ private fun PhoneAvatar(name: String, image: File?, size: Dp = 46.dp, header: Bo
     }
 }
 
+/** A client-only handoff state, never an assistant message, or part of history. */
+@Composable
+private fun PhoneTypingBubble(contactName: String) {
+    Surface(
+        shape = RoundedCornerShape(22.dp, 22.dp, 22.dp, 6.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier.testTag("phone_typing_bubble").semantics {
+            liveRegion = LiveRegionMode.Polite
+            contentDescription = "$contactName is replying"
+        }
+    ) {
+        Row(
+            Modifier.padding(horizontal = 15.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            repeat(3) { index ->
+                Box(Modifier.size(7.dp).background(
+                    MaterialTheme.colorScheme.onSurface.copy(alpha = .43f + index * .15f), CircleShape
+                ))
+            }
+        }
+    }
+}
+
 @Composable
 private fun phoneTime(epoch: Long): String {
     val context = LocalContext.current
@@ -425,6 +453,7 @@ internal fun PhoneThread(
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("phone_messages"), reverseLayout = true,
             contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (requestRunning) item(key = "phone-typing-indicator") { PhoneTypingBubble(contact.name) }
             items(messages.asReversed(), key = { it.id }) { message ->
                 val persona = message.speaker == Speaker.PERSONA
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -489,11 +518,6 @@ internal fun PhoneThread(
             if (ready && messages.isEmpty() && older == null) item {
                 PhoneNotice("No texts yet. This thread is separate from the Story.")
             }
-        }
-        if (requestRunning) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text("Waiting for ${contact.name}…", Modifier.padding(horizontal = 12.dp),
-                style = MaterialTheme.typography.bodySmall)
         }
         notice?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
         savedNotice?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.primary) }
