@@ -6,7 +6,6 @@ import com.example.data.model.ScenarioCodec
 import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.AppDataRevision
 import com.example.domain.repository.CharacterRepository
-import com.example.domain.repository.DuplicateIdException
 import com.example.domain.repository.LorebookImportMode
 import com.example.domain.repository.LorebookRepository
 import com.example.domain.repository.NpcRepository
@@ -21,7 +20,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
-/** Additive library imports. No backup restore, in-progress story state, or file-backed resources. */
+/** Library definition imports. No backup restore, in-progress story state, or file-backed resources. */
 class CombinedResourceImport(
     private val database: AppDatabase,
     private val coordinator: AppDataMaintenanceCoordinator,
@@ -44,70 +43,118 @@ class CombinedResourceImport(
 
     data class Source(val filename: String, val json: String)
     data class Entry(val source: String, val kind: Kind, val label: String)
-    data class Imported(val entry: Entry, val id: String)
+    data class Imported(val entry: Entry, val id: String, val replaced: Boolean = false)
+    data class Target(val kind: Kind, val id: String)
+    data class Collision(val target: Target, val entry: Entry, val existingLabel: String)
 
     class Preview internal constructor(
         internal val owner: CombinedResourceImport,
         internal val revision: AppDataRevision,
         internal val resources: List<Resource>,
+        internal val existing: Map<Target, Existing>,
     ) {
         val entries: List<Entry> get() = resources.map(Resource::entry)
+        val collisions: List<Collision> get() = resources.mapNotNull { resource ->
+            val target = resource.target ?: return@mapNotNull null
+            existing[target]?.let { Collision(target, resource.entry, it.label) }
+        }
     }
 
-    internal data class Resource(val entry: Entry, val json: String, val scenarioId: String? = null)
+    internal data class Resource(val entry: Entry, val json: String, val target: Target? = null)
 
+    // Full data-class snapshots avert same-millisecond races and detect a Lorebook-entry edit
+    // even when the parent book timestamp did not change. These never leave the process.
+    internal data class Existing(val label: String, val definition: Any)
     private class RollBackPreview : Exception()
     private val objects = moshi.adapter<Map<String, Any?>>(
         Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
     ).serializeNulls()
 
     /**
-     * Run actual DB-only readers/validators/writers against a transaction that is never
-     * committed. This tests foreign keys, cross-item references and collisions the same
-     * way Apply does, without publishing a single Room change. Never add file/network work
-     * to [applyOne] without revisiting this boundary.
+     * Run DB-only readers/validators in a transaction that always rolls back. Existing
+     * targets use the approved-in-principle replacement path for validation only.
+     * Never add file/network work to [applyOne] without revisiting this boundary.
      */
     suspend fun preview(sources: List<Source>): Preview {
         val revision = coordinator.captureRevision()
         val resources = withContext(Dispatchers.Default) {
-            decode(sources).sortedBy { it.entry.kind.ordinal }
+            val seen = mutableSetOf<Target>()
+            decode(sources).sortedBy { it.entry.kind.ordinal }.onEach { resource ->
+                resource.target?.let { target ->
+                    require(seen.add(target)) {
+                        "${resource.entry.source}: More than one selected ${target.kind.label} uses ID '${target.id}'. Keep one file for this ID."
+                    }
+                }
+            }
         }
+        var existing = emptyMap<Target, Existing>()
         coordinator.withMutation(revision) {
             try {
                 database.withTransaction {
-                    resources.forEach { applyOne(it) }
+                    existing = resources.mapNotNull { resource ->
+                        val target = resource.target ?: return@mapNotNull null
+                        currentDefinition(target)?.let { target to it }
+                    }.toMap()
+                    resources.forEach { applyOne(it, it.target?.let(existing::containsKey) == true) }
                     throw RollBackPreview()
                 }
             } catch (_: RollBackPreview) {
                 // A thrown exception leaves the outer Room transaction uncommitted.
             }
         }
-        return Preview(this, revision, resources)
+        return Preview(this, revision, resources, existing)
     }
 
-    /** Revalidates conflicts in one transaction even when other writes happened after review. */
-    suspend fun apply(preview: Preview): List<Imported> {
+    /** Exact, explicit per-target consent; all preflight rechecks run before any committed write. */
+    suspend fun apply(preview: Preview, confirmedReplacements: Set<Target> = emptySet()): List<Imported> {
         require(preview.owner === this) { "Preview this import again before applying." }
+        require(confirmedReplacements.toSet() == preview.existing.keys) {
+            "Confirm each existing resource you want to replace before importing the batch."
+        }
         return coordinator.withMutation(preview.revision) {
-            database.withTransaction { preview.resources.map { applyOne(it) } }
+            database.withTransaction {
+                preview.resources.forEach { resource ->
+                    val target = resource.target ?: return@forEach
+                    val current = currentDefinition(target)
+                    val reviewed = preview.existing[target]
+                    require(current == reviewed) {
+                        "${resource.entry.source}: The existing ${target.kind.label} changed after review. Review the entire batch again."
+                    }
+                }
+                preview.resources.map { applyOne(it, it.target?.let(preview.existing::containsKey) == true) }
+            }
         }
     }
 
-    private suspend fun applyOne(resource: Resource): Imported = entryError(resource.entry.source) {
+    private suspend fun currentDefinition(target: Target): Existing? = when (target.kind) {
+        Kind.CHARACTER -> characters.getCharacterById(target.id)?.let { Existing(it.displayName, it) }
+        Kind.PERSONA -> personas.getPersonaById(target.id)?.let { Existing(it.displayName, it) }
+        Kind.LOREBOOK -> database.lorebookDao().getLorebook(target.id)?.let { book ->
+            val rows = database.lorebookDao().getEntries(target.id).sortedBy { it.entryId }
+            Existing(book.name, book to rows)
+        }
+        Kind.SCENARIO -> scenarios.get(target.id)?.let {
+            Existing(runCatching { ScenarioCodec.decode(it.definitionJson).title }.getOrDefault("Scenario"), it)
+        }
+        Kind.NPC_LIBRARY, Kind.WORLD -> null
+    }
+
+    private suspend fun applyOne(resource: Resource, replace: Boolean): Imported = entryError(resource.entry.source) {
         val id = when (resource.entry.kind) {
-            Kind.CHARACTER -> characters.importCharacterJson(resource.json)
-            Kind.PERSONA -> personas.importPersonaJson(resource.json)
-            Kind.LOREBOOK -> lorebooks.importJson(resource.json, LorebookImportMode.REJECT_DUPLICATE)
+            Kind.CHARACTER -> characters.importCharacterJson(resource.json, replaceExisting = replace)
+            Kind.PERSONA -> personas.importPersonaJson(resource.json, replaceExisting = replace)
+            Kind.LOREBOOK -> lorebooks.importJson(
+                resource.json, if (replace) LorebookImportMode.REPLACE_EXISTING else LorebookImportMode.REJECT_DUPLICATE
+            )
             Kind.NPC_LIBRARY -> npc.importLibraryBank(resource.entry.label, resource.json)
             Kind.SCENARIO -> {
-                val scenarioId = requireNotNull(resource.scenarioId)
-                if (scenarios.get(scenarioId) != null) throw DuplicateIdException("Scenario ID already exists", scenarioId)
+                val scenarioId = requireNotNull(resource.target).id
                 scenarios.save(scenarioId, ScenarioCodec.decode(resource.json))
                 scenarioId
             }
             Kind.WORLD -> worlds.importDefinition(resource.json).worldId
         }
-        Imported(resource.entry, id)
+        Imported(resource.entry, id, replace)
     }
 
     private fun decode(sources: List<Source>): List<Resource> {
@@ -173,19 +220,17 @@ class CombinedResourceImport(
         val typedId = when (kind) {
             Kind.CHARACTER -> data["character_id"] ?: (data["data"] as? Map<*, *>)?.get("character_id")
             Kind.PERSONA -> data["persona_id"]
-            else -> null
+            Kind.LOREBOOK -> data["id"]
+            Kind.SCENARIO -> data["scenario_id"] ?: UUID.randomUUID().toString()
+            Kind.NPC_LIBRARY, Kind.WORLD -> null
         }
-        if (typedId != null) require(typedId is String && typedId.isNotBlank() && typedId.length <= 200) {
-            "Give this resource a non-empty text identifier."
-        }
-        val id = if (kind == Kind.SCENARIO) {
-            when (val value = data["scenario_id"]) {
-                null -> UUID.randomUUID().toString()
-                is String -> value.also { require(it.isNotBlank() && it.length <= 200) { "Invalid Scenario ID." } }
-                else -> error("Scenario ID must be text.")
+        val target = typedId?.let {
+            require(it is String && it.isNotBlank() && it.length <= 200) {
+                "Give this resource a non-empty text identifier."
             }
-        } else null
-        return Resource(Entry(source, kind, name), raw, id)
+            Target(kind, it)
+        }
+        return Resource(Entry(source, kind, name), raw, target)
     }
 
     private fun detect(obj: Map<String, Any?>): Kind? {

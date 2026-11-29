@@ -110,6 +110,38 @@ class PhoneStoreIntegrationTest {
         }
     }
 
+    @Test fun historyPagesStayScopedAndStableAcrossEqualTimestampsAndDeletedBoundary() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val thread = ThreadKey(PhoneScope("history-pages", "season-1", "player"), "lead")
+        val sibling = thread.copy(scope = thread.scope.copy(personaId = "other"))
+        PhoneStore(context).use { phone ->
+            phone.registerContact(thread, ContactRole.LEAD, "Lead")
+            phone.registerContact(sibling, ContactRole.LEAD, "Lead")
+            (1..205).forEach { phone.saveContactReply(thread, "row-$it", (it - 1) / 100 + 1, "Text $it", 1L) }
+            phone.saveContactReply(sibling, "sibling-row", 1, "Private sibling text", 1L)
+            val first = phone.historyPage(thread, 2, 40)
+            assertEquals((161..200).map { "row-$it" }, first.messages.map { it.id })
+            phone.deleteMessage(thread, 2, first.messages.first())
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.historyPage(sibling, 2, 40, first.older)
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.historyPage(thread, 1, 40, first.older)
+            }
+            val older = mutableListOf<String>()
+            var cursor = first.older
+            while (cursor != null) {
+                val page = phone.historyPage(thread, 2, 40, cursor)
+                older.addAll(0, page.messages.map { it.id })
+                cursor = page.older
+            }
+            assertEquals((1..160).map { "row-$it" }, older)
+            assertNull(phone.visibleMessage(thread, 2, "row-201"))
+            assertNull(phone.visibleMessage(thread, 2, "row-161"))
+            assertNull(phone.visibleMessage(thread, 2, "sibling-row"))
+        }
+    }
+
     @Test fun v1TextDataSurvivesUpgradeAndLatestContinuationKeepsItsRealDetails() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val lead = ThreadKey(PhoneScope("migration-world", "campaign", "player"), "casey")
@@ -137,9 +169,12 @@ class PhoneStoreIntegrationTest {
             assertEquals("Yes.\nCome inside.", phone.history(lead, 1, 20).last().text)
             assertEquals(details, phone.generationDetails(lead, 1, "reply-1"))
             phone.savePersonaText(lead, "out-2", 1, "On my way.", 3)
-            assertThrows(IllegalArgumentException::class.java) {
-                phone.prepareRegeneration(lead, 1, "reply-1", continuation = true)
-            }
+            val previous = phone.prepareRegeneration(lead, 1, "reply-1", continuation = true)
+            assertFalse(previous.request.history.any { it.text == "On my way." })
+            phone.commitRegeneration(lead, 1, previous, "The door is open.", details)
+            val history = phone.history(lead, 1, 20)
+            assertEquals("Yes.\nCome inside.\nThe door is open.", history[1].text)
+            assertEquals("On my way.", history.last().text)
             assertEquals(details, phone.generationDetails(lead, 1, "reply-1"))
             phone.deleteMessage(lead, 1, phone.history(lead, 1, 20)[1])
             assertNull(phone.generationDetails(lead, 1, "reply-1"))

@@ -476,6 +476,10 @@ object WorldArchiveStateCodec {
                     it.sha256 == entry.sha256 && it.byteSize == entry.byteSize
             } == true
         }) { "Message attachment bytes or owners disagree with archive manifest" }
+        val phone = manifest.entries.filter { it.kind == WorldArchiveEntryKind.PHONE_HISTORY }
+        require(phone.size <= 1 && phone.all { it.ownerId == state.worldId && it.path == WorldPhoneArchive.PATH }) {
+            "Phone history must belong to this World."
+        }
         val owners = mapOf(
             WorldArchiveEntryKind.CHARACTER_AVATAR to state.characters.map { it.characterId }.toSet(),
             WorldArchiveEntryKind.PERSONA_AVATAR to state.personas.map { it.personaId }.toSet(),

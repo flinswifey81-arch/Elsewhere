@@ -214,6 +214,9 @@ fun WorldArchiveControls(
                         "${preview.journalEntries} journal entries · " +
                         "${preview.campaignContinuityItems} arcs/threads · " +
                         "${preview.sharedMemories} approved memory links")
+                    if (preview.includesPhone) {
+                        Text("Includes this World’s Persona Phone texts and Pulse history. Device-wide Phone settings are not included.")
+                    }
                     if (preview.containsPrivateMaterial || preview.containsUnsentDrafts) {
                         Text(
                             "Includes private Campaign history, Story Memories, notes, NPC secrets or unsent drafts. " +
@@ -225,7 +228,8 @@ fun WorldArchiveControls(
                                 checked = includePrivate, onCheckedChange = { includePrivate = it },
                                 enabled = !busy
                             )
-                            Text("Include Campaigns, Story Memories, private notes, secrets and drafts")
+                            Text("Include private World history, notes, secrets and drafts" +
+                                if (preview.includesPhone) ", including Phone texts and Pulse" else "")
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -356,8 +360,11 @@ fun WorldArchiveControls(
                         "${preview.journalEntries} journal entries · " +
                         "${preview.campaignContinuityItems} arcs/threads · " +
                         "${preview.sharedMemories} approved memory links")
+                    if (preview.includesPhone) {
+                        Text("Persona Phone texts and Pulse history will be copied to the new World, not merged into existing phones.")
+                    }
                     if (preview.containsUnsentDrafts || preview.containsPrivateNotes ||
-                        preview.containsNpcSecrets) {
+                        preview.containsNpcSecrets || preview.includesPhone) {
                         Text(
                             "This archive contains private Campaign history, Story Memories, drafts, private notes or NPC secrets. " +
                                 "They will be restored into this device's private storage.",

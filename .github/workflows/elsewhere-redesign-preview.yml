@@ -24,27 +24,16 @@ jobs:
           packages: platform-tools
       - run: sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0'
       - uses: gradle/actions/setup-gradle@v4
-      - name: Exercise real native preview screens and theme contrast
-        run: |
-          bash ./gradlew :app:testPhoneIntegrationUnitTest -Proborazzi.test.record=true --no-daemon --no-configuration-cache \
-            --tests 'com.example.redesign.*' --tests 'com.example.phone.*' \
-            --tests 'com.example.domain.backup.BackupRepositoryTest.encryptedBackupPreservesChatWorldAndCampaignCoversIndependently' \
-            --tests 'com.example.ProfileImageRepositoryTest' --tests 'com.example.SoloGreetingPickerUiTest' \
-            --tests 'com.example.ManualCharacterTest' --tests 'com.example.ManualPersonaTest' \
-            --tests 'com.example.ProfileFieldUpdateTest' --tests 'com.example.ProfileJsonImportWorkflowTest' \
-            --tests 'com.example.NpcLibraryPortraitTest' --tests 'com.example.SoloSpotlightControlsTest' \
-            --tests 'com.example.AppDatabaseMigrationTest.migrationFrom27To28OpensExistingRoomDatabaseAndKeepsStory' \
-            --tests 'com.example.AppDatabaseMigrationTest.migrationFrom26To27KeepsExistingSettingsAndDefaultsToSpotlight' \
-            --tests 'com.example.ChatDetailGenerationTest.naturalSoloCastAcceptsNpcOnlyReplyWithoutReassigningPriorSpotlightHistory' \
-            --tests 'com.example.WorldArchiveAdditiveRestorerTest.npcPortraitSurvivesAsNewDossierImageWithoutTouchingOtherArt' \
-            --tests 'com.example.domain.backup.BackupRepositoryTest' --tests 'com.example.ScenarioModeTest'
+      - name: Verify the consolidated Test app offline
+        run: bash qa/verify-elsewhere-test.sh bash ./gradlew --no-daemon --no-configuration-cache -Proborazzi.test.record=true
       - name: Print failing preview cases
         if: failure()
         run: |
           python3 - <<'PYTEST'
           from pathlib import Path
           from xml.etree import ElementTree as ET
-          for file in Path("app/build/test-results/testPhoneIntegrationUnitTest").glob("TEST-*.xml"):
+          for directory in ("app/build/test-results/testPhoneIntegrationUnitTest", "phone-core/build/test-results/testDebugUnitTest"):
+            for file in Path(directory).glob("TEST-*.xml"):
               for test in ET.parse(file).getroot().iter("testcase"):
                   for f in test.findall("failure") + test.findall("error"):
                       print(test.get("name"), f.get("message"), (f.text or "")[:2400])

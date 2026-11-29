@@ -32,7 +32,8 @@ data class WorldArchiveImportPreview(
     val campaignChapters: Int = 0,
     val journalEntries: Int = 0,
     val campaignContinuityItems: Int = 0,
-    val sharedMemories: Int = 0
+    val sharedMemories: Int = 0,
+    val includesPhone: Boolean = false
 ) {
     companion object {
         fun from(state: WorldArchiveStateV1, manifest: WorldArchiveManifestV1): WorldArchiveImportPreview {
@@ -48,6 +49,7 @@ data class WorldArchiveImportPreview(
                 journalEntries = state.campaignJournalEntries.size,
                 campaignContinuityItems = state.campaignContinuityItems.size,
                 sharedMemories = state.campaignMemoryShares.size,
+                includesPhone = manifest.entries.any { it.kind == WorldArchiveEntryKind.PHONE_HISTORY },
                 primaryResponses = state.messages.count { it.isPrimaryVariant },
                 alternativeVariants = state.messages.count { !it.isPrimaryVariant },
                 characters = state.characters.size,

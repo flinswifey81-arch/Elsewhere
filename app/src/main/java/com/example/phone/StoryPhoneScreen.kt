@@ -46,6 +46,7 @@ import com.example.phonelab.systems.ContactRole
 import com.example.phonelab.systems.Destination
 import com.example.phonelab.systems.PhoneGenerationDetails
 import com.example.phonelab.systems.PhoneMessage
+import com.example.phonelab.systems.PhoneStore
 import com.example.phonelab.systems.Speaker
 import com.example.ui.components.ResourceTextField
 import com.example.ui.screens.MessageMenu
@@ -279,6 +280,8 @@ private fun PhoneThread(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     var messages by remember { mutableStateOf<List<PhoneMessage>>(emptyList()) }
+    var older by remember { mutableStateOf<PhoneStore.HistoryCursor?>(null) }
+    var loadingOlder by remember { mutableStateOf(false) }
     var ready by remember { mutableStateOf(false) }
     var draft by rememberSaveable { mutableStateOf("") }
     var requestRunning by remember { mutableStateOf(false) }
@@ -293,12 +296,39 @@ private fun PhoneThread(
     var mutationRunning by remember { mutableStateOf(false) }
     var detailsFor by remember { mutableStateOf<PhoneMessage?>(null) }
     LaunchedEffect(target, contact.id) {
-        attemptPhone { phone.messages(target, contact.id) }
-            .onSuccess { messages = it; ready = true }
+        attemptPhone { phone.messagePage(target, contact.id) }
+            .onSuccess { page -> messages = page.messages; older = page.older; ready = true }
             .onFailure { notice = it.message ?: "This thread could not be loaded." }
     }
+    fun updateVisible(id: String, updated: PhoneMessage?) {
+        val index = messages.indexOfFirst { it.id == id }
+        messages = when {
+            index < 0 && updated != null -> messages + updated
+            index < 0 -> messages
+            updated == null -> messages.filterNot { it.id == id }
+            else -> messages.toMutableList().also { it[index] = updated }
+        }
+        if (updated == null) selected -= id
+    }
+    fun loadOlder() {
+        val cursor = older ?: return
+        if (loadingOlder || requestRunning || mutationRunning) return
+        loadingOlder = true
+        notice = null
+        scope.launch {
+            try {
+                attemptPhone { phone.messagePage(target, contact.id, cursor) }
+                    .onSuccess { page ->
+                        val visible = messages.mapTo(hashSetOf()) { it.id }
+                        messages = page.messages.filterNot { it.id in visible } + messages
+                        older = page.older
+                    }
+                    .onFailure { notice = it.message ?: "Older texts could not be loaded." }
+            } finally { loadingOlder = false }
+        }
+    }
     fun send(retryId: String? = null, regenerateId: String? = null, continuation: Boolean = false) {
-        if (!ready || requestRunning || mutationRunning ||
+        if (!ready || requestRunning || mutationRunning || loadingOlder ||
             (retryId == null && regenerateId == null && (draft.isBlank() || draft.length > 4000))) return
         val sent = draft
         requestRunning = true
@@ -309,27 +339,29 @@ private fun PhoneThread(
                     regenerateId != null -> phone.prepareRegeneration(target, contact.id, regenerateId, continuation)
                     retryId != null -> phone.retryText(target, contact.id, retryId)
                     else -> phone.prepareText(target, contact.id, UUID.randomUUID().toString(), sent, System.currentTimeMillis())
-                        .also { if (draft == sent) draft = "" }
+                        .also {
+                            if (draft == sent) draft = ""
+                            updateVisible(it.messageId, phone.message(target, contact.id, it.messageId))
+                        }
                 }
-                messages = phone.messages(target, contact.id)
-                engine.reply(pending)
+                val replyId = engine.reply(pending)
+                updateVisible(replyId, phone.message(target, contact.id, replyId))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 notice = e.message ?: "The reply could not be generated."
             } finally { requestRunning = false }
-            attemptPhone { phone.messages(target, contact.id) }.onSuccess { messages = it }
         }
     }
-    fun mutate(action: suspend () -> Unit) {
-        if (requestRunning || mutationRunning) return
+    fun mutate(id: String, action: suspend () -> Unit) {
+        if (requestRunning || mutationRunning || loadingOlder) return
         mutationRunning = true
         notice = null
         savedNotice = null
         scope.launch {
             try {
-                attemptPhone { action(); phone.messages(target, contact.id) }
-                    .onSuccess { messages = it }
+                attemptPhone { action(); phone.message(target, contact.id, id) }
+                    .onSuccess { updateVisible(id, it) }
                     .onFailure { notice = it.message ?: "Could not update the text." }
             } finally { mutationRunning = false }
         }
@@ -380,10 +412,9 @@ private fun PhoneThread(
                             onEdit = { editing = message },
                             onDelete = { deleting = message },
                             onRegenerate = if (persona) null else ({ send(regenerateId = message.id) }),
-                            onContinue = if (!persona && message.id == messages.lastOrNull()?.id &&
-                                message.text.length < 3999) ({ send(regenerateId = message.id, continuation = true) }) else null,
+                            onContinue = if (!persona && message.text.length < 3999) ({ send(regenerateId = message.id, continuation = true) }) else null,
                             onShowMetadata = if (persona) null else ({ detailsFor = message }),
-                            mutationsEnabled = !requestRunning && !mutationRunning,
+                            mutationsEnabled = !requestRunning && !mutationRunning && !loadingOlder,
                             onSaveMemory = if (contact.role == ContactRole.LEAD || campaignLinked) ({
                                 savedNotice = null
                                 reviewing = listOf(message)
@@ -393,7 +424,18 @@ private fun PhoneThread(
                     }
                 }
             }
-            if (messages.isEmpty()) item { PhoneNotice("No texts yet. This thread is separate from the Story.") }
+            if (older != null) item(key = "older-texts") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                    TextButton(
+                        enabled = !loadingOlder && !requestRunning && !mutationRunning,
+                        onClick = ::loadOlder,
+                        modifier = Modifier.testTag("phone_load_older_texts")
+                    ) { Text(if (loadingOlder) "Loading older texts…" else "Load older texts") }
+                }
+            }
+            if (ready && messages.isEmpty() && older == null) item {
+                PhoneNotice("No texts yet. This thread is separate from the Story.")
+            }
         }
         if (requestRunning) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -403,15 +445,15 @@ private fun PhoneThread(
         notice?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
         savedNotice?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.primary) }
         val latest = messages.lastOrNull()
-        if (!requestRunning && latest?.speaker == Speaker.PERSONA) {
+        if (!requestRunning && !loadingOlder && latest?.speaker == Speaker.PERSONA) {
             TextButton(onClick = { send(latest.id) }) { Text("Retry reply") }
         }
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(draft, { draft = it }, modifier = Modifier.weight(1f).testTag("phone_text_composer"),
                 label = { Text("Text ${contact.name}") }, maxLines = 4,
-                isError = draft.length > 4000, enabled = ready && !requestRunning)
-            Button(onClick = { send() }, enabled = ready && !requestRunning && draft.isNotBlank() && draft.length <= 4000) {
+                isError = draft.length > 4000, enabled = ready && !requestRunning && !loadingOlder)
+            Button(onClick = { send() }, enabled = ready && !requestRunning && !loadingOlder && draft.isNotBlank() && draft.length <= 4000) {
                 Text("Send")
             }
         }
@@ -435,7 +477,7 @@ private fun PhoneThread(
                 TextButton(
                     onClick = {
                         editing = null
-                        mutate { phone.editText(target, contact.id, message, replacement) }
+                        mutate(message.id) { phone.editText(target, contact.id, message, replacement) }
                     },
                     enabled = replacement.isNotBlank() && replacement.length <= 4000,
                     modifier = Modifier.testTag("phone_text_confirm_edit")
@@ -453,7 +495,7 @@ private fun PhoneThread(
                 TextButton(
                     onClick = {
                         deleting = null
-                        mutate { phone.deleteText(target, contact.id, message) }
+                        mutate(message.id) { phone.deleteText(target, contact.id, message) }
                     },
                     modifier = Modifier.testTag("phone_text_confirm_delete")
                 ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
@@ -608,12 +650,13 @@ private data class PulseMenuItem(
 ) {
     val text get() = reply?.text ?: post.text
     val generation get() = if (reply == null) post.generation else reply.generation
-    val details get() = reply?.details ?: post.details
+    val details get() = if (reply == null) post.details else reply.details
     val kind get() = reply?.kind ?: post.kind
 }
 
 @Composable
-private fun PhonePulse(
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun PhonePulse(
     target: StoryPhoneActions.Target, phone: StoryPhoneActions, model: PulseModelSettings?,
     provider: com.example.domain.provider.ModelProvider,
     campaignLinked: Boolean
@@ -639,6 +682,8 @@ private fun PhonePulse(
     var busy by remember { mutableStateOf(false) }
     var packId by rememberSaveable { mutableStateOf<String?>(null) }
     var channelId by rememberSaveable { mutableStateOf<String?>(null) }
+    var feedView by rememberSaveable { mutableStateOf(PulseFeedView.FOR_YOU) }
+    var manageFollowing by remember { mutableStateOf(false) }
     val pack = feed.firstOrNull { it.id == packId } ?: feed.firstOrNull()
     val channel = pack?.channels?.firstOrNull { it.id == channelId } ?: pack?.channels?.firstOrNull()
     LaunchedEffect(target, revision) {
@@ -723,15 +768,36 @@ private fun PhonePulse(
                     }
                 }
             }
-            if (selected.posts.isEmpty()) item { PhoneNotice("No starter posts in this feed yet.") }
-            items(selected.posts, key = { "post:${pack?.id}:${it.id}" }) { post ->
+            item {
+                TabRow(selectedTabIndex = feedView.ordinal) {
+                    PulseFeedView.entries.forEach { view ->
+                        Tab(selected = feedView == view, onClick = { feedView = view },
+                            text = { Text(view.label, maxLines = 2) },
+                            modifier = Modifier.testTag("pulse_view_${view.name.lowercase()}"))
+                    }
+                }
+            }
+            if (feedView == PulseFeedView.FOLLOWING) item {
+                OutlinedButton(onClick = { manageFollowing = true }, enabled = selected.accounts.isNotEmpty(),
+                    modifier = Modifier.testTag("pulse_manage_following")) { Text("Manage follows") }
+            }
+            val visible = selected.postsFor(feedView)
+            if (visible.isEmpty()) item {
+                PhoneNotice(when (feedView) {
+                    PulseFeedView.FOR_YOU -> "No posts in this feed yet."
+                    PulseFeedView.FOLLOWING -> "No posts from accounts you follow on this platform."
+                    PulseFeedView.TRENDING -> "No posts have likes or replies on this platform yet."
+                })
+            }
+            items(visible, key = { "post:${pack?.id}:${selected.id}:${it.id}" }) { post ->
                 Card(Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(if (selected.style == "forum") 8.dp else if (selected.style == "photo_feed") 22.dp else 16.dp),
                     colors = CardDefaults.cardColors(containerColor = if (selected.style == "bulletin")
                         MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow),
                     border = elsewhereCardBorder()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PulseMessageHeader(post.byline, PulseMenuItem(post), busy, model != null,
+                        PulseMessageHeader(post.byline, PulseMenuItem(post), busy,
+                            model != null && selected.publicEvents.any { it.id == post.generation?.eventId },
                             onCopy = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(it)) },
                             onAction = { item, action ->
                                 if (action == "save") saveSelection = item.post to item.reply
@@ -756,7 +822,8 @@ private fun PhonePulse(
                         }
                         post.replies.forEach { reply ->
                             HorizontalDivider()
-                            PulseMessageHeader(reply.byline, PulseMenuItem(post, reply), busy, model != null,
+                            PulseMessageHeader(reply.byline, PulseMenuItem(post, reply), busy,
+                                model != null && selected.publicEvents.any { it.id == reply.generation?.eventId },
                                 onCopy = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(it)) },
                                 onAction = { item, action ->
                                     if (action == "save") saveSelection = item.post to item.reply
@@ -769,6 +836,24 @@ private fun PhonePulse(
                 }
             }
         }
+    }
+    if (manageFollowing && pack != null && channel != null) {
+        AlertDialog(onDismissRequest = { if (!busy) manageFollowing = false },
+            title = { Text("Follow accounts") },
+            text = {
+                Column(Modifier.heightIn(max = 310.dp).verticalScroll(rememberScrollState())) {
+                    channel.accounts.forEach { account ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(account.byline, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            Switch(checked = account.following, enabled = !busy,
+                                onCheckedChange = { following ->
+                                    writePulse { phone.setPulseFollowing(target, pack.id, channel.id, account.id, following) }
+                                }, modifier = Modifier.testTag("pulse_follow_${account.id}"))
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(enabled = !busy, onClick = { manageFollowing = false }) { Text("Done") } })
     }
     actionItem?.let { item ->
         val action = messageAction.orEmpty()

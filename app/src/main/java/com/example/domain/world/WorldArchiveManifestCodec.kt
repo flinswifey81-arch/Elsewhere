@@ -34,7 +34,8 @@ enum class WorldArchiveEntryKind {
     PERSONA_AVATAR,
     SCENARIO_AVATAR,
     NPC_PORTRAIT,
-    NPC_LIBRARY_PORTRAIT
+    NPC_LIBRARY_PORTRAIT,
+    PHONE_HISTORY
 }
 
 @JsonClass(generateAdapter = true)

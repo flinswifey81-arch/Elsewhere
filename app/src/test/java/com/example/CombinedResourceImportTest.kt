@@ -119,6 +119,77 @@ class CombinedResourceImportTest {
         assertNull(db.characterDao().getCharacterById("stale"))
     }
 
+    @Test fun fourSupportedCollisionsRequireExactConsentKeepIdsAndLeaveStartedScenarioAlone() = runBlocking {
+        val book = fixture("valid_lorebook_v1.json")
+        val originalPersona = """{"schema_version":1,"persona_id":"replace-player","persona_name":"Before","display_name":"Before"}"""
+        val original = importer.preview(listOf(
+            Source("lead.json", character("lead", "Before")),
+            Source("player.json", originalPersona),
+            Source("lorebook.json", book),
+            Source("scene.json", scenario("lead")),
+        ))
+        importer.apply(original)
+        val sessionId = ScenarioRepository(db, coordinator).start("new-scene", "replace-player")
+        val priorSession = db.scenarioDao().session(sessionId)
+        val updated = importer.preview(listOf(
+            Source("lead-edit.json", character("lead", "After")),
+            Source("player-edit.json", originalPersona.replace("Before", "After")),
+            Source("lore-edit.json", book.replace("Evermere Primer", "Revised Primer")),
+            Source("scene-edit.json", scenario("lead").replace("Case 1", "Revised Scene")),
+        ))
+        assertEquals(setOf(Kind.CHARACTER, Kind.PERSONA, Kind.LOREBOOK, Kind.SCENARIO), updated.collisions.map { it.target.kind }.toSet())
+        assertEquals("Before", db.characterDao().getCharacterById("lead")?.displayName)
+        assertEquals("Evermere Primer", db.lorebookDao().getLorebook("evermere-primer")?.name)
+        assertEquals(priorSession, db.scenarioDao().session(sessionId))
+        assertTrue(runCatching { importer.apply(updated) }.isFailure)
+        val approved = updated.collisions.map { it.target }.toSet()
+        assertTrue(runCatching { importer.apply(updated, approved - approved.first()) }.isFailure)
+        assertEquals("Before", db.personaDao().getPersonaById("replace-player")?.displayName)
+        val results = importer.apply(updated, approved)
+        assertTrue(results.all { it.replaced })
+        assertEquals(setOf("lead", "replace-player", "evermere-primer", "new-scene"), results.map { it.id }.toSet())
+        assertEquals("After", db.characterDao().getCharacterById("lead")?.displayName)
+        assertEquals("After", db.personaDao().getPersonaById("replace-player")?.displayName)
+        assertEquals("Revised Primer", db.lorebookDao().getLorebook("evermere-primer")?.name)
+        assertEquals("Revised Scene", ScenarioCodec.decode(db.scenarioDao().get("new-scene")!!.definitionJson).title)
+        assertEquals(priorSession, db.scenarioDao().session(sessionId))
+    }
+
+    @Test fun staleReviewedReplacementCannotOverwriteNewerChangesOrCommitAnotherRow() = runBlocking {
+        characters.importCharacterJson(character("edit", "Original"))
+        val preview = importer.preview(listOf(Source("add.json", character("add")), Source("edit.json", character("edit", "Incoming"))))
+        characters.importCharacterJson(character("edit", "Locally edited"), replaceExisting = true)
+        val approval = preview.collisions.map { it.target }.toSet()
+        val message = runCatching { importer.apply(preview, approval) }.exceptionOrNull()?.message.orEmpty()
+        assertTrue(message.contains("edit.json") && message.contains("changed after review"))
+        assertEquals("Locally edited", db.characterDao().getCharacterById("edit")?.displayName)
+        assertNull(db.characterDao().getCharacterById("add"))
+    }
+
+    @Test fun lorebookEntryEditStalesApprovalEvenWhenBookRowDidNotChange() = runBlocking {
+        val book = fixture("valid_lorebook_v1.json")
+        importer.apply(importer.preview(listOf(Source("book.json", book))))
+        val preview = importer.preview(listOf(Source("new-book.json", book.replace("Evermere Primer", "Revised"))))
+        val dao = db.lorebookDao()
+        val before = dao.getLorebook("evermere-primer")
+        val entry = requireNotNull(dao.getEntry("evermere-moonwell"))
+        dao.updateEntry(entry.copy(canonContent = "Changed independently"))
+        assertEquals(before, dao.getLorebook("evermere-primer"))
+        val message = runCatching { importer.apply(preview, preview.collisions.map { it.target }.toSet()) }
+            .exceptionOrNull()?.message.orEmpty()
+        assertTrue(message.contains("changed after review"))
+        assertEquals("Changed independently", dao.getEntry("evermere-moonwell")?.canonContent)
+    }
+
+    @Test fun duplicateIdWithinSelectionIsRejectedEvenIfAnExistingRecordCanBeReplaced() = runBlocking {
+        characters.importCharacterJson(character("twice", "Original"))
+        val message = runCatching {
+            importer.preview(listOf(Source("one.json", character("twice", "First")), Source("two.json", character("twice", "Second"))))
+        }.exceptionOrNull()?.message.orEmpty()
+        assertTrue(message.contains("two.json") && message.contains("More than one"))
+        assertEquals("Original", db.characterDao().getCharacterById("twice")?.displayName)
+    }
+
     private fun character(id: String, name: String = "Lead") =
         """{"schema_version":1,"character_id":"$id","display_name":"$name","character_name":"$name"}"""
 

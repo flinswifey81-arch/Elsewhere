@@ -16,7 +16,7 @@ internal class PhoneReplyEngine(
     private val provider: ModelProvider,
     private val phone: StoryPhoneActions
 ) {
-    suspend fun reply(pending: StoryPhoneActions.PendingText) {
+    suspend fun reply(pending: StoryPhoneActions.PendingText): String {
         val settings = requireNotNull(chats.getEffectiveChatSettings(pending.target.chatId)) {
             "Story engine settings are unavailable."
         }
@@ -81,7 +81,8 @@ internal class PhoneReplyEngine(
         check(ended && text.isNotBlank()) {
             "No complete text came back. Tap Retry reply, or choose another Story engine in Story settings."
         }
-        phone.storeContactReply(pending, UUID.randomUUID().toString(), text, System.currentTimeMillis(),
+        val replyId = pending.regeneration?.previousReply?.id ?: UUID.randomUUID().toString()
+        phone.storeContactReply(pending, replyId, text, System.currentTimeMillis(),
             PhoneGenerationDetails(
                 requestedModel = options.modelId,
                 resolvedModel = metadata?.resolvedModelId,
@@ -96,6 +97,7 @@ internal class PhoneReplyEngine(
                 durationMs = metadata?.generationTimeMs ?: (SystemClock.elapsedRealtime() - started)
             )
         )
+        return replyId
     }
 }
 

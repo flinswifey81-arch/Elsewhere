@@ -154,8 +154,8 @@ class PhoneStore(context: Context) :
         require(reply != null && reply.speaker == Speaker.CONTACT && reply.chapter <= chapter(cutoff) && reply.text.isNotBlank()) {
             "Only a contact reply in this thread can be regenerated."
         }
-        require(!continuation || history(key, cutoff, 1).singleOrNull() == reply) {
-            "Continue is available only for the latest contact reply."
+        require(!continuation || reply.text.length < 3999) {
+            "This reply is already at the text limit. Edit it before continuing."
         }
         val seq = queryList("SELECT seq FROM phone_text WHERE $THREAD AND id=?", key.args(reply.id)) { getLong(0) }.single()
         // The immediately preceding row is intentionally read including deleted rows.
@@ -219,6 +219,39 @@ class PhoneStore(context: Context) :
             key.args(chapter(cutoff).toString(), maxItems.toString()), { message() }
         ).asReversed()
     }
+
+    /** Opaque cursor for a single stable thread and chapter window. */
+    class HistoryCursor internal constructor(
+        internal val key: ThreadKey, internal val cutoff: Int, internal val chapter: Int, internal val sequence: Long
+    )
+
+    data class HistoryPage(val messages: List<PhoneMessage>, val older: HistoryCursor?)
+
+    /** Bounded keyset reads survive deletes at the page boundary and never skip equal timestamps. */
+    fun historyPage(key: ThreadKey, cutoff: Int, pageSize: Int, before: HistoryCursor? = null): HistoryPage {
+        require(pageSize in 1..200) { "Invalid text page size" }
+        val ordinal = chapter(cutoff)
+        require(before == null || (before.key == key && before.cutoff == ordinal)) {
+            "The thread or chapter changed. Reopen the conversation before loading older texts."
+        }
+        val predicate = if (before == null) "" else " AND (chapter < ? OR (chapter = ? AND seq < ?))"
+        val args = if (before == null) key.args(ordinal.toString(), (pageSize + 1).toString())
+        else key.args(ordinal.toString(), before.chapter.toString(), before.chapter.toString(),
+            before.sequence.toString(), (pageSize + 1).toString())
+        val rows = readableDatabase.queryList(
+            "SELECT id,chapter,speaker,body,stamp,seq FROM phone_text WHERE $THREAD AND chapter<=? AND body<>''" +
+                predicate + " ORDER BY chapter DESC,seq DESC LIMIT ?", args
+        ) { message() to getLong(5) }
+        val selected = rows.take(pageSize)
+        val oldest = selected.lastOrNull()
+        return HistoryPage(selected.asReversed().map { it.first },
+            if (rows.size > pageSize && oldest != null)
+                HistoryCursor(key, ordinal, oldest.first.chapter, oldest.second)
+            else null)
+    }
+
+    fun visibleMessage(key: ThreadKey, cutoff: Int, id: String): PhoneMessage? =
+        readableDatabase.find(key, stableId(id))?.takeIf { it.chapter <= chapter(cutoff) && it.text.isNotBlank() }
 
     /** Store only the user's explicit approved note or quote, with same-thread provenance. */
     fun saveApproved(key: ThreadKey, saveId: String, ordinal: Int, destination: Destination, text: String,
@@ -302,6 +335,32 @@ class PhoneStore(context: Context) :
     fun replaceBackupRows(state: org.json.JSONObject, allowed: (ThreadKey) -> Boolean) {
         writableDatabase.inTransaction { PhoneBackupRows.replace(this, state, allowed) }
     }
+
+    /** Insert a fresh remapped World scope beside existing phone rows; never replace them. */
+    fun importWorldRows(state: org.json.JSONObject, keys: Set<ThreadKey>) = writableDatabase.inTransaction {
+        require(keys.none { containsThread(it) }) { "A remapped Phone thread already exists." }
+        PhoneBackupRows.insert(this, state, { it in keys }, preserveSqliteSequence = false)
+    }
+
+    fun containsWorldThreads(keys: Set<ThreadKey>): Boolean =
+        existsOnDisk() && readableDatabase.inTransaction { keys.any { containsThread(it) } }
+
+    fun removeInterruptedWorldRows(keys: Set<ThreadKey>) {
+        if (!existsOnDisk() || keys.isEmpty()) return
+        writableDatabase.inTransaction {
+            keys.forEach { key ->
+                delete("phone_source", THREAD, key.args())
+                delete("phone_generation", THREAD, key.args())
+                delete("phone_carry", THREAD, key.args())
+                delete("phone_text", THREAD, key.args())
+                delete("phone_contact", THREAD, key.args())
+            }
+        }
+    }
+
+    private fun SQLiteDatabase.containsThread(key: ThreadKey): Boolean = queryList(
+        "SELECT 1 FROM phone_contact WHERE $THREAD LIMIT 1", key.args()
+    ) { getInt(0) }.isNotEmpty()
 
     private companion object {
         const val DATABASE_NAME = "elsewhere-phone-lab-private.db"

@@ -91,7 +91,8 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
     data class PersonaReply(val id: String, val personaId: String, val name: String, val text: String)
     data class Participation(
         val posts: List<PersonaPost>, val replies: Map<String, List<PersonaReply>>, val likes: Map<String, Set<String>>,
-        val revisions: Map<String, MessageRevision>
+        val revisions: Map<String, MessageRevision>,
+        val follows: Map<String, Set<String>> = emptyMap()
     )
 
     data class MessageRevision(
@@ -158,7 +159,10 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
                 val value = raw as Map<*, *>
                 MessageRevision(value["text"] as? String, value["deleted"] == true, detailStrings(value["details"]))
             }
-            Participation(posts, replies, likes, revisions)
+            val follows = section(row, "follows").mapValues { (_, raw) ->
+                (raw as Map<*, *>).keys.filterIsInstance<String>().toSet()
+            }
+            Participation(posts, replies, likes, revisions, follows)
         }
 
     fun publishAsPersona(world: String, campaign: String, feed: String, platform: String,
@@ -180,6 +184,22 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
             val replies = section(section(row, "replies"), post)
             replies["reply-" + java.util.UUID.randomUUID()] =
                 contribution(persona, name, text, 1000) + ("sequence" to replies.size.toString())
+            write(path, contents)
+        }
+
+    /** Stable Pack account IDs are local to this platform; the viewer is a real Persona ID. */
+    fun setFollowing(world: String, campaign: String, feed: String, platform: String,
+                     persona: String, account: String, following: Boolean) =
+        access(world, campaign, create = true) { path, contents ->
+            require(usable(persona))
+            val config = requirePlatform(contents, campaign, feed, platform)
+            require(objectsIn(config, "accounts").any {
+                it["id"] == account && it["platformId"] == platform
+            }) { "This account is no longer available on this platform." }
+            val all = section(social(contents, campaign, feed, platform), "follows")
+            val viewer = section(all, persona)
+            if (following) viewer[account] = true else viewer.remove(account)
+            if (viewer.isEmpty()) all.remove(persona)
             write(path, contents)
         }
 

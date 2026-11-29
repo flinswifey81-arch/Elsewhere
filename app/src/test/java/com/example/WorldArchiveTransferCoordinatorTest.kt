@@ -9,6 +9,7 @@ import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.MessageAttachmentRepository
 import com.example.domain.repository.ProfileImageRepository
 import com.example.domain.world.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
@@ -38,7 +39,7 @@ class WorldArchiveTransferCoordinatorTest {
         database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries().build()
         coordinator = AppDataMaintenanceCoordinator()
-        val restorer = WorldArchiveAdditiveRestorer(database, context.filesDir, coordinator)
+        val restorer = WorldArchiveAdditiveRestorer(database, context.filesDir, coordinator, context)
         transfer = WorldArchiveTransferCoordinator(
             context, database,
             MessageAttachmentRepository(context, database, coordinator),
@@ -105,6 +106,101 @@ class WorldArchiveTransferCoordinatorTest {
                 }.content)
             assertNotNull(database.worldDao().getWorld(sourceWorldId))
             assertNotNull(database.worldDao().getWorld(result.worldId))
+        }
+    }
+
+    @Test fun phoneAndPulseRoundTripIntoNewWorldAndFailedImportLeavesNoOrphans() = runBlocking<Unit> {
+        seedWorld()
+        val player = "player-$sessionId"
+        val contact = "lead-$sessionId"
+        database.personaDao().insertPersona(PersonaEntity(player, "Player", "Player", emptyList(), 1,
+            null, null, null, null, null, null, null, null))
+        database.characterDao().insertCharacter(CharacterEntity(contact, "Lead", "Lead", emptyList(), 1,
+            null, null, null, null, null, null, null, null, null, null, null, null))
+        val campaignRepo = com.example.domain.repository.CampaignRepository(database, coordinator)
+        val selected = campaignRepo.createCampaign(sourceWorldId, "Selected Campaign")
+        campaignRepo.addChapter(selected.campaignId, sourceChatId, "Imported chapter")
+        val sibling = "sibling-$sessionId"
+        val siblingChat = "sibling-chat-$sessionId"
+        database.worldDao().insertWorld(WorldEntity(worldId = sibling, title = "Other World"))
+        database.backupDao().insertChats(listOf(ChatEntity(chatId = siblingChat, chatType = ChatType.SOLO,
+            displayName = "Unselected Chat")))
+        val otherCampaign = campaignRepo.createCampaign(sibling, "Unselected Campaign")
+        campaignRepo.addChapter(otherCampaign.campaignId, siblingChat, "Other chapter")
+        for (id in listOf(sourceChatId, siblingChat)) {
+            database.chatDao().insertChatParticipant(ChatParticipantEntity(id, contact))
+            database.chatDao().insertChatPersonaParticipant(ChatPersonaParticipantEntity(id, player))
+        }
+        val chosen = com.example.phone.StoryPhoneActions.Target(sourceChatId, player)
+        val hidden = com.example.phone.StoryPhoneActions.Target(siblingChat, player)
+        val contactId = "character:$contact"
+        val password = "a secure world password"
+        com.example.phone.StoryPhoneActions(database, context, coordinator).use { phone ->
+            val pending = phone.prepareText(chosen, contactId, "out", "Selected private text.", 100)
+            phone.storeContactReply(pending, "reply", "Selected reply.", 101,
+                com.example.phonelab.systems.PhoneGenerationDetails(provider = "Fixture", promptTokens = 17))
+            phone.addTextToStory(chosen, contactId, "reply", "Reviewed appointment.")
+            phone.prepareText(hidden, contactId, "out", "Do not export this text.", 100)
+
+            val template = phone.createDefaultFeed(chosen)
+            phone.postAsPersona(chosen, template, "timeline", "Selected Pulse post.", false)
+            val selectedPost = phone.feed(chosen).single().channels.single().posts.single()
+            assertTrue(phone.togglePulseLike(chosen, template, "timeline", selectedPost.id))
+            val hiddenTemplate = phone.createDefaultFeed(hidden)
+            phone.postAsPersona(hidden, hiddenTemplate, "timeline", "Do not export this Pulse post.", false)
+
+            val preview = transfer.previewExport(sourceWorldId)
+            assertTrue(preview.includesPhone)
+            assertTrue(runCatching {
+                transfer.exportReviewed(preview, ByteArrayOutputStream(), password.toCharArray(), false)
+            }.isFailure)
+            val output = ByteArrayOutputStream()
+            transfer.exportReviewed(preview, output, password.toCharArray(), true)
+            val archive = output.toByteArray()
+            WorldArchiveEncryptedIO(context.cacheDir).inspectEncrypted(archive.inputStream(), password.toCharArray()).use { verified ->
+                val text = verified.assetFiles.getValue(WorldPhoneArchive.PATH).readText()
+                assertFalse(text.contains("Do not export"))
+                val namespace = "offline-phone-failure-$sessionId"
+                val ids = verified.planNewWorldImport(namespace)
+                val failed = runCatching {
+                    WorldArchiveAdditiveRestorer(database, context.filesDir, coordinator, context)
+                        .importAsNewWorld(verified, namespace) { checkpoint ->
+                            if (checkpoint == WorldArchiveAdditiveRestorer.TestCheckpoint.AFTER_RECORDS_INSERTED) error("Fixture rollback")
+                        }
+                }
+                assertTrue(failed.isFailure)
+                val rolledBackWorld = ids.get(WorldArchiveIdKind.WORLD, sourceWorldId)
+                assertNull(database.worldDao().getWorld(rolledBackWorld))
+                assertFalse(WorldPhoneArchive.pulseFile(context, rolledBackWorld).exists())
+                val key = com.example.phonelab.systems.ThreadKey(com.example.phonelab.systems.PhoneScope(
+                    rolledBackWorld, ids.get(WorldArchiveIdKind.CAMPAIGN, selected.campaignId),
+                    ids.get(WorldArchiveIdKind.PERSONA, player)), "character:${ids.get(WorldArchiveIdKind.CHARACTER, contact)}")
+                assertFalse(com.example.phonelab.systems.PhoneStore(context).use { it.containsWorldThreads(setOf(key)) })
+            }
+
+            transfer.inspectForImport(archive.inputStream(), password.toCharArray()).use { candidate ->
+                assertTrue(candidate.preview.includesPhone)
+                val result = transfer.importReviewed(candidate, password.toCharArray())
+                assertTrue(result.includesPhone)
+                val newCampaign = database.campaignDao().getAllCampaigns().single { it.worldId == result.worldId }
+                val newChat = database.campaignDao().chapters(newCampaign.campaignId).single().chatId
+                val newPersona = database.chatDao().getPersonaParticipantsForChat(newChat).first().single().personaId
+                val newCharacter = database.chatDao().getParticipantsForChatOnce(newChat).single().characterId
+                assertNotEquals(player, newPersona)
+                assertNotEquals(contact, newCharacter)
+                val target = com.example.phone.StoryPhoneActions.Target(newChat, newPersona)
+                val newContact = "character:$newCharacter"
+                val texts = phone.messages(target, newContact)
+                assertEquals(listOf("Selected private text.", "Selected reply."), texts.map { it.text })
+                assertNotEquals("reply", texts.last().id)
+                assertEquals(17, phone.textGenerationDetails(target, newContact, texts.last().id)?.promptTokens)
+                assertEquals(listOf("Reviewed appointment."), phone.sceneContext(target, newContact).participantMemory)
+                val pulse = phone.feed(target).single().channels.single().posts.single()
+                assertEquals("Selected Pulse post.", pulse.text)
+                assertTrue(pulse.liked)
+                assertEquals("reply", phone.messages(chosen, contactId).last().id)
+                assertEquals("Do not export this text.", phone.messages(hidden, contactId).single().text)
+            }
         }
     }
 

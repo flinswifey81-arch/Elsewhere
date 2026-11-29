@@ -129,7 +129,7 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     }
 
     override val worldArchiveRestorer by lazy {
-        WorldArchiveAdditiveRestorer(database, context.filesDir, dataCoordinator)
+        WorldArchiveAdditiveRestorer(database, context.filesDir, dataCoordinator, context)
     }
 
     override val worldArchiveTransfer by lazy {

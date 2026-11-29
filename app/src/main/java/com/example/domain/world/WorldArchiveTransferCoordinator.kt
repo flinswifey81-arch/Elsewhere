@@ -57,7 +57,8 @@ class WorldArchiveTransferCoordinator(
         val campaignChapters: Int = 0,
         val journalEntries: Int = 0,
         val campaignContinuityItems: Int = 0,
-        val sharedMemories: Int = 0
+        val sharedMemories: Int = 0,
+        val includesPhone: Boolean = false
     )
 
     class ImportCandidate internal constructor(
@@ -78,7 +79,8 @@ class WorldArchiveTransferCoordinator(
     )
     private data class Prepared(
         val state: WorldArchiveStateV1,
-        val images: WorldArchiveAssetCollector.StagedAssets
+        val images: WorldArchiveAssetCollector.StagedAssets,
+        val phone: String?
     )
 
     private val tempRoot get() = File(context.cacheDir, "world-archive-transfer")
@@ -98,7 +100,7 @@ class WorldArchiveTransferCoordinator(
     suspend fun previewExport(worldId: String): ExportPreview = withContext(Dispatchers.IO) {
         dataCoordinator.withSnapshotMaintenance {
             val source = captureWorld(worldId)
-            makeExportPreview(source.state)
+            makeExportPreview(source.state, WorldPhoneArchive.capture(context, source.state))
         }
     }
 
@@ -112,22 +114,32 @@ class WorldArchiveTransferCoordinator(
             // Never write an archive if the user reviewed a different chat/history revision.
             val prepared = dataCoordinator.withSnapshotMaintenance {
                 val source = captureWorld(preview.worldId)
-                val actual = makeExportPreview(source.state)
+                val phone = WorldPhoneArchive.capture(context, source.state)
+                val actual = makeExportPreview(source.state, phone)
                 require(actual.fingerprint == preview.fingerprint) {
                     "This World changed after the export preview. Review it again before saving."
                 }
                 if (actual.containsPrivateMaterial || actual.containsUnsentDrafts) {
                     require(includePrivateMaterial) {
-                        "Private notes, NPC secrets or unsent drafts require explicit inclusion approval."
+                        "Private notes, NPC secrets, Phone history or unsent drafts require explicit inclusion approval."
                     }
                 }
                 val staged = collector.stage(source.state, source.attachmentRows, tempRoot)
-                Prepared(source.state, staged)
+                Prepared(source.state, staged, phone)
             }
             prepared.images.use { staged ->
-                archiveIO.exportSelectedEncrypted(
-                    prepared.state, staged.sources, output, passphrase
-                )
+                val phoneFile = prepared.phone?.let { bytes ->
+                    File.createTempFile("selected-phone-", ".json", tempRoot).apply { writeText(bytes) }
+                }
+                try {
+                    val phoneAsset = phoneFile?.let { file ->
+                        WorldArchiveEncryptedIO.AssetSource(WorldPhoneArchive.PATH, WorldArchiveEntryKind.PHONE_HISTORY,
+                            prepared.state.worldId, file)
+                    }
+                    archiveIO.exportSelectedEncrypted(
+                        prepared.state, staged.sources + listOfNotNull(phoneAsset), output, passphrase
+                    )
+                } finally { phoneFile?.delete() }
             }
         } finally {
             passphrase.fill('\u0000')
@@ -151,10 +163,12 @@ class WorldArchiveTransferCoordinator(
                 val fingerprint = copyAndHashBounded(input, file)
                 val namespace = "elsewhere-world-import-${UUID.randomUUID()}"
                 val preview = archiveIO.inspectEncrypted(file.inputStream(), passphrase).use {
-                    val mapped = WorldArchiveSemanticRemapper.rewrite(
-                        it.state, it.planNewWorldImport(namespace)
-                    )
+                    val plan = it.planNewWorldImport(namespace)
+                    val mapped = WorldArchiveSemanticRemapper.rewrite(it.state, plan)
                     WorldArchiveStateCodec.validate(mapped.state)
+                    it.assetFiles[WorldPhoneArchive.PATH]?.let { file ->
+                        WorldPhoneArchive.validateAndRemap(context, file.readText(), it.state, mapped.state, plan)
+                    }
                     it.preview()
                 }
                 ImportCandidate(preview, namespace, file, fingerprint, directory)
@@ -252,7 +266,7 @@ class WorldArchiveTransferCoordinator(
         )
     }
 
-    private fun makeExportPreview(state: WorldArchiveStateV1): ExportPreview {
+    private fun makeExportPreview(state: WorldArchiveStateV1, phone: String?): ExportPreview {
         val bytes = WorldArchiveStateCodec.encode(state).toByteArray(Charsets.UTF_8)
         return ExportPreview(
             worldId = state.worldId,
@@ -271,7 +285,7 @@ class WorldArchiveTransferCoordinator(
             journalEntries = state.campaignJournalEntries.size,
             campaignContinuityItems = state.campaignContinuityItems.size,
             sharedMemories = state.campaignMemoryShares.size,
-            containsPrivateMaterial =
+            containsPrivateMaterial = phone != null ||
                 state.characters.any { !it.authorNotesJson.isNullOrBlank() } ||
                 state.personas.any { !it.privateNotesJson.isNullOrBlank() } ||
                 state.npcDossiers.any { it.secrets.isNotBlank() || it.authorNotes.isNotBlank() } ||
@@ -284,7 +298,12 @@ class WorldArchiveTransferCoordinator(
                 state.campaignMemoryShares.isNotEmpty(),
             containsUnsentDrafts = state.chatSettings.any { !it.draftMessage.isNullOrBlank() } ||
                 state.messageAttachments.any { it.messageId == null },
-            fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes).hex()
+            fingerprint = MessageDigest.getInstance("SHA-256").apply {
+                update(bytes)
+                update(0.toByte())
+                if (phone != null) update(phone.toByteArray(Charsets.UTF_8))
+            }.digest().hex(),
+            includesPhone = phone != null
         )
     }
 

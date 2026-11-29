@@ -6,11 +6,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -22,9 +24,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.example.domain.imports.CombinedResourceImport
 import kotlinx.coroutines.CancellationException
@@ -77,7 +82,7 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
         Text("Import resources together", style = MaterialTheme.typography.titleSmall)
         Text(
             "Review a mix of Characters, Personas, Lorebooks, NPC Library banks, Scenarios, and World Definitions. " +
-                "Existing resources aren’t replaced. Use the Phone to import a World Pulse pack.",
+                "You choose whether to replace existing same-ID resources. Use the Phone to import a World Pulse pack.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -126,6 +131,8 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
     )
 
     preview?.let { pending ->
+        val collisions = remember(pending) { pending.collisions }
+        var approved by remember(pending) { mutableStateOf(emptySet<CombinedResourceImport.Target>()) }
         AlertDialog(
             onDismissRequest = { preview = null },
             title = { Text("Review resource import") },
@@ -134,28 +141,76 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
                     Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("No resources have been added yet. The entire group will be added together or not at all.")
+                    Text("No changes have been made. This whole batch will be applied together or not at all.")
                     for (entry in pending.entries) {
                         Text("${entry.kind.label}: ${entry.label}\n${entry.source}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (collisions.isNotEmpty()) {
+                        Text(
+                            "Some IDs already exist. Confirm each replacement below to import this batch, or cancel without changing anything.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    for ((index, collision) in collisions.withIndex()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            val selected = collision.target in approved
+                            Checkbox(
+                                checked = selected,
+                                onCheckedChange = {
+                                    approved = if (it) approved + collision.target else approved - collision.target
+                                },
+                                modifier = Modifier.testTag("combined_import_replace_$index").semantics {
+                                    contentDescription = "Replace ${collision.entry.kind.label} ${collision.existingLabel}"
+                                }
+                            )
+                            Column {
+                                Text("Replace existing ${collision.entry.kind.label}: ${collision.existingLabel}")
+                                Text(
+                                    "With ${collision.entry.label} · ${collision.entry.source}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                if (collision.entry.kind == CombinedResourceImport.Kind.LOREBOOK) {
+                                    Text(
+                                        "This replaces the shared book, including removing entries omitted from the JSON.",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                if (collision.entry.kind == CombinedResourceImport.Kind.SCENARIO) {
+                                    Text("Existing Scenario playthroughs keep their saved setup.",
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                        }
                     }
                 }
             },
             confirmButton = {
                 TextButton(
+                    enabled = approved.size == collisions.size,
                     onClick = {
+                        val confirmed = approved
                         preview = null
                         busy = true
                         scope.launch {
                             try {
-                                val count = importer.apply(pending).size
-                                status = true to if (count == 1) "Imported 1 resource." else "Imported $count resources together."
+                                val results = importer.apply(pending, confirmed)
+                                val count = results.size
+                                val replaced = results.count { it.replaced }
+                                val message = when {
+                                    replaced == 0 && count == 1 -> "Imported 1 resource."
+                                    replaced == 0 -> "Imported $count resources together."
+                                    replaced == 1 -> "Imported $count resources, replacing 1 existing resource."
+                                    else -> "Imported $count resources, replacing $replaced existing resources."
+                                }
+                                status = true to message
                             } catch (c: CancellationException) { throw c }
                             catch (e: Exception) { status = false to ("Nothing was imported. " + (e.message ?: "Please try again.")) }
                             finally { busy = false }
                         }
                     },
                     modifier = Modifier.testTag("combined_import_confirm"),
-                ) { Text("Import all") }
+                ) { Text(if (collisions.isEmpty()) "Import all" else "Replace and import all") }
             },
             dismissButton = { TextButton(onClick = { preview = null }) { Text("Cancel") } }
         )

@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 
+private const val TEXT_PAGE_SIZE = 40
+
 /**
  * Layout-independent actions for the Lab variant. The existing Elsewhere DB is resolved
  * by the application, never opened by the offline proof of concept. No network or key access here.
@@ -78,6 +80,18 @@ class StoryPhoneActions(
     suspend fun messages(target: Target, contactId: String): List<PhoneMessage> = local {
         val state=resolve(target)
         phone.history(state.thread(contactId), state.textChapter(contactId), 120)
+    }
+
+    suspend fun messagePage(
+        target: Target, contactId: String, before: PhoneStore.HistoryCursor? = null
+    ): PhoneStore.HistoryPage = local {
+        val state = resolve(target)
+        phone.historyPage(state.thread(contactId), state.textChapter(contactId), TEXT_PAGE_SIZE, before)
+    }
+
+    suspend fun message(target: Target, contactId: String, messageId: String): PhoneMessage? = local {
+        val state = resolve(target)
+        phone.visibleMessage(state.thread(contactId), state.textChapter(contactId), messageId)
     }
 
     /** Persists the outgoing text and prepares one contained request, but does not send it. */
@@ -342,13 +356,16 @@ class StoryPhoneActions(
     data class FeedPost(
         val id: String, val byline: String, val kind: String, val text: String, val replies: List<FeedReply>,
         val liked: Boolean = false, val likes: Int = 0, val sharedEvent: Boolean = false,
-        val generation: PulseGeneration? = null, val details: Map<String, String> = emptyMap()
+        val generation: PulseGeneration? = null, val details: Map<String, String> = emptyMap(),
+        val accountId: String? = null
     )
+    data class FeedAccount(val id: String, val byline: String, val following: Boolean)
     data class FeedChannel(
         val id: String, val name: String, val posts: List<FeedPost>,
         val publicEvents: List<PulseRefreshPlanner.PublicEvent> = emptyList(),
         val canGenerate: Boolean = false,
-        val style: String = "timeline"
+        val style: String = "timeline",
+        val accounts: List<FeedAccount> = emptyList()
     )
     data class FeedPack(
         val id: String, val name: String, val channels: List<FeedChannel>,
@@ -383,6 +400,11 @@ class StoryPhoneActions(
         val state = resolve(target)
         val scope = pulseScope(state)
         storeFor(scope).toggleLike(scope.worldId, scope.campaignId, pack, channel, post, target.personaId)
+    }
+
+    suspend fun setPulseFollowing(target: Target, pack: String, channel: String, account: String, following: Boolean) = local {
+        val scope = pulseScope(resolve(target))
+        storeFor(scope).setFollowing(scope.worldId, scope.campaignId, pack, channel, target.personaId, account, following)
     }
 
     suspend fun editPulseMessage(target: Target, pack: String, channel: String, post: String,
@@ -481,21 +503,26 @@ class StoryPhoneActions(
                 }
                 val generated = generatedHere.filterNot { it.eventId in personaIds }.mapNotNull { post ->
                     withEngagement(FeedPost(post.id, byline(accounts.getValue(post.accountId)), post.kind, post.text, emptyList(),
-                        generation = PulseGeneration(post.accountId, post.eventId), details = post.details))
+                        generation = PulseGeneration(post.accountId, post.eventId), details = post.details, accountId = post.accountId))
                 }
                 val starterPosts = posts.mapNotNull { post ->
                     val owner = accounts[post.getString("accountId")]?.takeIf { it.getString("platformId") == platformId }
                         ?: return@mapNotNull null
                     withEngagement(FeedPost(post.getString("id"), byline(owner), post.getString("kind"), post.getString("text"),
                         post.optJSONArray("replies")?.objects().orEmpty().mapNotNull { reply ->
-                            accounts[reply.getString("accountId")]?.let { author ->
+                            accounts[reply.getString("accountId")]?.takeIf { it.getString("platformId") == platformId }?.let { author ->
                                 FeedReply(byline(author), reply.getString("kind"), reply.getString("text"), reply.getString("id"))
                             }
-                        }))
+                        }, accountId = post.getString("accountId")))
                 }
                 val shared = personaPosts.filter { it.sharedEvent }.map { PulseRefreshPlanner.PublicEvent(it.id, it.text) }
+                val following = participation.follows[target.personaId].orEmpty()
+                val platformAccounts = accounts.values.filter { it.getString("platformId") == platformId }.map {
+                    val accountId = it.getString("id")
+                    FeedAccount(accountId, byline(it), accountId in following)
+                }
                 FeedChannel(platformId, platform.getString("name"), personaPosts + generated + starterPosts,
-                    events + shared, accounts.values.any { it.getString("platformId") == platformId }, platform.getString("style"))
+                    events + shared, platformAccounts.isNotEmpty(), platform.getString("style"), platformAccounts)
             }
             FeedPack(id, config.getString("name"), channels, events)
         }
@@ -504,7 +531,8 @@ class StoryPhoneActions(
     private fun hasPulseParticipation(store: PulseImportStore, scope: PhoneScope, id: String, template: String): Boolean =
         JSONObject(template).getJSONArray("platforms").objects().any { row ->
             val social = store.participation(scope.worldId, scope.campaignId, id, row.getString("id"))
-            social.posts.isNotEmpty() || social.replies.isNotEmpty() || social.likes.isNotEmpty()
+            social.posts.isNotEmpty() || social.replies.isNotEmpty() || social.likes.isNotEmpty() ||
+                social.follows.isNotEmpty() || social.revisions.isNotEmpty()
         }
 
     private fun JSONArray.objects(): List<JSONObject> = List(length()) { getJSONObject(it) }

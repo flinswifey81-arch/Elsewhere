@@ -53,8 +53,14 @@ internal object PhoneBackupRows {
     }
 
     fun replace(db: SQLiteDatabase, state: JSONObject, allowed: (ThreadKey) -> Boolean) {
-        require(state.keys().asSequence().toSet() == tables.map { it.name }.toSet()) { "Unknown Phone backup data." }
         tables.asReversed().forEach { db.delete(it.name, null, null) }
+        insert(db, state, allowed, preserveSqliteSequence = true)
+    }
+
+    fun insert(
+        db: SQLiteDatabase, state: JSONObject, allowed: (ThreadKey) -> Boolean, preserveSqliteSequence: Boolean
+    ) {
+        require(state.keys().asSequence().toSet() == tables.map { it.name }.toSet()) { "Unknown Phone backup data." }
         var count = 0
         tables.forEach { table ->
             val items = state.getJSONArray(table.name)
@@ -82,7 +88,7 @@ internal object PhoneBackupRows {
                                 "stamp", "duration" -> n >= 0
                                 else -> n in 0..Int.MAX_VALUE.toLong()
                             }) { "Invalid Phone number." }
-                            values.put(field, n)
+                            if (field != "seq" || preserveSqliteSequence) values.put(field, n)
                         }
                         field == "cost" -> {
                             require(value is Number && value.toDouble().isFinite() && value.toDouble() >= 0)

@@ -38,6 +38,36 @@ class PulseImportTest {
     }
 }
 
+@Test fun followsPersistOnlyForTheExactPersonaCampaignAndPlatform() {
+    val home = Files.createTempDirectory("pulse-follows")
+    try {
+        val membership = object : PulseImportStore.Membership {
+            override fun worldExists(worldId: String) = worldId == "world"
+            override fun campaignBelongsToWorld(worldId: String, campaignId: String) =
+                worldExists(worldId) && campaignId in setOf("a", "b")
+        }
+        val pack = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Scoped","platforms":[{"id":"board","name":"Board","style":"forum"},{"id":"news","name":"News","style":"bulletin"}],"accounts":[{"id":"editor","platformId":"board","handle":"editor","displayName":"Editor","role":"News"}]}"""
+        val store = PulseImportStore(home, membership)
+        val id = store.apply(store.preview(pack.toByteArray(), "world", "a")).templateId
+        check(store.participation("world", "a", id, "board").follows.isEmpty())
+        store.setFollowing("world", "a", id, "board", "player-one", "editor", true)
+        store.setFollowing("world", "a", id, "board", "player-one", "editor", true)
+        rejects("following an account on a different platform") {
+            store.setFollowing("world", "a", id, "news", "player-one", "editor", true)
+        }
+        val restored = PulseImportStore(home, membership)
+        check(restored.participation("world", "a", id, "board").follows == mapOf("player-one" to setOf("editor")))
+        check(restored.participation("world", "b", id, "board").follows.isEmpty())
+        check(restored.participation("world", "a", id, "news").follows.isEmpty())
+        restored.setFollowing("world", "a", id, "board", "player-two", "editor", false)
+        check(restored.participation("world", "a", id, "board").follows.containsKey("player-one"))
+        restored.setFollowing("world", "a", id, "board", "player-one", "editor", false)
+        check(restored.participation("world", "a", id, "board").follows.isEmpty())
+    } finally {
+        Files.walk(home).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
+    }
+}
+
 @Test fun verifiesSchemaPrivacyAndDurableScopedImports() {
     val sample = checkNotNull(javaClass.getResourceAsStream("/PulseAfterglow.feed-pack.json"))
         .bufferedReader().use { it.readText() }

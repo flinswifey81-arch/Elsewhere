@@ -227,7 +227,12 @@ class RedesignStoryPhoneTest {
         val personaPost = runBlocking { checkNotNull(app.storyPhone).feed(target).single()
             .channels.single().posts.first { it.text == "Anyone near the station?" } }
         val addToStory = "pulse_add_to_story_${personaPost.id}"
-        compose.onNodeWithTag("phone_pulse_feeds").performScrollToNode(hasTestTag(addToStory))
+        compose.waitUntil(15_000) {
+            runCatching {
+                compose.onNodeWithTag("phone_pulse_feeds").performScrollToNode(hasTestTag(addToStory))
+                compose.onNodeWithTag(addToStory).assertIsDisplayed().assertIsEnabled()
+            }.isSuccess
+        }
         compose.onNodeWithTag(addToStory).performClick()
         compose.onNodeWithText("Save to Story").performClick()
         compose.waitUntil(10000) {
@@ -279,6 +284,113 @@ class RedesignStoryPhoneTest {
         assertEquals("Returning from the Phone never sends a request", 2, sent.size)
         compose.onNodeWithTag("story_phone_shortcut").assertExists()
         compose.onNodeWithTag("bottom_nav_library").assertDoesNotExist()
+    }
+
+    @Test fun textsBeyondTheOldHistoryLimitKeepWorkingMenusAndGenerationDetails() {
+        val context = RuntimeEnvironment.getApplication()
+        val app = DefaultAppContainer(context)
+        val sent = java.util.concurrent.CopyOnWriteArrayList<List<RoleplayMessage>>()
+        val container = object : AppContainer by app {
+            override val modelProvider = object : ModelProvider {
+                override suspend fun getModels() = emptyList<OpenRouterModel>()
+                override suspend fun getEndpoints(modelId: String) = emptyList<ProviderEndpoint>()
+                override fun streamResponse(messages: List<RoleplayMessage>, options: GenerationOptions): kotlinx.coroutines.flow.Flow<StreamEvent> {
+                    sent.add(messages)
+                    return flowOf(StreamEvent.Content("Archive reply regenerated."), StreamEvent.Done(
+                        com.example.data.model.GenerationMetadataEntity(messageId = "fixture", resolvedModelId = "fake/new", totalTokens = 7)
+                    ))
+                }
+            }
+        }
+        val (lead, target) = runBlocking {
+            val character = app.characterRepository.createManualCharacter(ManualCharacterFields(name = "Lee"))
+            val persona = app.personaRepository.createManualPersona(ManualPersonaFields(name = "Max"))
+            val chat = app.chatRepository.createSoloChat("History test", persona, character, "Lee", "Private scene.")
+            val target = StoryPhoneActions.Target(chat, persona)
+            val phone = checkNotNull(app.storyPhone)
+            val pending = phone.prepareText(target, "character:$character", "old-out", "Original archived question", 1)
+            phone.storeContactReply(pending, "old-in", "Original archived reply", 2,
+                com.example.phonelab.systems.PhoneGenerationDetails(resolvedModel = "fake/archived", totalTokens = 33))
+            com.example.phonelab.systems.PhoneStore(context).use { store ->
+                (1..121).forEach {
+                    store.saveContactReply(pending.thread, "recent-$it", 1, "More recent message $it", it + 2L)
+                }
+            }
+            character to target
+        }
+        compose.setContent { AppTheme { ElsewhereApp(container) } }
+        awaitTag("home_continue_story")
+        compose.onNodeWithTag("home_continue_story").performClick()
+        awaitTag("story_phone_shortcut")
+        compose.onNodeWithTag("story_phone_shortcut").performClick()
+        awaitTag("phone_texting")
+        compose.onNodeWithTag("phone_texting").performClick()
+        awaitTag("phone_contact_character:$lead")
+        compose.onNodeWithTag("phone_contact_character:$lead").performClick()
+        compose.waitUntil(15_000) {
+            compose.onAllNodes(hasTestTag("phone_text_composer") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        val list = compose.onNodeWithTag("phone_messages")
+        val older = "phone_load_older_texts"
+        val historic = "phone_text_message_old-in"
+        repeat(3) {
+            list.performScrollToNode(hasTestTag(older))
+            compose.onNodeWithTag(older).assertIsEnabled().performClick()
+            compose.waitUntil(15_000) {
+                runCatching {
+                    list.performScrollToNode(hasTestTag(if (it == 2) historic else older))
+                    if (it < 2) compose.onNodeWithTag(older).assertIsEnabled()
+                }.isSuccess
+            }
+        }
+        fun menu() {
+            list.performScrollToNode(hasTestTag(historic))
+            compose.onNodeWithTag(historic).performClick()
+        }
+        menu()
+        listOf("Copy", "Edit", "Regenerate", "Continue", "Generation Details", "Add to Story", "Delete").forEach {
+            compose.onNodeWithText(it).assertExists()
+        }
+        compose.onNodeWithText("Generation Details").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Resolved model: fake/archived").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Total tokens: 33").assertExists()
+        compose.onNodeWithText("Done").performClick()
+        menu()
+        compose.onNodeWithText("Copy").performClick()
+        compose.onNodeWithText("Text copied.").assertExists()
+        menu()
+        compose.onNodeWithText("Regenerate").performClick()
+        compose.waitUntil(15_000) { runBlocking {
+            checkNotNull(app.storyPhone).message(target, "character:$lead", "old-in")?.text == "Archive reply regenerated."
+        } }
+        assertEquals("Original archived question", sent.single().last().content)
+        assertTrue(sent.single().none { it.content.contains("More recent message") || it.content.contains("Private scene.") })
+        menu()
+        compose.onNodeWithText("Continue").performClick()
+        compose.waitUntil(15_000) { runBlocking {
+            checkNotNull(app.storyPhone).message(target, "character:$lead", "old-in")?.text ==
+                "Archive reply regenerated.\nArchive reply regenerated."
+        } }
+        assertTrue(sent.last().last().content.startsWith("[APP DIRECTION]"))
+        assertTrue(sent.last().none { it.content.contains("More recent message") })
+        menu()
+        compose.onNodeWithText("Edit").performClick()
+        compose.onNodeWithTag("open_long_text_Text").performClick()
+        compose.onNodeWithTag("long_text_body").performTextReplacement("Edited old reply.")
+        compose.onNodeWithTag("long_text_done").performClick()
+        compose.onNodeWithTag("phone_text_confirm_edit").performClick()
+        compose.waitUntil(15_000) { runBlocking {
+            checkNotNull(app.storyPhone).message(target, "character:$lead", "old-in")?.text == "Edited old reply."
+        } }
+        menu()
+        compose.onNodeWithText("Delete").performClick()
+        compose.onNodeWithTag("phone_text_confirm_delete").performClick()
+        compose.waitUntil(15_000) { runBlocking {
+            checkNotNull(app.storyPhone).message(target, "character:$lead", "old-in") == null
+        } }
+        list.performScrollToNode(hasTestTag("phone_text_message_old-out"))
+        compose.onNodeWithTag("phone_text_message_old-out").assertExists()
+        assertEquals(2, sent.size)
     }
 
     private fun awaitTag(tag: String) {

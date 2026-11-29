@@ -1,11 +1,14 @@
 package com.example.domain.world
 
+import android.content.Context
 import androidx.room.withTransaction
 import com.example.data.AppDatabase
 import com.example.data.model.MessageAttachmentEntity
 import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.ProfileImageKind
 import com.example.domain.repository.ProfileImageRepository
+import com.example.phonelab.systems.PhoneStore
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.AtomicMoveNotSupportedException
@@ -29,7 +32,8 @@ import kotlinx.coroutines.withContext
 class WorldArchiveAdditiveRestorer(
     private val database: AppDatabase,
     private val appFilesRoot: File,
-    private val dataCoordinator: AppDataMaintenanceCoordinator = AppDataMaintenanceCoordinator.Global
+    private val dataCoordinator: AppDataMaintenanceCoordinator = AppDataMaintenanceCoordinator.Global,
+    private val phoneContext: Context? = null
 ) {
     enum class TestCheckpoint { AFTER_FILES_PROMOTED, AFTER_RECORDS_INSERTED }
 
@@ -37,7 +41,8 @@ class WorldArchiveAdditiveRestorer(
         val worldId: String,
         val chats: Int,
         val messages: Int,
-        val imageFiles: Int
+        val imageFiles: Int,
+        val includesPhone: Boolean = false
     )
 
     private data class PreparedAsset(val relativePath: String, val stage: File)
@@ -72,7 +77,30 @@ class WorldArchiveAdditiveRestorer(
         val journal = journalFile(worldId)
         var journalWritten = false
         try {
-            val prepared = stageAssets(archive, remapped, plan, stage)
+            val phone = archive.assetFiles[WorldPhoneArchive.PATH]?.let { source ->
+                val context = requireNotNull(phoneContext) { "This build cannot restore Persona Phone history." }
+                WorldPhoneArchive.validateAndRemap(context, source.readText(), archive.state, targetState, plan)
+            }
+            val phoneMarker = phoneMarkerPath(worldId)
+            val additional = if (phone == null) emptyList() else {
+                require(!PhoneStore(requireNotNull(phoneContext)).use { it.containsWorldThreads(phone.keys) }) {
+                    "This World import would overwrite an existing Phone thread."
+                }
+                buildList {
+                    if (phone.keys.isNotEmpty()) add(
+                        PreparedAsset(phoneMarker, File(stage, "phone-rows.json").apply { writeText(phone.rows.toString()) })
+                    )
+                    phone.pulse.forEach { (scope, json) ->
+                        val name = WorldPhoneArchive.pulseFile(requireNotNull(phoneContext), scope).name
+                        add(PreparedAsset("phone-pulse/$name", File(stage, "source-$name").apply { writeText(json) }))
+                    }
+                }
+            }
+            require(additional.none { safeDestination(it.relativePath).exists() }) {
+                "This World import would overwrite existing Phone data."
+            }
+            val images = stageAssets(archive, remapped, plan, stage)
+            val prepared = images + additional
             require(journal.parentFile?.mkdirs() == true || journal.parentFile?.isDirectory == true) {
                 "World restore journal is unavailable"
             }
@@ -103,13 +131,17 @@ class WorldArchiveAdditiveRestorer(
                     }
                 }
                 fault(TestCheckpoint.AFTER_FILES_PROMOTED)
+                if (phone != null && phone.keys.isNotEmpty()) {
+                    PhoneStore(requireNotNull(phoneContext)).use { it.importWorldRows(phone.rows, phone.keys) }
+                }
                 insertAll(targetState, prepared.map { it.relativePath }.toSet())
                 fault(TestCheckpoint.AFTER_RECORDS_INSERTED)
             }
             // If the process dies before this deletion, startup recovery sees the committed
             // World row and preserves the already valid files.
-            journal.delete()
-            Result(worldId, targetState.chats.size, targetState.messages.size, prepared.size)
+            val marker = safeDestination(phoneMarker)
+            if (!marker.exists() || marker.delete()) journal.delete()
+            Result(worldId, targetState.chats.size, targetState.messages.size, images.size, phone != null)
         } catch (failure: Exception) {
             withContext(NonCancellable) {
                 if (journalWritten && database.worldDao().getWorld(worldId) == null) {
@@ -150,6 +182,8 @@ class WorldArchiveAdditiveRestorer(
                 if (database.worldDao().getWorld(declaredId) == null) {
                     cleanupUncommitted(pending, declaredId)
                 } else {
+                    val marker = safeDestination(phoneMarkerPath(declaredId))
+                    if (marker.exists()) require(marker.delete()) { "Cannot finalize committed World Phone history." }
                     require(pending.delete()) { "Cannot finalize committed World restore journal" }
                 }
                 recovered++
@@ -171,6 +205,14 @@ class WorldArchiveAdditiveRestorer(
             targets.distinct().size == targets.size &&
             targets.all(::isManagedImagePath)) {
             "Unsafe World restore journal: refusing to delete any files"
+        }
+        require(targets.filter { PHONE_MARKER_PATH.matches(it) }.all { it == phoneMarkerPath(expectedWorldId) }) {
+            "World Phone recovery marker belongs to another import."
+        }
+        val marker = safeDestination(phoneMarkerPath(expectedWorldId))
+        if (marker.isFile) {
+            val keys = WorldPhoneArchive.rowKeys(JSONObject(marker.readText()))
+            PhoneStore(requireNotNull(phoneContext)).use { it.removeInterruptedWorldRows(keys) }
         }
         targets.forEach { relative ->
             val file = safeDestination(relative)
@@ -208,9 +250,9 @@ class WorldArchiveAdditiveRestorer(
     ): List<PreparedAsset> {
         val entries = archive.manifest.entries.filter {
             it.kind != WorldArchiveEntryKind.WORLD_DEFINITION &&
-                it.kind != WorldArchiveEntryKind.WORLD_STATE
+                it.kind != WorldArchiveEntryKind.WORLD_STATE && it.kind != WorldArchiveEntryKind.PHONE_HISTORY
         }
-        require(archive.assetFiles.keys == entries.map { it.path }.toSet()) {
+        require(archive.assetFiles.keys.filterNot { it == WorldPhoneArchive.PATH }.toSet() == entries.map { it.path }.toSet()) {
             "World import has missing or unlisted image bytes"
         }
         val prepared = mutableListOf<PreparedAsset>()
@@ -350,9 +392,16 @@ class WorldArchiveAdditiveRestorer(
         return File(File(appFilesRoot, JOURNAL_DIR), "$worldId.pending")
     }
 
+    private fun phoneMarkerPath(worldId: String): String {
+        require(SAFE_UUID.matches(worldId))
+        return "world_phone_import/$worldId.json"
+    }
+
     private fun safeDestination(relative: String): File {
         require(isManagedImagePath(relative)) { "Unsupported World image destination" }
-        val base = appFilesRoot.canonicalFile
+        val base = if (PHONE_PULSE_PATH.matches(relative)) {
+            requireNotNull(phoneContext) { "Phone restore storage is unavailable." }.noBackupFilesDir.canonicalFile
+        } else appFilesRoot.canonicalFile
         val target = File(base, relative).canonicalFile
         require(target.path.startsWith(base.path + File.separator)) {
             "World image escapes private app storage"
@@ -361,7 +410,8 @@ class WorldArchiveAdditiveRestorer(
     }
 
     private fun isManagedImagePath(relative: String): Boolean =
-        ATTACHMENT_PATH.matches(relative) || PROFILE_PATH.matches(relative)
+        ATTACHMENT_PATH.matches(relative) || PROFILE_PATH.matches(relative) ||
+            PHONE_PULSE_PATH.matches(relative) || PHONE_MARKER_PATH.matches(relative)
 
     private fun extension(mime: String): String = when (mime) {
         "image/png" -> "png"
@@ -390,6 +440,8 @@ class WorldArchiveAdditiveRestorer(
         private val ATTACHMENT_PATH = Regex(
             "message_attachments/world-import-[a-f0-9-]{36}\\.(png|jpg|webp)"
         )
+        private val PHONE_PULSE_PATH = Regex("phone-pulse/[a-f0-9]{64}\\.json")
+        private val PHONE_MARKER_PATH = Regex("world_phone_import/[a-f0-9-]{36}\\.json")
         private val PROFILE_PATH = Regex(
             "profile_images/(characters|personas|scenarios|npcs|npc_library)/[a-f0-9]{64}\\.png"
         )
