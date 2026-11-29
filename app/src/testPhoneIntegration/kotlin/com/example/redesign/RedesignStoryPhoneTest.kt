@@ -289,6 +289,7 @@ class RedesignStoryPhoneTest {
         val saved = runBlocking { checkNotNull(app.storyPhone).messages(target, "character:$lead") }
         assertEquals(listOf("Where are you now?", "At the station."), saved.map { it.text })
         compose.onNodeWithText("At the station.").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Generation Details").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Generation Details").performClick()
         compose.waitUntil(10000) {
             compose.onAllNodesWithText("Resolved model: fake/resolved").fetchSemanticsNodes().isNotEmpty()
@@ -297,6 +298,7 @@ class RedesignStoryPhoneTest {
         compose.onNodeWithText("Total tokens: 24").assertExists()
         compose.onNodeWithText("Done").performClick()
         compose.onNodeWithText("At the station.").performClick()
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Add to Story").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Add to Story").performClick()
         compose.onNodeWithText("Only Val and Casey are included.", substring = true).assertExists()
         compose.onNodeWithTag("phone_save_reviewed_text").performClick()
