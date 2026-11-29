@@ -460,6 +460,13 @@ private fun ManualCharacterEditor(
                 CharacterTextField("Tone", fields.tone, { fields = fields.copy(tone = it) })
             }
             item {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    CharacterTextField("How to text", fields.howToText, { fields = fields.copy(howToText = it) })
+                    Text("For Persona Phone only. Describe their messages: length, punctuation, slang, or emojis.",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            item {
                 CharacterTextField("Age", fields.age, { fields = fields.copy(age = it) }, singleLine = true)
             }
             item {

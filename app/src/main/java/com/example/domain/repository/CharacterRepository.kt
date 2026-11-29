@@ -313,6 +313,7 @@ class CharacterRepository(
             }
             fun present(section: String, vararg keys: String, plain: Boolean = false) =
                 presence.slot(section, *keys, plain = plain)
+            val textingKeys = ManualCharacterFieldsCodec.textingKeys.toTypedArray()
             val projected = old.copy(
                 name = characterName,
                 shortBackstory = edit("short_backstory", present("backstory", "short_backstory", "summary", "description", plain = true) ||
@@ -324,6 +325,8 @@ class CharacterRepository(
                 personality = edit("personality", present("personality", "summary", "description", "personality", "traits", plain = true),
                     mapped.personality, old.personality),
                 tone = edit("tone", present("voice", "tone", "summary", "style", plain = true) || presence.root("tone"), mapped.tone, old.tone),
+                howToText = edit("how_to_text", presence.root(*textingKeys) || present("voice", *textingKeys) ||
+                    present("writing_rules", *textingKeys) || present("behavior", *textingKeys), mapped.howToText, old.howToText),
                 age = edit("age", present("identity", "age") || presence.root("age"), mapped.age, old.age),
                 birthday = edit("birthday", present("identity", "birthday", "date_of_birth") || presence.root("birthday", "date_of_birth"),
                     mapped.birthday, old.birthday),

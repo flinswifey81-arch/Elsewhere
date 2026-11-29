@@ -17,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Home
@@ -37,6 +38,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.di.AppContainer
 import com.example.domain.repository.ProfileImageKind
 import java.io.File
@@ -98,6 +101,14 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val inbox = loaded?.getOrNull()
     val contact = inbox?.contacts?.find { it.id == contactId }
+    val portraitRepo = app.profileImageRepository
+    fun portrait(row: StoryPhoneActions.Contact): File? = when {
+        row.id.startsWith("character:") -> portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, row.id.substringAfter(':'))
+        row.id.startsWith("npc:") -> portraitRepo?.resolveImage(ProfileImageKind.NPC, row.id.substringAfter(':'))
+        row.linkedPortraitId != null -> portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, row.linkedPortraitId)
+        else -> null
+    }
+    val contactPortrait = remember(contact?.id, contact?.linkedPortraitId, inboxRevision) { contact?.let(::portrait) }
     val drafts = rememberSaveableStateHolder()
     val replyEngine = remember(app, phone) { PhoneReplyEngine(app.chatRepository, app.modelProvider, phone) }
     fun back() {
@@ -113,12 +124,26 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 TopAppBar(
-                    title = { Text(contact?.name ?: when (section) {
-                        "texts" -> "Texting"
-                        "pulse" -> "World Pulse"
-                        "settings" -> "Phone Settings"
-                        else -> "Persona’s Phone"
-                    }) },
+                    title = {
+                        if (contact != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                                PhoneAvatar(contact.name, contactPortrait, size = 38.dp, header = true)
+                                Column {
+                                    Text(contact.name, style = MaterialTheme.typography.titleSmall,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("Private conversation", style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                                }
+                            }
+                        } else Text(when (section) {
+                            "texts" -> "Contacts"
+                            "pulse" -> "World Pulse"
+                            "settings" -> "Phone Settings"
+                            else -> "Persona’s Phone"
+                        })
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
                     navigationIcon = {
                         IconButton(onClick = ::back) {
                             Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back on the phone")
@@ -155,6 +180,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     section == "texts" -> Column(Modifier.fillMaxSize()) {
                         OutlinedTextField(search, { search = it }, modifier = Modifier.fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 8.dp).testTag("phone_contact_search"),
+                            shape = RoundedCornerShape(26.dp),
                             label = { Text("Find a contact") }, singleLine = true,
                             leadingIcon = { Icon(Icons.Default.Search, null) },
                             trailingIcon = if (search.isNotEmpty()) ({ IconButton(onClick = { search = "" }) {
@@ -165,38 +191,48 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                 if (row.role == ContactRole.LEAD) "Story Character" else "NPC")
                                 .any { it.contains(search.trim(), ignoreCase = true) }
                         }
-                        LazyColumn(Modifier.weight(1f), contentPadding = PaddingValues(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            if (filtered.isEmpty()) item { PhoneNotice(if (search.isNotBlank()) "No matching contacts." else "No story characters are available to text yet.") }
-                            items(filtered, key = { it.id }) { row ->
-                                val image = remember(row.id, row.linkedPortraitId, inboxRevision) {
-                                    val repo = app.profileImageRepository
-                                    when {
-                                        row.id.startsWith("character:") -> repo?.resolveImage(ProfileImageKind.CHARACTER, row.id.substringAfter(':'))
-                                        row.id.startsWith("npc:") -> repo?.resolveImage(ProfileImageKind.NPC, row.id.substringAfter(':'))
-                                        row.linkedPortraitId != null -> repo?.resolveImage(ProfileImageKind.CHARACTER, row.linkedPortraitId)
-                                        else -> null
+                        val recent = filtered.filter { it.latest != null }
+                        val directory = filtered.filter { it.latest == null }.sortedBy { it.name.lowercase() }
+                        LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("phone_contacts"),
+                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 5.dp, bottom = 18.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            if (filtered.isEmpty()) item {
+                                PhoneNotice(if (search.isNotBlank()) "No matching contacts." else "No story characters are available to text yet.")
+                            }
+                            listOf("Recent conversations" to recent, "All other contacts" to directory)
+                                .filter { it.second.isNotEmpty() }.forEach { (heading, contacts) ->
+                                    val displayHeading = if (recent.isEmpty()) "All contacts" else heading
+                                    item(key = heading) {
+                                        Text(displayHeading, Modifier.padding(start = 14.dp, top = 12.dp, bottom = 5.dp),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                }
-                                Card(onClick = { contactId = row.id }, border = elsewhereCardBorder(),
-                                    modifier = Modifier.fillMaxWidth().testTag("phone_contact_${row.id}")) {
-                                    Row(Modifier.padding(12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        verticalAlignment = Alignment.CenterVertically) {
-                                        PhoneAvatar(row.name, image)
-                                        Column(Modifier.weight(1f)) {
-                                            Text(row.name, style = MaterialTheme.typography.titleMedium)
-                                            val description = if (row.role == ContactRole.LEAD) "Story Character" else "NPC"
-                                            Text(listOfNotNull(description, row.introducedIn).joinToString(" · "),
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            row.latest?.let {
-                                                Text(it.text, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                                                    style = MaterialTheme.typography.bodySmall)
+                                    items(contacts, key = { it.id }) { row ->
+                                        val image = remember(row.id, row.linkedPortraitId, inboxRevision) { portrait(row) }
+                                        Surface(onClick = { contactId = row.id }, shape = RoundedCornerShape(20.dp),
+                                            color = MaterialTheme.colorScheme.surface,
+                                            modifier = Modifier.fillMaxWidth().testTag("phone_contact_${row.id}")) {
+                                            Row(Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                                verticalAlignment = Alignment.CenterVertically) {
+                                                PhoneAvatar(row.name, image)
+                                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                    Text(row.name, style = MaterialTheme.typography.titleMedium,
+                                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    val description = if (row.role == ContactRole.LEAD) "Story character" else "NPC"
+                                                    Text(row.latest?.text ?: listOfNotNull(description, row.introducedIn).joinToString(" · "),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                        style = MaterialTheme.typography.bodySmall)
+                                                }
+                                                row.latest?.let { Text(phoneTime(it.timestamp), style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null,
+                                                    modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
                                         }
-                                        row.latest?.let { Text(phoneTime(it.timestamp), style = MaterialTheme.typography.labelSmall) }
                                     }
                                 }
-                            }
                         }
                     }
                     section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
@@ -248,8 +284,11 @@ private fun PhoneAppTile(title: String, icon: ImageVector, tag: String, modifier
 }
 
 @Composable
-private fun PhoneAvatar(name: String, image: File?) {
-    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(46.dp)) {
+private fun PhoneAvatar(name: String, image: File?, size: Dp = 46.dp, header: Boolean = false) {
+    val modifier = Modifier.size(size).then(
+        if (header) Modifier.testTag(if (image != null) "phone_header_portrait" else "phone_header_initial") else Modifier
+    )
+    Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = modifier) {
         Box(contentAlignment = Alignment.Center) {
             Text(name.firstOrNull()?.uppercase().orEmpty(), color = MaterialTheme.colorScheme.onPrimaryContainer)
             if (image != null) PhoneLocalImage(image, Modifier.fillMaxSize().clip(CircleShape))
@@ -388,26 +427,32 @@ internal fun PhoneThread(
             contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(messages.asReversed(), key = { it.id }) { message ->
                 val persona = message.speaker == Speaker.PERSONA
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = if (persona) Arrangement.End else Arrangement.Start) {
-                    Box(Modifier.fillMaxWidth(.84f)) {
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val maxBubbleWidth = maxWidth * .84f
+                    Box(Modifier.align(if (persona) Alignment.CenterEnd else Alignment.CenterStart)
+                        .widthIn(max = maxBubbleWidth)) {
                         Card(
                             onClick = {
                                 if (!selecting) shownMenu = message.id
                                 else if (message.id in selected) selected -= message.id
                                 else if (selected.size < 32) selected += message.id
                             },
-                            modifier = Modifier.fillMaxWidth().testTag("phone_text_message_${message.id}"),
-                            colors = CardDefaults.cardColors(containerColor = if (persona) MaterialTheme.colorScheme.primaryContainer
-                                else MaterialTheme.colorScheme.surfaceContainerHigh)
+                            modifier = Modifier.testTag("phone_text_message_${message.id}"),
+                            shape = if (persona) RoundedCornerShape(22.dp, 22.dp, 6.dp, 22.dp)
+                                else RoundedCornerShape(22.dp, 22.dp, 22.dp, 6.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (persona) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = if (persona) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
+                            )
                         ) {
-                        Column(Modifier.padding(12.dp)) {
-                            if (selecting) Text(if (message.id in selected) "✓ Selected" else "Tap to select",
-                                style = MaterialTheme.typography.labelSmall)
-                            Text(message.text, style = MaterialTheme.typography.bodyLarge)
-                            Text(phoneTime(message.timestamp), Modifier.align(Alignment.End),
-                                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Column(Modifier.width(IntrinsicSize.Max).padding(horizontal = 14.dp, vertical = 9.dp)) {
+                                if (selecting) Text(if (message.id in selected) "✓ Selected" else "Tap to select",
+                                    style = MaterialTheme.typography.labelSmall)
+                                Text(message.text, style = MaterialTheme.typography.bodyLarge)
+                                Text(phoneTime(message.timestamp), Modifier.padding(top = 3.dp).align(Alignment.End),
+                                    style = MaterialTheme.typography.labelSmall, color = LocalContentColor.current.copy(alpha = .77f))
+                            }
                         }
-                    }
                         MessageMenu(
                             expanded = shownMenu == message.id,
                             onDismiss = { shownMenu = null },
@@ -469,6 +514,7 @@ internal fun PhoneThread(
         Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(draft, { draft = it }, modifier = Modifier.weight(1f).testTag("phone_text_composer"),
+                shape = RoundedCornerShape(26.dp),
                 label = { Text("Text ${contact.name}") }, maxLines = 4,
                 isError = draft.length > 4000, enabled = ready && !requestRunning && !loadingOlder)
             Button(onClick = { send() }, enabled = ready && !requestRunning && !loadingOlder && draft.isNotBlank() && draft.length <= 4000) {
@@ -698,7 +744,7 @@ private data class PulseMenuItem(
 }
 
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 internal fun PhonePulse(
     target: StoryPhoneActions.Target, phone: StoryPhoneActions, model: PulseModelSettings?,
     provider: com.example.domain.provider.ModelProvider,
@@ -759,67 +805,54 @@ internal fun PhonePulse(
         }
     }
     LazyColumn(Modifier.fillMaxSize().testTag("phone_pulse_feeds"),
-        contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        item {
-            Button(onClick = { notice = null; showImport = true }) { Text("Import Feed Pack") }
-            if (pack == null) OutlinedButton(enabled = !busy, onClick = {
-                writePulse { packId = phone.createDefaultFeed(target); channelId = null }
-            }, modifier = Modifier.testTag("pulse_create_feed")) { Text("Start a feed") }
-            if (channel != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilledTonalButton(enabled = !busy, onClick = { composeKind = "post" },
-                        modifier = Modifier.testTag("pulse_new_post")) { Text("Post") }
-                    OutlinedButton(enabled = !busy, onClick = { composeKind = "share" },
-                        modifier = Modifier.testTag("pulse_share_story")) { Text("Share publicly") }
+        contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item(key = "pulse-masthead") {
+            PulseMasthead(pack, channel, campaignLinked) {
+                androidx.compose.foundation.layout.FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(0.dp)
+                ) {
+                    if (channel != null) {
+                        FilledTonalButton(enabled = !busy, onClick = { composeKind = "post" },
+                            modifier = Modifier.testTag("pulse_new_post")) { Text("Post") }
+                        TextButton(enabled = !busy, onClick = { composeKind = "share" },
+                            modifier = Modifier.testTag("pulse_share_story")) { Text("Share publicly") }
+                    }
+                    if (pack == null) FilledTonalButton(enabled = !busy, onClick = {
+                        writePulse { packId = phone.createDefaultFeed(target); channelId = null }
+                    }, modifier = Modifier.testTag("pulse_create_feed")) { Text("Start a feed") }
+                    TextButton(onClick = { notice = null; showImport = true }) { Text("Import Feed Pack") }
+                    if (model != null && channel?.publicEvents?.isNotEmpty() == true && channel.canGenerate) {
+                        TextButton(onClick = { selectedEvent = null; showRefresh = true }, modifier = Modifier.testTag("pulse_refresh")) {
+                            Text("Generate feed preview")
+                        }
+                    }
                 }
             }
-            if (model != null && channel?.publicEvents?.isNotEmpty() == true && channel.canGenerate) {
-                OutlinedButton(onClick = { selectedEvent = null; showRefresh = true }, modifier = Modifier.testTag("pulse_refresh")) {
-                    Text("Generate feed preview")
-                }
-            }
-            Text(if (campaignLinked) "New posts are generated only when you ask. Review them before adding them to this playthrough."
-                else "New posts are generated only when you ask. Review them before adding them to this Story.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
         }
         if (notice != null) item { PhoneNotice(notice.orEmpty()) }
         if (pack == null) item { PhoneNotice("Start a feed here or import a Feed Pack for custom platforms and accounts.") }
-        if (feed.size > 1) items(feed, key = { it.id }) { option ->
-            FilterChip(selected = option.id == pack?.id, onClick = { packId = option.id; channelId = null },
-                label = { Text(option.name) })
+        if (feed.size > 1) item(key = "pulse-packs") {
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                feed.forEach { option ->
+                    FilterChip(selected = option.id == pack?.id, onClick = { packId = option.id; channelId = null },
+                        label = { Text(option.name) })
+                }
+            }
         }
         pack?.let { selected ->
-            item { Text(selected.name, style = MaterialTheme.typography.headlineSmall) }
-            if (selected.channels.size > 1) items(selected.channels, key = { "channel:${it.id}" }) { option ->
-                FilterChip(selected = option.id == channel?.id, onClick = { channelId = option.id },
-                    label = { Text(option.name) })
+            if (selected.channels.size > 1) item(key = "pulse-channels") {
+                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    selected.channels.forEach { option ->
+                        FilterChip(selected = option.id == channel?.id, onClick = { channelId = option.id },
+                            label = { Text(option.name) })
+                    }
+                }
             }
         }
         channel?.let { selected ->
-            item {
-                val format = when (selected.style) {
-                    "photo_feed" -> "Media feed"
-                    "bulletin" -> "News & bulletin"
-                    "forum" -> "Forum"
-                    else -> "Timeline"
-                }
-                Surface(shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                    Column(Modifier.fillMaxWidth().padding(14.dp)) {
-                        Text(format, color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.labelSmall)
-                        Text(selected.name, color = MaterialTheme.colorScheme.onPrimaryContainer, style = MaterialTheme.typography.titleLarge)
-                    }
-                }
-            }
-            item {
-                TabRow(selectedTabIndex = feedView.ordinal) {
-                    PulseFeedView.entries.forEach { view ->
-                        Tab(selected = feedView == view, onClick = { feedView = view },
-                            text = { Text(view.label, maxLines = 2) },
-                            modifier = Modifier.testTag("pulse_view_${view.name.lowercase()}"))
-                    }
-                }
-            }
+            item(key = "pulse-tabs") { PulseFeedTabs(feedView) { feedView = it } }
             if (feedView == PulseFeedView.FOLLOWING) item {
                 OutlinedButton(onClick = { manageFollowing = true }, enabled = selected.accounts.isNotEmpty(),
                     modifier = Modifier.testTag("pulse_manage_following")) { Text("Manage follows") }
@@ -834,11 +867,12 @@ internal fun PhonePulse(
             }
             items(visible, key = { "post:${pack?.id}:${selected.id}:${it.id}" }) { post ->
                 Card(Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(if (selected.style == "forum") 8.dp else if (selected.style == "photo_feed") 22.dp else 16.dp),
+                    shape = RoundedCornerShape(if (selected.style == "photo_feed") 26.dp else 20.dp),
                     colors = CardDefaults.cardColors(containerColor = if (selected.style == "bulletin")
-                        MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow),
+                        MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh),
                     border = elsewhereCardBorder()) {
-                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         PulseMessageHeader(post.byline, PulseMenuItem(post), busy,
                             model != null && selected.publicEvents.any { it.id == post.generation?.eventId },
                             onCopy = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(it)) },
@@ -847,14 +881,16 @@ internal fun PhonePulse(
                                 else { actionItem = item; messageAction = action }
                             })
                         if (post.kind == "rumor") Text("Rumor · unverified", color = MaterialTheme.colorScheme.tertiary)
-                        Text(post.text)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(post.text, style = MaterialTheme.typography.bodyLarge)
+                        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             TextButton(enabled = !busy, onClick = {
                                 writePulse { phone.togglePulseLike(target, checkNotNull(pack).id, selected.id, post.id) }
                             }) { Text(if (post.liked) "Unlike · ${post.likes}" else if (post.likes > 0) "Like · ${post.likes}" else "Like") }
-                            TextButton(enabled = !busy, onClick = { parentPost = post; composeKind = "reply" }) { Text("Reply") }
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            TextButton(enabled = !busy, onClick = { parentPost = post; composeKind = "reply" }) {
+                                PulseReplyGlyph()
+                                Spacer(Modifier.width(4.dp))
+                                Text("Reply")
+                            }
                             TextButton(enabled = !busy, onClick = { saveSelection = post to null },
                                 modifier = Modifier.testTag("pulse_add_to_story_${post.id}")) { Text("Add to Story") }
                             if (post.sharedEvent && model != null && selected.canGenerate) {
@@ -864,16 +900,23 @@ internal fun PhonePulse(
                             }
                         }
                         post.replies.forEach { reply ->
-                            HorizontalDivider()
-                            PulseMessageHeader(reply.byline, PulseMenuItem(post, reply), busy,
-                                model != null && selected.publicEvents.any { it.id == reply.generation?.eventId },
-                                onCopy = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(it)) },
-                                onAction = { item, action ->
-                                    if (action == "save") saveSelection = item.post to item.reply
-                                    else { actionItem = item; messageAction = action }
-                                })
-                            if (reply.kind == "rumor") Text("Rumor · unverified", color = MaterialTheme.colorScheme.tertiary)
-                            Text(reply.text, style = MaterialTheme.typography.bodyMedium)
+                            Surface(
+                                modifier = Modifier.fillMaxWidth().padding(start = 13.dp),
+                                shape = RoundedCornerShape(15.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerLow
+                            ) {
+                                Column(Modifier.padding(start = 10.dp, end = 3.dp, bottom = 8.dp)) {
+                                    PulseMessageHeader(reply.byline, PulseMenuItem(post, reply), busy,
+                                        model != null && selected.publicEvents.any { it.id == reply.generation?.eventId },
+                                        onCopy = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(it)) },
+                                        onAction = { item, action ->
+                                            if (action == "save") saveSelection = item.post to item.reply
+                                            else { actionItem = item; messageAction = action }
+                                        })
+                                    if (reply.kind == "rumor") Text("Rumor · unverified", color = MaterialTheme.colorScheme.tertiary)
+                                    Text(reply.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 7.dp))
+                                }
+                            }
                         }
                     }
                 }
@@ -887,7 +930,7 @@ internal fun PhonePulse(
                 Column(Modifier.heightIn(max = 310.dp).verticalScroll(rememberScrollState())) {
                     channel.accounts.forEach { account ->
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Text(account.byline, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                            Box(Modifier.weight(1f).padding(end = 6.dp)) { PulseAccountLabel(account.byline, compact = true) }
                             Switch(checked = account.following, enabled = !busy,
                                 onCheckedChange = { following ->
                                     writePulse { phone.setPulseFollowing(target, pack.id, channel.id, account.id, following) }
@@ -1083,9 +1126,9 @@ private fun PulseMessageHeader(
 ) {
     var show by remember { mutableStateOf(false) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Box(Modifier.weight(1f)) { PulseAccountLabel(title, compact = item.reply != null) }
         Box {
-            IconButton(onClick = { show = true }, modifier = Modifier.size(36.dp).testTag(
+            IconButton(onClick = { show = true }, modifier = Modifier.size(48.dp).testTag(
                 "pulse_menu_${item.reply?.id ?: item.post.id}"
             )) { Icon(Icons.Default.MoreVert, "Message options") }
             com.example.ui.screens.MessageMenu(

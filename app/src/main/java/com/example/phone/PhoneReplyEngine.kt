@@ -81,7 +81,7 @@ internal class PhoneReplyEngine(
                 is StreamEvent.Metadata -> mergeMetadata(it.metadata)
             }
         }
-        val text = out.toString().trim()
+        val text = PhoneTextPresentation.outgoingFromModel(out.toString())
         val metadata = latestMetadata
         val finishReason = metadata?.finishReason
         check(finishReason !in setOf("length", "max_tokens")) {

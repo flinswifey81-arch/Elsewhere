@@ -64,9 +64,13 @@ internal class PhoneTextIdentity(private val database: AppDatabase) {
                 add("Player Persona (reference only; never write their reply):" to personaName)
                 add("Contact's authored relationship to this Persona:" to contact.pairRelationship)
                 add("Persona's authored relationship to this contact:" to personaRelationship(persona, contactId, contact.characterId))
+                contact.fields.firstOrNull { it.first == "How to text" }?.second?.let {
+                    add(HOW_TO_TEXT_LABEL to it)
+                }
+                val contactFields = contact.fields.filterNot { it.first == "How to text" }
                 val playerFields = personaFields(persona)
-                for (index in 0 until maxOf(contact.fields.size, playerFields.size)) {
-                    contact.fields.getOrNull(index)?.let { (key, value) -> add("Contact $key:" to value) }
+                for (index in 0 until maxOf(contactFields.size, playerFields.size)) {
+                    contactFields.getOrNull(index)?.let { (key, value) -> add("Contact $key:" to value) }
                     playerFields.getOrNull(index)?.let { (key, value) ->
                         add("Persona $key (portrayal reference, not automatic knowledge):" to value)
                     }
@@ -99,6 +103,7 @@ internal class PhoneTextIdentity(private val database: AppDatabase) {
         val manual = ManualCharacterFieldsCodec.toEditableFields(card)
         val remainder = ManualCharacterFieldsCodec.importedRemainderForPrompt(card)
         return listOf(
+            "How to text" to safe(manual.howToText),
             "authored portrayal instructions" to safe(manual.systemInstructions),
             "texting tone" to safe(manual.tone),
             "authored voice" to json(remainder.voiceJson),
@@ -164,7 +169,8 @@ internal class PhoneTextIdentity(private val database: AppDatabase) {
 
     private fun safe(text: String?): String? {
         if (text.isNullOrBlank()) return null
-        return ProfileEditorJson.decode(text)?.let(::render) ?: text
+        val parsed = ProfileEditorJson.decode(text)
+        return if (parsed != null) render(parsed) else text
     }
 
     private fun json(text: String?): String? = ProfileEditorJson.decode(text)?.let(::render)
@@ -221,7 +227,8 @@ internal class PhoneTextIdentity(private val database: AppDatabase) {
         return take(length).trimEnd()
     }
 
-    private companion object {
+    companion object {
+        const val HOW_TO_TEXT_LABEL = "How to text:"
         const val FIELD_LIMIT = 650
         const val TOTAL_LIMIT = 5_600
         val OMIT_KEY_PARTS = setOf(

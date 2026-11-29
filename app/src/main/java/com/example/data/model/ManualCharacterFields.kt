@@ -20,7 +20,8 @@ data class ManualCharacterFields(
     val conversationalExamples: String = "",
     val appearance: String = "",
     val knowledgeRelationships: String = "",
-    val knowledgeGeneral: String = ""
+    val knowledgeGeneral: String = "",
+    val howToText: String = ""
 )
 
 /**
@@ -29,6 +30,7 @@ data class ManualCharacterFields(
  */
 object ManualCharacterFieldsCodec {
     const val EXTENSION_KEY = "elsewhere_manual_fields"
+    val textingKeys = setOf("how_to_text", "texting_style", "texting_instructions")
 
     private val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
     private val mapAdapter = moshi.adapter<Map<String, Any?>>(
@@ -56,7 +58,9 @@ object ManualCharacterFieldsCodec {
             conversationalExamples = value("conversational_examples", old?.conversationalExamples),
             appearance = value("appearance", old?.appearance),
             knowledgeRelationships = value("knowledge_relationships", old?.knowledgeRelationships),
-            knowledgeGeneral = value("knowledge_general", old?.knowledgeGeneral)
+            knowledgeGeneral = value("knowledge_general", old?.knowledgeGeneral),
+            howToText = if (stored.containsKey("how_to_text")) stored.string("how_to_text")
+                else (old ?: importedFields(character)).howToText
         )
     }
 
@@ -88,6 +92,10 @@ object ManualCharacterFieldsCodec {
             personality = ProfileEditorJson.field(personality,"summary","description","personality","traits",plain=true)
                 .ifEmpty { root("personality") },
             tone = ProfileEditorJson.field(voice,"tone","summary","style",plain=true).ifEmpty { root("tone") },
+            howToText = root(*textingKeys.toTypedArray())
+                .ifEmpty { ProfileEditorJson.field(voice, *textingKeys.toTypedArray()) }
+                .ifEmpty { ProfileEditorJson.field(writing, *textingKeys.toTypedArray()) }
+                .ifEmpty { ProfileEditorJson.field(behavior, *textingKeys.toTypedArray()) },
             age = ProfileEditorJson.field(identity,"age").ifEmpty { root("age") },
             birthday = ProfileEditorJson.field(identity,"birthday","date_of_birth").ifEmpty { root("birthday","date_of_birth") },
             story = ProfileEditorJson.field(backstory,"story","history").ifEmpty { root("story","scenario") },
@@ -117,11 +125,12 @@ object ManualCharacterFieldsCodec {
             identityJson=remaining(character.identityJson,"age","birthday","date_of_birth"),
             appearanceJson=remaining(character.appearanceJson,"summary","description",plain=true,structured=true),
             personalityJson=remaining(character.personalityJson,"summary","description","personality","traits","likes","dislikes",plain=true),
-            voiceJson=remaining(character.voiceJson,"tone","summary","style",plain=true),
-            behaviorJson=remaining(character.behaviorJson,"system_instructions","system_prompt","instructions"),
+            voiceJson=ProfileEditorJson.withoutMapped(remaining(character.voiceJson,"tone","summary","style",plain=true), textingKeys),
+            behaviorJson=ProfileEditorJson.withoutMapped(remaining(character.behaviorJson,"system_instructions","system_prompt","instructions"), textingKeys),
             backstoryJson=remaining(character.backstoryJson,"short_backstory","summary","description","story","history",plain=true),
             knowledgeJson=remaining(character.knowledgeJson,"relationships","general",plain=true),
-            writingRulesJson=remaining(character.writingRulesJson,"system_instructions","system_prompt","instructions","conversational_goals","goals"),
+            writingRulesJson=ProfileEditorJson.withoutMapped(
+                remaining(character.writingRulesJson,"system_instructions","system_prompt","instructions","conversational_goals","goals"), textingKeys),
             examplesJson=effectiveExamples
         )
     }
@@ -142,6 +151,7 @@ object ManualCharacterFieldsCodec {
             "system_instructions" to fields.systemInstructions,
             "personality" to fields.personality,
             "tone" to fields.tone,
+            "how_to_text" to fields.howToText,
             "age" to fields.age,
             "birthday" to fields.birthday,
             "story" to fields.story,

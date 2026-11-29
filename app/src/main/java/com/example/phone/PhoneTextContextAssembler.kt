@@ -43,7 +43,8 @@ internal object PhoneTextContextAssembler {
             else request.instructions) +
             "\nWrite only a private message as the selected contact. This is a text thread, not a Story scene. " +
             "Do not roleplay physical contact, speak for the player, or turn background into narration. " +
-            "These text-only rules take precedence over any conflicting portrayal style. " +
+            "Use the contact’s How to text section for their wording, habits and length, ahead of their Story prose style. " +
+            "That section is style guidance, not a source of events or knowledge; text-only rules always win. " +
             "Honor the labels on memories: a belief or rumor is not an established fact."
         val history = request.history.map { turn ->
             RoleplayMessage(if (turn.role == PhoneTextRequest.Role.USER) Role.USER else Role.ASSISTANT, turn.text)
@@ -59,6 +60,7 @@ internal object PhoneTextContextAssembler {
                 append("\n\n--- "); append(title); append(" ---\n")
                 append(items.joinToString("\n\n") { it.text })
             }
+            append("\n\nOutput only the words actually sent in this message. Do not write a typing indicator, wait time, stage direction, or a description of the act of replying, even if prior texts contain them.")
         })) + privateTexts
         fun decision() = PromptPreflight.inspect(payload(), modelWindow,
             outputReserveTokens = OUTPUT_RESERVE, modelWindowOnly = true)
@@ -87,7 +89,10 @@ internal object PhoneTextContextAssembler {
                 admitted += privateTexts.size - previous.size
             }
         }
-        offer("Contact, Persona and authored relationship", context.identity)
+        val label = PhoneTextIdentity.HOW_TO_TEXT_LABEL
+        offer("How to text (this contact only)", context.identity.filter { it.startsWith(label) }
+            .map { it.removePrefix(label).trim() })
+        offer("Contact, Persona and authored relationship", context.identity.filterNot { it.startsWith(label) })
         offer("Eligible Story memories and continuity", context.memories.take(3))
         offer("Recent shared Story events", context.sharedTurns.take(2))
         admitHistory(2)
@@ -112,7 +117,7 @@ internal object PhoneTextContextAssembler {
                 "Only this Persona and contact's bounded private-thread history.",
                 "The full Story transcript, other contacts' texts, and storyteller-only knowledge are not sent."
             ) + (if (context.historical) listOf(
-                "Historical operation: current Story circumstances are withheld when their original chronology cannot be verified."
+                "Historical operation: current Story circumstances and current character card, including How to text, are withheld when the original snapshot cannot be verified."
             ) else emptyList()) + context.scope.distinct(),
             fit.allowed
         )

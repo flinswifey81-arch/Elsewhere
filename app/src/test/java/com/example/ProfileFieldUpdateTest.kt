@@ -103,6 +103,25 @@ class ProfileFieldUpdateTest {
         images.removeImage(ProfileImageKind.CHARACTER, id)
     }
 
+    @Test fun howToTextMapsFromJsonAndKeepsExplicitManualClear() = runBlocking {
+        val id = characters.importCharacterJson("""{"character_id":"qa-phone","display_name":"Alex","character_name":"Alex",
+            "voice":{"tone":"dry", "texting_style":"lowercase only"}}""")
+        val imported = checkNotNull(characters.getCharacterById(id))
+        assertEquals("lowercase only", characters.getManualFields(imported).howToText)
+        assertFalse(com.example.data.model.ManualCharacterFieldsCodec.importedRemainderForPrompt(imported)
+            .voiceJson.orEmpty().contains("lowercase only"))
+        characters.updateManualCharacter(id, characters.getManualFields(imported).copy(howToText = "one emoji max"))
+        assertEquals("one emoji max", characters.getManualFields(checkNotNull(characters.getCharacterById(id))).howToText)
+        assertTrue(characters.exportCharacterJson(id).contains("one emoji max"))
+        val review = characters.reviewCharacterFieldUpdate(id,
+            """{"character_id":"qa-phone","how_to_text":"no punctuation"}""")
+        review.apply()
+        val edited = characters.getManualFields(checkNotNull(characters.getCharacterById(id)))
+        assertEquals("no punctuation", edited.howToText)
+        characters.updateManualCharacter(id, edited.copy(howToText = ""))
+        assertEquals("", characters.getManualFields(checkNotNull(characters.getCharacterById(id))).howToText)
+    }
+
     @Test fun commonCardPrimaryReplacementAndClearKeepAlternates() = runBlocking {
         val id = characters.importCharacterJson("""{
             "data":{"character_id":"qa-common","name":"Common","first_mes":"Old primary",

@@ -45,7 +45,7 @@ class RedesignStoryPhoneTest {
                     sent.add(messages to options)
                     val response = if (options.modelId == "fake/pulse")
                         "```json\n" + """{"posts":[{"accountId":"board","eventId":"workshop","kind":"reaction","text":"I’ll come to the workshop."}]}""" + "\n```"
-                    else "Meet me in the garage."
+                    else "*A moment passes before the reply arrives*\n\nMeet me in the garage."
                     return flowOf(StreamEvent.Content(response), StreamEvent.Done(null))
                 }
             }
@@ -53,7 +53,17 @@ class RedesignStoryPhoneTest {
         val lead = runBlocking {
             val world = app.worldRepository.createWorld("Two timelines")
             val campaign = app.campaignRepository.createCampaign(world.worldId, "Night shifts")
-            val character = app.characterRepository.createManualCharacter(ManualCharacterFields(name = "Alex"))
+            val character = app.characterRepository.createManualCharacter(ManualCharacterFields(
+                name = "Alex", howToText = "Only short messages. Use garage-slang-canary.",
+            ))
+            val picture = java.io.File.createTempFile("phone-profile-", ".png", RuntimeEnvironment.getApplication().cacheDir)
+            val pixels = android.graphics.Bitmap.createBitmap(12, 12, android.graphics.Bitmap.Config.ARGB_8888)
+            pixels.eraseColor(android.graphics.Color.MAGENTA)
+            try {
+                picture.outputStream().use { pixels.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+                checkNotNull(app.profileImageRepository).replaceImage(
+                    com.example.domain.repository.ProfileImageKind.CHARACTER, character, android.net.Uri.fromFile(picture))
+            } finally { pixels.recycle(); picture.delete() }
             val persona = app.personaRepository.createManualPersona(ManualPersonaFields(name = "Rin"))
             val chat = app.chatRepository.createSoloChat("Workshop story", persona, character, "Alex", "Secret opening scene.")
             app.campaignRepository.addChapter(campaign.campaignId, chat, "Test episode")
@@ -109,7 +119,9 @@ class RedesignStoryPhoneTest {
 
         compose.onNodeWithContentDescription("Back on the phone").performClick()
         compose.onNodeWithTag("phone_texting").performClick()
+        compose.onNodeWithText("Contacts").assertIsDisplayed()
         compose.onNodeWithTag("phone_contact_character:$lead").performClick()
+        compose.onNodeWithTag("phone_header_portrait").assertIsDisplayed()
         compose.waitUntil(10000) {
             compose.onAllNodes(hasTestTag("phone_text_composer") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
@@ -120,7 +132,12 @@ class RedesignStoryPhoneTest {
         val (messages, options) = sent.last()
         assertEquals("fake/override", options.modelId)
         assertEquals("Where are you?", messages.last().content)
+        val instructions = messages.first().content
+        assertTrue(instructions.contains("How to text (this contact only)"))
+        assertTrue(instructions.contains("garage-slang-canary"))
+        assertTrue(instructions.indexOf("garage-slang-canary") < instructions.indexOf("Contact, Persona and authored relationship"))
         assertFalse(messages.any { "Secret opening scene." in it.content })
+        compose.onNodeWithText("A moment passes before", substring = true).assertDoesNotExist()
         compose.onNodeWithTag("phone_return_story").performClick()
         compose.onNodeWithTag("persona_phone").assertDoesNotExist()
         compose.onNodeWithText("Meet me in the garage.").assertDoesNotExist()

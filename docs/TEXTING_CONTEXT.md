@@ -9,4 +9,9 @@ Persona Phone sends a contact-specific context snapshot in the same single reque
 - Historical Regenerate / Continue and Retry do not use today's Story facts or edited character cards as if the contact knew them at the original exchange. If there is no verified historical Story snapshot, only the eligible private-thread sequence is used.
 - Context Inspector previews Send, Retry, Regenerate or Continue locally and lists the fitted sections and request order. Input estimates reserve 2,048 output tokens and use the local cached model window where available. Generation Details still shows actual provider-reported usage and cost. Saving selected texts back into Story remains explicit.
 
+
+**Character voice in a text.** In **Edit Character → Voice & Personality**, **How to text** sets habits such as length, punctuation, emojis, and slang. The editor stores it with the existing card data (including exports); JSON imports may use `how_to_text`, `texting_style`, or `texting_instructions` at the card root or in the supported voice/behavior/writing sections. It goes into its own section for a fresh text via that selected Character, not the Story narration prompt. A Scenario NPC backed by that Character can inherit the same field. Context Inspector shows the fitted value. Retry and older Regenerate/Continue still omit unsnapshotted current card fields, so a newly edited style is best tested with a new outgoing text.
+
+Phone replies may not include stage directions. A model-written opening typing/waiting cue is removed before the reply is saved. The app does not rewrite the remaining message or previously saved or user-edited texts; an all-cue answer is treated as an incomplete reply.
+
 Run `bash qa/verify-elsewhere-test.sh` for the offline test slice. The Phone regressions use synthesized stories, scoped records, and recording providers rather than contacting OpenRouter.
