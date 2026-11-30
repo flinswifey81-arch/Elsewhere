@@ -1,85 +1,198 @@
 package com.example.phone
 
 import android.content.Context
+import android.content.Intent
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.provider.OpenableColumns
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.URI
 import java.security.MessageDigest
 import java.util.UUID
 
-internal data class PhonePlaylist(val id: String, val name: String, val url: String)
+internal data class LocalAudioTrack(
+    val id: String, val uri: String, val title: String,
+    val artist: String = "", val album: String = "", val durationMs: Long = 0
+)
+internal data class LocalMusicPlaylist(val id: String, val name: String, val trackIds: List<String> = emptyList())
 
 internal data class PhoneMusicConfig(
     val visible: Boolean = true,
-    val controlsEnabled: Boolean = false,
-    val sourcePackage: String? = null,
-    val playlists: List<PhonePlaylist> = emptyList()
-)
+    val tracks: List<LocalAudioTrack> = emptyList(),
+    val playlists: List<LocalMusicPlaylist> = emptyList()
+) {
+    fun queue(playlistId: String?): List<LocalAudioTrack> {
+        if (playlistId == null) return tracks
+        val index = tracks.associateBy { it.id }
+        return playlists.find { it.id == playlistId }?.trackIds.orEmpty().mapNotNull(index::get)
+    }
 
-/** User-selected HTTPS links only. No embedded website, arbitrary intent, or provider credentials. */
-internal fun validatedPlaylistLink(raw: String): String? {
-    val text = raw.trim()
-    if (text.length !in 1..2048 || text.any { it.isWhitespace() || it.isISOControl() }) return null
-    val uri = runCatching { URI(text) }.getOrNull() ?: return null
-    if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank() ||
-        uri.rawUserInfo != null || (uri.port != -1 && uri.port != 443)) return null
-    return uri.toASCIIString()
+    fun importTracks(playlistId: String?, additions: List<LocalAudioTrack>): PhoneMusicConfig {
+        val all = (tracks + additions).distinctBy { it.id }.take(PhoneMusicStore.MAX_TRACKS)
+        val allowed = all.mapTo(hashSetOf()) { it.id }
+        return copy(tracks = all, playlists = playlists.map { list ->
+            if (list.id != playlistId) list else list.copy(
+                trackIds = (list.trackIds + additions.map { it.id }).distinct().filter { it in allowed })
+        })
+    }
+
+    fun createPlaylist(raw: String): PhoneMusicConfig {
+        val name = raw.trim()
+        if (name.length !in 1..100 || playlists.size >= PhoneMusicStore.MAX_PLAYLISTS) return this
+        return copy(playlists = playlists + LocalMusicPlaylist(UUID.randomUUID().toString(), name))
+    }
+
+    fun renamePlaylist(id: String, raw: String): PhoneMusicConfig {
+        val name = raw.trim()
+        if (name.length !in 1..100) return this
+        return copy(playlists = playlists.map { if (it.id == id) it.copy(name = name) else it })
+    }
+
+    fun removeTrack(playlistId: String?, id: String): PhoneMusicConfig = copy(
+        tracks = if (playlistId == null) tracks.filterNot { it.id == id } else tracks,
+        playlists = playlists.map { list ->
+            if (playlistId == null || list.id == playlistId) list.copy(trackIds = list.trackIds.filterNot { it == id })
+            else list
+        }
+    )
+
+    fun move(playlistId: String?, id: String, delta: Int): PhoneMusicConfig {
+        fun <T> reorder(items: List<T>, index: Int): List<T> {
+            val to = index + delta
+            if (index !in items.indices || to !in items.indices) return items
+            return items.toMutableList().apply { add(to, removeAt(index)) }
+        }
+        return if (playlistId == null) copy(tracks = reorder(tracks, tracks.indexOfFirst { it.id == id }))
+        else copy(playlists = playlists.map { list ->
+            if (list.id == playlistId) list.copy(trackIds = reorder(list.trackIds, list.trackIds.indexOf(id))) else list
+        })
+    }
 }
 
-internal fun newPhonePlaylist(name: String, url: String): PhonePlaylist? {
-    val title = name.trim()
-    if (title.length !in 1..100) return null
-    return PhonePlaylist(UUID.randomUUID().toString(), title, validatedPlaylistLink(url) ?: return null)
-}
+internal fun phoneMusicHash(value: String): String = MessageDigest.getInstance("SHA-256")
+    .digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
 
-/**
- * World-level user soundtrack settings; a standalone story supplies its own synthetic world ID.
- * Never used as story context, sent to providers, or included in current manual backup formats.
- * Android Auto Backup is already disabled for shared preferences.
- */
+internal fun localMusicScope(worldId: String): String = phoneMusicHash(worldId) + ":"
+
+internal fun isLocalMusicUri(uri: Uri): Boolean = uri.scheme == "content" && !uri.authority.isNullOrBlank()
+
+internal fun hasLocalMusicGrant(context: Context, uri: Uri): Boolean =
+    isLocalMusicUri(uri) && runCatching {
+        context.contentResolver.persistedUriPermissions.any { it.isReadPermission && it.uri == uri }
+    }.getOrDefault(false)
+
+/** Local, world-scoped music catalog. Original audio files are never copied, edited or deleted. */
 internal class PhoneMusicStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences("phone_music_local_v1", Context.MODE_PRIVATE)
+    private val prefs = context.applicationContext.getSharedPreferences("phone_music_files_v1", Context.MODE_PRIVATE)
     private fun key(worldId: String): String {
         require(worldId.isNotBlank())
-        return MessageDigest.getInstance("SHA-256").digest(worldId.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+        return phoneMusicHash(worldId)
     }
 
-    fun read(worldId: String): PhoneMusicConfig {
-        val k = key(worldId)
-        val lists = runCatching {
-            val array = JSONArray(prefs.getString("$k.playlists", "[]") ?: "[]")
-            (0 until minOf(array.length(), MAX_PLAYLISTS)).mapNotNull { i ->
-                val item = array.optJSONObject(i) ?: return@mapNotNull null
-                val id = item.optString("id")
-                val name = item.optString("name").trim()
-                val url = validatedPlaylistLink(item.optString("url")) ?: return@mapNotNull null
-                if (id.isBlank() || name.length !in 1..100) null else PhonePlaylist(id, name, url)
-            }.distinctBy { it.id }
-        }.getOrDefault(emptyList())
-        return PhoneMusicConfig(
-            visible = prefs.getBoolean("$k.visible", true),
-            controlsEnabled = prefs.getBoolean("$k.controls", false),
-            sourcePackage = prefs.getString("$k.source", null)?.takeIf { it.isNotBlank() },
-            playlists = lists
-        )
-    }
+    fun read(worldId: String): PhoneMusicConfig = runCatching {
+        val root = JSONObject(prefs.getString(key(worldId), "{}") ?: "{}")
+        val songs = root.optJSONArray("tracks") ?: JSONArray()
+        val tracks = (0 until minOf(songs.length(), MAX_TRACKS)).mapNotNull { i ->
+            val item = songs.optJSONObject(i) ?: return@mapNotNull null
+            val uri = item.optString("uri")
+            if (!isLocalMusicUri(Uri.parse(uri))) return@mapNotNull null
+            LocalAudioTrack(phoneMusicHash(uri), uri, item.optString("title").take(250).ifBlank { "Audio track" },
+                item.optString("artist").take(250), item.optString("album").take(250),
+                item.optLong("durationMs", 0).coerceAtLeast(0))
+        }.distinctBy { it.id }
+        val allowed = tracks.mapTo(hashSetOf()) { it.id }
+        val lists = root.optJSONArray("playlists") ?: JSONArray()
+        val playlists = (0 until minOf(lists.length(), MAX_PLAYLISTS)).mapNotNull { i ->
+            val item = lists.optJSONObject(i) ?: return@mapNotNull null
+            val id = item.optString("id")
+            val name = item.optString("name").trim()
+            if (id.isBlank() || name.length !in 1..100) return@mapNotNull null
+            val ids = item.optJSONArray("tracks") ?: JSONArray()
+            LocalMusicPlaylist(id, name, (0 until minOf(ids.length(), MAX_TRACKS))
+                .map { ids.optString(it) }.distinct().filter { it in allowed })
+        }.distinctBy { it.id }
+        PhoneMusicConfig(root.optBoolean("visible", true), tracks, playlists)
+    }.getOrDefault(PhoneMusicConfig())
 
     fun write(worldId: String, config: PhoneMusicConfig) {
-        require(config.playlists.size <= MAX_PLAYLISTS)
-        require(config.playlists.map { it.id }.distinct().size == config.playlists.size)
-        val array = JSONArray()
-        config.playlists.forEach { item ->
-            require(item.id.isNotBlank() && item.name.trim().length in 1..100)
-            val url = requireNotNull(validatedPlaylistLink(item.url))
-            array.put(JSONObject().put("id", item.id).put("name", item.name.trim()).put("url", url))
+        require(config.tracks.size <= MAX_TRACKS && config.playlists.size <= MAX_PLAYLISTS)
+        val tracks = JSONArray()
+        config.tracks.forEach { t ->
+            require(isLocalMusicUri(Uri.parse(t.uri)) && t.id == phoneMusicHash(t.uri))
+            tracks.put(JSONObject().put("uri", t.uri).put("title", t.title).put("artist", t.artist)
+                .put("album", t.album).put("durationMs", t.durationMs))
         }
-        val k = key(worldId)
-        prefs.edit().putBoolean("$k.visible", config.visible)
-            .putBoolean("$k.controls", config.controlsEnabled)
-            .putString("$k.source", config.sourcePackage?.takeIf { config.controlsEnabled })
-            .putString("$k.playlists", array.toString()).apply()
+        val lists = JSONArray()
+        config.playlists.forEach { list ->
+            lists.put(JSONObject().put("id", list.id).put("name", list.name)
+                .put("tracks", JSONArray(list.trackIds)))
+        }
+        prefs.edit().putString(key(worldId), JSONObject().put("visible", config.visible)
+            .put("tracks", tracks).put("playlists", lists).toString()).apply()
     }
 
-    companion object { const val MAX_PLAYLISTS = 24 }
+    companion object {
+        const val MAX_TRACKS = 1000
+        const val MAX_PLAYLISTS = 32
+        // Leave headroom below Android's per-app persisted-grant limit, including other features.
+        const val MAX_DOCUMENT_GRANTS = 400
+    }
+}
+
+internal data class MusicImportResult(val tracks: List<LocalAudioTrack>, val skipped: Int)
+
+internal suspend fun importPhoneMusic(context: Context, uris: List<Uri>): MusicImportResult = withContext(Dispatchers.IO) {
+    val app = context.applicationContext
+    val resolver = app.contentResolver
+    val tracks = mutableListOf<LocalAudioTrack>()
+    var skipped = 0
+    val unique = uris.distinct()
+    skipped += (unique.size - PhoneMusicStore.MAX_TRACKS).coerceAtLeast(0)
+    for (uri in unique.take(PhoneMusicStore.MAX_TRACKS)) {
+        try {
+            require(isLocalMusicUri(uri))
+            val name = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }.orEmpty()
+            val type = resolver.getType(uri).orEmpty()
+            val extension = name.substringAfterLast('.', "").lowercase()
+            require(type.startsWith("audio/") || extension in setOf("mp3", "flac", "m4a", "aac", "wav", "ogg", "opus", "aiff", "alac", "amr"))
+            // Confirm a durable READ grant. Do not take write access or scan other files.
+            if (!hasLocalMusicGrant(app, uri)) {
+                require(resolver.persistedUriPermissions.size < PhoneMusicStore.MAX_DOCUMENT_GRANTS)
+                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            require(hasLocalMusicGrant(app, uri))
+            resolver.openAssetFileDescriptor(uri, "r")?.use { } ?: error("Audio file cannot be opened")
+            var title = name.substringBeforeLast('.').ifBlank { "Audio track" }
+            var artist = ""
+            var album = ""
+            var duration = 0L
+            // Some valid audio formats lack retrievable tags; retain a filename fallback.
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(app, uri)
+                title = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE)
+                    ?.takeIf { it.isNotBlank() } ?: title
+                artist = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty()
+                album = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ALBUM).orEmpty()
+                duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()?.coerceAtLeast(0) ?: 0
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+            } finally {
+                runCatching { retriever.release() }
+            }
+            val value = uri.toString()
+            tracks += LocalAudioTrack(phoneMusicHash(value), value, title.take(250), artist.take(250), album.take(250), duration)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            skipped++
+        }
+    }
+    MusicImportResult(tracks, skipped)
 }

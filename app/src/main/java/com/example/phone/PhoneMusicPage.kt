@@ -1,267 +1,368 @@
 package com.example.phone
 
-import android.content.Context
-import android.content.Intent
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.MusicNote
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
-import kotlinx.coroutines.delay
+import androidx.media3.common.Player
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-internal fun openPhonePlaylist(context: Context, url: String): Boolean {
-    val safe = validatedPlaylistLink(url) ?: return false
-    return runCatching {
-        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(safe)))
-        true
-    }.getOrDefault(false)
+internal data class LocalPlaybackActions(
+    val toggle: () -> Unit = {},
+    val previous: () -> Unit = {},
+    val next: () -> Unit = {},
+    val seek: (Long) -> Unit = {},
+    val shuffle: () -> Unit = {},
+    val repeat: () -> Unit = {},
+    val stop: () -> Unit = {}
+)
+
+internal fun musicTime(ms: Long): String {
+    val seconds = (ms.coerceAtLeast(0) / 1000)
+    val hours = seconds / 3600
+    val minutes = (seconds / 60) % 60
+    val remainder = (seconds % 60).toString().padStart(2, '0')
+    return if (hours > 0) "$hours:${minutes.toString().padStart(2, '0')}:$remainder" else "$minutes:$remainder"
 }
 
-internal fun openPhoneMediaAccessSettings(context: Context): Boolean = runCatching {
-    context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-    true
-}.getOrDefault(false)
-
-/** Refresh only while the phone's Music screen/launcher is foregrounded and opted in. */
 @Composable
-internal fun rememberPhoneMediaState(
-    bridge: PhoneMediaBridge, worldId: String?, config: PhoneMusicConfig, active: Boolean
-): PhoneMediaState {
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val state by produceState(PhoneMediaState(), bridge, worldId, config, active, lifecycle) {
-        value = PhoneMediaState()
-        if (worldId == null || !active || !config.visible || !config.controlsEnabled) return@produceState
-        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+private fun TrackArtwork(track: LocalAudioTrack?, size: androidx.compose.ui.unit.Dp) {
+    val context = LocalContext.current.applicationContext
+    val art by produceState<ImageBitmap?>(null, context, track?.uri) {
+        value = null
+        val uri = track?.uri?.let(Uri::parse) ?: return@produceState
+        value = withContext(Dispatchers.IO) {
+            if (!hasLocalMusicGrant(context, uri)) return@withContext null
+            val reader = MediaMetadataRetriever()
             try {
-                while (true) {
-                    value = bridge.snapshot(config)
-                    delay(1500)
-                }
-            } finally {
-                value = PhoneMediaState()
-            }
+                reader.setDataSource(context, uri)
+                val bytes = reader.embeddedPicture?.takeIf { it.size <= 8 * 1024 * 1024 }
+                    ?: return@withContext null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                val side = maxOf(bounds.outWidth, bounds.outHeight)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0 || side > 16000) return@withContext null
+                var sample = 1
+                while (side / sample > 512) sample *= 2
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+                    BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) { null }
+            finally { runCatching { reader.release() } }
         }
     }
-    // Never render an old source on a disabled or newly selected connection.
-    return if (active && config.visible && config.controlsEnabled) {
-        state.copy(nowPlaying = state.nowPlaying?.takeIf { it.source.packageName == config.sourcePackage })
-    } else PhoneMediaState()
+    Surface(Modifier.size(size), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+        Box(contentAlignment = Alignment.Center) {
+            val image = art
+            if (image != null) Image(image, contentDescription = "Album artwork",
+                modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            else Icon(Icons.Default.MusicNote, null, modifier = Modifier.size(size / 2))
+        }
+    }
 }
 
 @Composable
-internal fun PhoneNowPlayingCard(
-    now: PhoneNowPlaying,
-    onTransport: (PhoneNowPlaying, PhoneTransport) -> Boolean,
-    modifier: Modifier = Modifier
+internal fun LocalNowPlayingCard(
+    state: LocalPlaybackState, track: LocalAudioTrack?, controls: LocalPlaybackActions,
+    compact: Boolean = false, onOpen: (() -> Unit)? = null
 ) {
-    var error by remember(now.token) { mutableStateOf(false) }
-    val playAction = if (now.playing) PhoneTransport.PAUSE else PhoneTransport.PLAY
-    fun send(command: PhoneTransport) { error = !onTransport(now, command) }
-    Surface(modifier = modifier.fillMaxWidth().testTag("phone_music_now_playing"),
-        color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(24.dp)) {
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.primaryContainer,
-                    modifier = Modifier.size(58.dp)) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(30.dp))
-                    }
-                }
+    if (!state.activeHere) return
+    var dragging by remember(state.mediaId) { mutableStateOf<Float?>(null) }
+    val progress = if (state.durationMs > 0) (state.positionMs.toDouble() / state.durationMs).toFloat().coerceIn(0f, 1f) else 0f
+    Surface(Modifier.fillMaxWidth().testTag("phone_music_now_playing"),
+        shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth().then(if (onOpen != null) Modifier.clickable { onOpen() } else Modifier),
+                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                TrackArtwork(track, if (compact) 60.dp else 84.dp)
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text("Now playing · " + now.source.label, style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(now.title.ifBlank { "Track unavailable" }, style = MaterialTheme.typography.titleMedium,
+                    Text(if (state.buffering) "Buffering" else "Now playing", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary)
+                    Text(state.title.ifBlank { track?.title ?: "Audio track" }, style = MaterialTheme.typography.titleMedium,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (now.artist.isNotBlank()) Text(now.artist, style = MaterialTheme.typography.bodySmall,
+                    Text(state.artist.ifBlank { track?.artist.orEmpty().ifBlank { "Local music" } },
+                        style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!compact && state.album.isNotBlank()) Text(state.album, style = MaterialTheme.typography.bodySmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            if (!compact) {
+                Slider(value = dragging ?: progress, onValueChange = { dragging = it },
+                    onValueChangeFinished = {
+                        dragging?.let { controls.seek((it * state.durationMs.toDouble()).toLong()) }
+                        dragging = null
+                    }, enabled = state.canSeek && state.durationMs > 0,
+                    modifier = Modifier.testTag("phone_music_seek"))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(musicTime(dragging?.let { (it * state.durationMs.toDouble()).toLong() } ?: state.positionMs),
+                        style = MaterialTheme.typography.labelSmall)
+                    Text(if (state.durationMs > 0) musicTime(state.durationMs) else "—", style = MaterialTheme.typography.labelSmall)
+                }
+            } else if (state.durationMs > 0) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically) {
-                IconButton(enabled = now.supports(PhoneTransport.PREVIOUS), onClick = { send(PhoneTransport.PREVIOUS) }) {
-                    Icon(Icons.Default.SkipPrevious, "Previous track")
+                IconButton(enabled = state.hasPrevious, onClick = controls.previous) { Icon(Icons.Default.SkipPrevious, "Previous track") }
+                FilledIconButton(onClick = controls.toggle, modifier = Modifier.size(52.dp)) {
+                    Icon(if (state.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        if (state.playing) "Pause playback" else "Play")
                 }
-                FilledIconButton(enabled = now.supports(playAction), onClick = { send(playAction) }) {
-                    Icon(if (now.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        if (now.playing) "Pause playback" else "Play")
-                }
-                IconButton(enabled = now.supports(PhoneTransport.NEXT), onClick = { send(PhoneTransport.NEXT) }) {
-                    Icon(Icons.Default.SkipNext, "Next track")
-                }
+                IconButton(enabled = state.hasNext, onClick = controls.next) { Icon(Icons.Default.SkipNext, "Next track") }
             }
-            if (error) Text("This playback session changed or no longer accepts that command.",
-                color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            if (!compact) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically) {
+                IconToggleButton(checked = state.shuffle, onCheckedChange = { controls.shuffle() }) {
+                    Icon(Icons.Default.Shuffle, if (state.shuffle) "Turn shuffle off" else "Turn shuffle on",
+                        tint = if (state.shuffle) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                val repeatLabel = when (state.repeatMode) {
+                    Player.REPEAT_MODE_ALL -> "Repeat all"
+                    Player.REPEAT_MODE_ONE -> "Repeat one"
+                    else -> "Repeat off"
+                }
+                IconButton(onClick = controls.repeat) {
+                    Icon(if (state.repeatMode == Player.REPEAT_MODE_ONE) Icons.Default.RepeatOne else Icons.Default.Repeat,
+                        "$repeatLabel; change repeat mode",
+                        tint = if (state.repeatMode != Player.REPEAT_MODE_OFF) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                IconButton(onClick = controls.stop) { Icon(Icons.Default.Stop, "Stop playback") }
+            }
+            state.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }
 
+/** UI stays provider-independent at the action boundary. The current implementation is local only. */
 @Composable
 internal fun PhoneMusicPage(
-    config: PhoneMusicConfig,
-    media: PhoneMediaState,
-    onChange: (PhoneMusicConfig) -> Unit,
-    onOpenPlaylist: (String) -> Boolean,
-    onOpenMediaSettings: () -> Boolean,
-    onTransport: (PhoneNowPlaying, PhoneTransport) -> Boolean
+    config: PhoneMusicConfig, state: LocalPlaybackState, onChange: (PhoneMusicConfig) -> Unit,
+    onPlay: (List<LocalAudioTrack>, String?, Boolean) -> String?,
+    controls: LocalPlaybackActions
 ) {
-    var editing by rememberSaveable { mutableStateOf<String?>(null) }
-    var name by rememberSaveable { mutableStateOf("") }
-    var url by rememberSaveable { mutableStateOf("") }
-    var deleting by rememberSaveable { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val latest by rememberUpdatedState(config)
+    var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
+    var importTarget by rememberSaveable { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
-    fun edit(playlist: PhonePlaylist?) {
-        editing = playlist?.id ?: ""
-        name = playlist?.name.orEmpty()
-        url = playlist?.url.orEmpty()
+    var editName by rememberSaveable { mutableStateOf<String?>(null) }
+    var draftName by rememberSaveable { mutableStateOf("") }
+    var manage by rememberSaveable { mutableStateOf(false) }
+    var addExisting by rememberSaveable { mutableStateOf(false) }
+    var confirmDelete by rememberSaveable { mutableStateOf(false) }
+    var pendingRemove by rememberSaveable { mutableStateOf<String?>(null) }
+    val selected = config.playlists.find { it.id == playlistId }
+    val queue = config.queue(selected?.id)
+    val track = config.tracks.find { state.mediaId?.substringAfter(':') == it.id }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty() && !busy) {
+            val target = importTarget
+            busy = true
+            scope.launch {
+                try {
+                    val imported = importPhoneMusic(context, uris)
+                    val next = latest.importTracks(target, imported.tracks)
+                    onChange(next)
+                    val added = next.tracks.size - latest.tracks.size
+                    notice = "Imported $added new tracks; ${imported.skipped} files could not be opened."
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { notice = "The files could not be imported. Try selecting them again." }
+                finally { busy = false }
+            }
+        }
     }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-        .padding(horizontal = 16.dp, vertical = 12.dp).testTag("phone_music_page"),
-        verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("Music", style = MaterialTheme.typography.headlineLarge)
-        Text("Soundtrack", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
-        media.nowPlaying?.let { PhoneNowPlayingCard(it, onTransport) }
-        if (media.nowPlaying == null) Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(Icons.Default.MusicNote, contentDescription = null, modifier = Modifier.size(34.dp))
-                Text("Nothing connected", style = MaterialTheme.typography.titleMedium)
-                Text("Open a playlist in your music app. Playback stays in that app when you return to your story.",
-                    style = MaterialTheme.typography.bodyMedium)
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("Playlists", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
-            TextButton(enabled = config.playlists.size < PhoneMusicStore.MAX_PLAYLISTS,
-                onClick = { edit(null) }, modifier = Modifier.testTag("phone_music_add_playlist")) {
-                Text("Add playlist")
-            }
-        }
-        if (config.playlists.isEmpty()) Text("Save a playlist link for this world, or for this standalone story.",
-            style = MaterialTheme.typography.bodyMedium)
-        config.playlists.forEach { playlist ->
-            Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Icon(Icons.Default.MusicNote, contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(playlist.name, style = MaterialTheme.typography.titleMedium,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(runCatching { Uri.parse(playlist.url).host }.getOrNull().orEmpty(),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        TextButton(onClick = { edit(playlist) }) { Text("Edit") }
-                        TextButton(onClick = { deleting = playlist.id }) { Text("Remove") }
-                        TextButton(onClick = {
-                            notice = if (onOpenPlaylist(playlist.url)) null else "No app could open that playlist link."
-                        }, modifier = Modifier.testTag("phone_music_open_${playlist.id}")) { Text("Open") }
-                    }
-                }
-            }
-        }
-        HorizontalDivider()
-        Text("Playback connection", style = MaterialTheme.typography.titleMedium)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text("Android media controls")
-                Text("Optional. Choose an active music app below.", style = MaterialTheme.typography.bodySmall)
-            }
-            Switch(checked = config.controlsEnabled, onCheckedChange = {
-                onChange(config.copy(controlsEnabled = it, sourcePackage = if (it) config.sourcePackage else null))
-            }, modifier = Modifier.testTag("phone_music_enable_controls"))
-        }
-        Text("Android requires notification access to find other apps' media sessions. This is broad system access; Phone Lab does not read, save or send notification contents. You can revoke it at any time. Music is not story context.",
-            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OutlinedButton(onClick = {
-            notice = if (onOpenMediaSettings()) null else "Android notification access settings could not be opened."
-        }, modifier = Modifier.testTag("phone_music_access_settings")) {
-            Text("Manage Android notification access")
-        }
-        if (config.controlsEnabled) {
-            if (!media.granted) Text("Notification access has not been granted.", style = MaterialTheme.typography.bodyMedium)
-            else {
-                Text("Choose a playback source", style = MaterialTheme.typography.titleSmall)
-                if (media.sources.isEmpty()) Text("Start music in your player, then return here.", style = MaterialTheme.typography.bodyMedium)
-                media.sources.forEach { source ->
-                    val selected = config.sourcePackage == source.packageName
-                    FilterChip(selected = selected, onClick = { onChange(config.copy(sourcePackage = source.packageName)) },
-                        label = { Text(source.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                        modifier = Modifier.testTag("phone_music_source_${source.packageName}"))
-                }
-                if (config.sourcePackage != null) {
-                    if (media.nowPlaying == null) Text("The selected app has no active playback session.",
-                        style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = { onChange(config.copy(sourcePackage = null)) }) { Text("Disconnect source") }
-                }
-            }
-        }
-        notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-        Spacer(Modifier.height(16.dp))
+    fun play(id: String?, shuffle: Boolean) { notice = onPlay(queue, id, shuffle) }
+    fun select(id: String?) {
+        playlistId = id; manage = false; addExisting = false; confirmDelete = false; pendingRemove = null
     }
-    editing?.let { id ->
-        val validName = name.trim().length in 1..100
-        val validUrl = validatedPlaylistLink(url)
-        AlertDialog(onDismissRequest = { editing = null },
-            title = { Text(if (id.isEmpty()) "Add playlist" else "Edit playlist") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it.take(100) },
-                        label = { Text("Playlist name") }, singleLine = true,
-                        modifier = Modifier.testTag("phone_music_playlist_name"))
-                    OutlinedTextField(value = url, onValueChange = { url = it.take(2048) },
-                        label = { Text("HTTPS playlist link") }, singleLine = true,
-                        modifier = Modifier.testTag("phone_music_playlist_url"),
-                        isError = url.isNotBlank() && validUrl == null)
-                    if (url.isNotBlank() && validUrl == null) Text("Paste a valid HTTPS share link.",
-                        color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+
+    LazyColumn(Modifier.fillMaxSize().testTag("phone_music_page"),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item("now") {
+            if (state.activeHere) LocalNowPlayingCard(state, track, controls)
+            else Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(Icons.Default.MusicNote, null, modifier = Modifier.size(36.dp))
+                    Text("Your soundtrack", style = MaterialTheme.typography.headlineSmall)
+                    Text(if (state.playingElsewhere) "Another world’s soundtrack is playing. Use Android media controls or start a playlist here."
+                        else "Add your own audio files. Music can keep playing when you return to the story.",
+                        style = MaterialTheme.typography.bodyMedium)
+                    state.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
                 }
-            },
-            confirmButton = {
-                TextButton(enabled = validName && validUrl != null &&
-                    (if (id.isEmpty()) config.playlists.size < PhoneMusicStore.MAX_PLAYLISTS
-                     else config.playlists.any { it.id == id }),
-                    onClick = {
-                        val item = newPhonePlaylist(name, url)
-                        if (item != null) {
-                            val next = if (id.isEmpty()) config.playlists + item
-                                else config.playlists.map { if (it.id == id) item.copy(id = id) else it }
-                            onChange(config.copy(playlists = next))
-                            editing = null
-                        }
+            }
+        }
+        item("playlists") {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("Playlists", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+                TextButton(enabled = !busy && config.playlists.size < PhoneMusicStore.MAX_PLAYLISTS,
+                    onClick = { editName = ""; draftName = "" },
+                    modifier = Modifier.testTag("phone_music_create_playlist")) { Text("New playlist") }
+            }
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item("all") { FilterChip(selected = selected == null, onClick = { select(null) }, enabled = !busy,
+                    label = { Text("All tracks") }, modifier = Modifier.testTag("phone_music_all_tracks")) }
+                items(config.playlists, key = { it.id }) { list ->
+                    FilterChip(selected = selected?.id == list.id, onClick = { select(list.id) }, enabled = !busy,
+                        label = { Text(list.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                        modifier = Modifier.widthIn(max = 180.dp).testTag("phone_music_playlist_${list.id}"))
+                }
+            }
+        }
+        if (editName != null) item("editName") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(value = draftName, onValueChange = { draftName = it.take(100) },
+                    singleLine = true, label = { Text("Playlist name") }, modifier = Modifier.fillMaxWidth()
+                        .testTag("phone_music_playlist_name"))
+                Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { editName = null }) { Text("Cancel") }
+                    TextButton(enabled = draftName.isNotBlank(), onClick = {
+                        val id = editName
+                        val next = if (id.isNullOrEmpty()) config.createPlaylist(draftName)
+                            else config.renamePlaylist(id, draftName)
+                        if (id.isNullOrEmpty() && next.playlists.size > config.playlists.size) select(next.playlists.last().id)
+                        onChange(next); editName = null
                     }, modifier = Modifier.testTag("phone_music_save_playlist")) { Text("Save") }
-            },
-            dismissButton = { TextButton(onClick = { editing = null }) { Text("Cancel") } })
-    }
-    deleting?.let { id ->
-        AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Remove playlist?") },
-            text = { Text("Only the saved link is removed. Your music app's playlist is unchanged.") },
-            confirmButton = { TextButton(onClick = {
-                onChange(config.copy(playlists = config.playlists.filterNot { it.id == id }))
-                deleting = null
-            }, modifier = Modifier.testTag("phone_music_confirm_remove")) { Text("Remove") } },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } })
+                }
+            }
+        }
+        item("queueControls") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(selected?.name ?: "All tracks", style = MaterialTheme.typography.titleLarge)
+                        Text("${queue.size} tracks", style = MaterialTheme.typography.labelMedium)
+                    }
+                    IconButton(enabled = !busy, onClick = { manage = !manage },
+                        modifier = Modifier.testTag("phone_music_manage")) {
+                        Icon(Icons.Default.MoreVert, if (manage) "Close track management" else "Manage playlist")
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(enabled = state.connected && queue.isNotEmpty() && !busy, onClick = { play(null, false) },
+                        modifier = Modifier.weight(1f).testTag("phone_music_play_all")) {
+                        Icon(Icons.Default.PlayArrow, null); Spacer(Modifier.width(4.dp)); Text("Play")
+                    }
+                    OutlinedButton(enabled = state.connected && queue.isNotEmpty() && !busy, onClick = { play(null, true) },
+                        modifier = Modifier.weight(1f).testTag("phone_music_shuffle_all")) {
+                        Icon(Icons.Default.Shuffle, null); Spacer(Modifier.width(4.dp)); Text("Shuffle")
+                    }
+                }
+                OutlinedButton(enabled = !busy && config.tracks.size < PhoneMusicStore.MAX_TRACKS,
+                    onClick = { importTarget = selected?.id; picker.launch(arrayOf("audio/*")) },
+                    modifier = Modifier.fillMaxWidth().testTag("phone_music_import_files")) {
+                    Icon(Icons.Default.Add, null); Spacer(Modifier.width(6.dp)); Text("Add audio files")
+                }
+                if (busy) { LinearProgressIndicator(Modifier.fillMaxWidth()); Text("Reading selected audio files…") }
+                notice?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (selected != null && manage) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(enabled = !busy, onClick = { addExisting = !addExisting }) {
+                            Text(if (addExisting) "Done adding" else "Add from library")
+                        }
+                        TextButton(enabled = !busy, onClick = { editName = selected.id; draftName = selected.name }) { Text("Rename") }
+                        TextButton(enabled = !busy, onClick = { confirmDelete = true }) { Text("Delete") }
+                    }
+                    if (confirmDelete) Column {
+                        Text("Delete this playlist? The audio files and library will be kept.")
+                        Row {
+                            TextButton(onClick = { confirmDelete = false }) { Text("Cancel") }
+                            TextButton(onClick = {
+                                onChange(config.copy(playlists = config.playlists.filterNot { it.id == selected.id }))
+                                select(null)
+                            }) { Text("Delete playlist") }
+                        }
+                    }
+                }
+            }
+        }
+        if (addExisting && selected != null) {
+            val available = config.tracks.filterNot { it.id in selected.trackIds }
+            if (available.isEmpty()) item("nothingToAdd") { Text("All library tracks are already in this playlist.") }
+            items(available, key = { "add:" + it.id }) { song ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(song.title, modifier = Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    TextButton(onClick = { onChange(config.importTracks(selected.id, listOf(song))) }, enabled = !busy) {
+                        Text("Add")
+                    }
+                }
+            }
+        } else {
+            if (queue.isEmpty()) item("empty") { Text("No tracks here yet. Choose audio files to build your soundtrack.") }
+            items(queue, key = { it.id }) { song ->
+                val index = queue.indexOfFirst { it.id == song.id }
+                Column {
+                    Row(Modifier.fillMaxWidth().clickable(enabled = state.connected && !busy && !manage) { play(song.id, false) }
+                        .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Icon(if (state.activeHere && state.mediaId?.substringAfter(':') == song.id)
+                            Icons.Default.Equalizer else Icons.Default.MusicNote, null,
+                            tint = MaterialTheme.colorScheme.primary)
+                        Column(Modifier.weight(1f)) {
+                            Text(song.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(song.artist.ifBlank { "Local audio" }, style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        if (song.durationMs > 0) Text(musicTime(song.durationMs), style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (manage) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            IconButton(enabled = !busy && index > 0, onClick = { onChange(config.move(selected?.id, song.id, -1)) }) {
+                                Icon(Icons.Default.KeyboardArrowUp, "Move ${song.title} up")
+                            }
+                            IconButton(enabled = !busy && index < queue.lastIndex, onClick = { onChange(config.move(selected?.id, song.id, 1)) }) {
+                                Icon(Icons.Default.KeyboardArrowDown, "Move ${song.title} down")
+                            }
+                            IconButton(enabled = !busy, onClick = { pendingRemove = song.id }) {
+                                Icon(Icons.Default.Delete, "Remove ${song.title}")
+                            }
+                        }
+                        if (pendingRemove == song.id) Column {
+                            Text(if (selected == null) "Remove from this world’s library and playlists? The original file stays on your device."
+                                else "Remove from this playlist only?")
+                            Row {
+                                TextButton(onClick = { pendingRemove = null }) { Text("Cancel") }
+                                TextButton(onClick = {
+                                    onChange(config.removeTrack(selected?.id, song.id)); pendingRemove = null
+                                }, modifier = Modifier.testTag("phone_music_confirm_remove")) { Text("Remove") }
+                            }
+                        }
+                    }
+                    HorizontalDivider()
+                }
+            }
+        }
+        item("footer") {
+            Text("Only files you choose are accessible. No streaming accounts, notification access, or AI calls.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }

@@ -1,8 +1,7 @@
 package com.example.phone
 
 import android.content.Context
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.*
 import org.junit.Test
@@ -14,65 +13,63 @@ import org.robolectric.annotation.Config
 @Config(application = android.app.Application::class, sdk = [34])
 class PhoneMusicTest {
     private val context: Context get() = ApplicationProvider.getApplicationContext()
-
-    @Test fun linksRequireHttpsAndRejectUnsafeOrMalformedInputs() {
-        assertEquals("https://open.spotify.com/playlist/demo?si=example",
-            validatedPlaylistLink("  https://open.spotify.com/playlist/demo?si=example  "))
-        assertEquals("https://music.youtube.com/playlist?list=demo",
-            validatedPlaylistLink("https://music.youtube.com/playlist?list=demo"))
-        listOf("", "javascript:alert(1)", "file:///sdcard/music", "intent://play",
-            "http://example.com/list", "https://", "https://trusted.example@other.example/",
-            "https://example.com:8080/list", "https://example.com/a b",
-            "https://example.com/a\nb", "https://example.com/" + "a".repeat(2050)
-        ).forEach { assertNull(it, validatedPlaylistLink(it)) }
-        assertNull(newPhonePlaylist(" ", "https://example.com/list"))
-        assertNull(newPhonePlaylist("a".repeat(101), "https://example.com/list"))
+    private fun song(name: String): LocalAudioTrack {
+        val uri = "content://com.example.documents/document/$name"
+        return LocalAudioTrack(phoneMusicHash(uri), uri, name, "Artist", "Album", 123000)
     }
 
-    @Test fun worldsKeepIndependentPlaylistsAndVisibilityAcrossReopening() {
+    @Test fun libraryAndPlaylistsRemainWorldScopedAndPersistInOrder() {
         val first = "race-world"
         val second = "hero-world"
-        val solo = "story-only:sample"
-        val race = requireNotNull(newPhonePlaylist("Race Night", "https://example.com/race"))
-        val hero = requireNotNull(newPhonePlaylist("Agency playlist", "https://example.com/hero"))
+        val a = song("Midnight")
+        val b = song("Overdrive")
+        val config = PhoneMusicConfig().createPlaylist("Race Night")
+        val id = config.playlists.single().id
+        val imported = config.importTracks(id, listOf(a, b, a))
+        assertEquals(listOf(a, b), imported.tracks)
+        assertEquals(listOf(a, b), imported.queue(id))
+        val moved = imported.move(id, b.id, -1).renamePlaylist(id, "Race Night II")
+        assertEquals(listOf(b, a), moved.queue(id))
+        assertEquals(listOf(a, b), moved.queue(null))
         val store = PhoneMusicStore(context)
-        assertEquals(PhoneMusicConfig(), store.read(first))
-        store.write(first, PhoneMusicConfig(playlists = listOf(race), visible = false,
-            controlsEnabled = true, sourcePackage = "example.player"))
-        store.write(second, PhoneMusicConfig(playlists = listOf(hero)))
+        store.write(first, moved.copy(visible = false))
+        store.write(second, PhoneMusicConfig().importTracks(null, listOf(song("Agency"))))
         val reopened = PhoneMusicStore(context)
-        assertEquals(listOf(race), reopened.read(first).playlists)
-        assertFalse(reopened.read(first).visible)
-        assertEquals("example.player", reopened.read(first).sourcePackage)
-        assertEquals(listOf(hero), reopened.read(second).playlists)
-        assertEquals(PhoneMusicConfig(), reopened.read(solo))
-        reopened.write(first, reopened.read(first).copy(visible = true, controlsEnabled = false))
-        assertTrue(reopened.read(first).visible)
-        assertNull(reopened.read(first).sourcePackage)
-        assertEquals(listOf(race), reopened.read(first).playlists)
+        assertEquals(moved.copy(visible = false), reopened.read(first))
+        assertEquals("Agency", reopened.read(second).tracks.single().title)
+        assertEquals(PhoneMusicConfig(), reopened.read("story-only:standalone"))
     }
 
-    @Test fun inactiveOrUnapprovedBridgeNeverExposesMetadataOrSendsCommands() {
-        val bridge = PhoneMediaBridge(context)
-        assertEquals(PhoneMediaState(), bridge.snapshot(PhoneMusicConfig()))
-        assertEquals(PhoneMediaState(), bridge.snapshot(PhoneMusicConfig(visible = false, controlsEnabled = true)))
-        assertEquals(PhoneMediaState(), bridge.snapshot(PhoneMusicConfig(controlsEnabled = true)))
-        val session = MediaSession(context, "phone-music-test")
-        try {
-            val now = PhoneNowPlaying(PhoneMediaSource("example.player", "Example"),
-                session.sessionToken, "Sample", "Artist", false,
-                PlaybackState.ACTION_PLAY or PlaybackState.ACTION_SKIP_TO_NEXT)
-            assertTrue(now.supports(PhoneTransport.PLAY))
-            assertTrue(now.supports(PhoneTransport.NEXT))
-            assertFalse(now.supports(PhoneTransport.PAUSE))
-            assertFalse(now.supports(PhoneTransport.PREVIOUS))
-            assertFalse(bridge.send(PhoneMusicConfig(), now, PhoneTransport.PLAY))
-            assertFalse(bridge.send(PhoneMusicConfig(controlsEnabled = true,
-                sourcePackage = "another.player"), now, PhoneTransport.PLAY))
-            assertFalse(bridge.send(PhoneMusicConfig(controlsEnabled = true,
-                sourcePackage = "example.player"), now, PhoneTransport.PLAY))
-        } finally {
-            session.release()
+    @Test fun removingPlaylistMembershipDoesNotRemoveLibraryOrOtherMemberships() {
+        val a = song("A")
+        val b = song("B")
+        val start = PhoneMusicConfig().createPlaylist("Race").createPlaylist("Garage")
+        val first = start.playlists[0].id
+        val second = start.playlists[1].id
+        val loaded = start.importTracks(first, listOf(a,b)).importTracks(second, listOf(a))
+        val removed = loaded.removeTrack(first, a.id)
+        assertEquals(listOf(a,b), removed.tracks)
+        assertEquals(listOf(b), removed.queue(first))
+        assertEquals(listOf(a), removed.queue(second))
+        val fromLibrary = removed.removeTrack(null, a.id)
+        assertEquals(listOf(b), fromLibrary.tracks)
+        assertTrue(fromLibrary.queue(second).isEmpty())
+        assertEquals(loaded, loaded.move(first, a.id, -1))
+    }
+
+    @Test fun queueUsesDistinctWorldMediaIdsAndOnlyContentUrisQualify() {
+        val a = song("A")
+        val first = localMediaItems("one", listOf(a)).single()
+        val second = localMediaItems("two", listOf(a)).single()
+        assertNotEquals(first.mediaId, second.mediaId)
+        assertTrue(first.mediaId.startsWith(localMusicScope("one")))
+        assertEquals("A", first.mediaMetadata.title.toString())
+        assertTrue(isLocalMusicUri(Uri.parse(a.uri)))
+        assertFalse(hasLocalMusicGrant(context, Uri.parse(a.uri)))
+        for (uri in listOf("https://example.com/track.mp3", "file:///sdcard/music.mp3", "content:", "")) {
+            assertFalse(isLocalMusicUri(Uri.parse(uri)))
         }
+        assertEquals("2:03", musicTime(123000))
+        assertEquals("1:01:01", musicTime(3661000))
     }
 }

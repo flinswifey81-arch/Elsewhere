@@ -2,21 +2,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <application android:label="${phoneLabLabel}" tools:replace="android:label">
         <activity android:name=".MainActivity"
             android:label="${phoneLabLabel}" tools:replace="android:label" />
-        <!-- Explicit user grant is required. The listener never consumes notification contents. -->
-        <service android:name=".phone.PhoneMediaAccessService"
-            android:label="Phone Music playback controls"
-            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+        <service android:name=".phone.PhoneLocalPlaybackService"
+            android:foregroundServiceType="mediaPlayback"
             android:exported="false">
             <intent-filter>
-                <action android:name="android.service.notification.NotificationListenerService" />
+                <action android:name="androidx.media3.session.MediaSessionService" />
             </intent-filter>
-            <!-- This is a media-session controller, not a notification reader. -->
-            <meta-data android:name="android.service.notification.default_filter_types" android:value="" />
-            <meta-data android:name="android.service.notification.disabled_filter_types"
-                android:value="conversations|alerting|ongoing|silent" />
         </service>
         <service android:name=".phone.ProactivePhoneJob"
             android:permission="android.permission.BIND_JOB_SERVICE"

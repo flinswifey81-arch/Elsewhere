@@ -112,7 +112,6 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     val inbox = loaded?.getOrNull()
     val contact = inbox?.contacts?.find { it.id == contactId }
     val musicStore = remember(context.applicationContext) { PhoneMusicStore(context.applicationContext) }
-    val mediaBridge = remember(context.applicationContext) { PhoneMediaBridge(context.applicationContext) }
     val musicWorldId = inbox?.worldId
     var musicConfig by remember(musicWorldId) {
         mutableStateOf(musicWorldId?.let(musicStore::read) ?: PhoneMusicConfig(visible = false))
@@ -123,10 +122,19 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
         musicConfig = config
         if (!config.visible && section == "music") section = "home"
     }
-    val mediaState = rememberPhoneMediaState(mediaBridge, musicWorldId, musicConfig,
-        contact == null && section in listOf("home", "music"))
-    fun transport(now: PhoneNowPlaying, action: PhoneTransport): Boolean =
-        mediaBridge.send(musicConfig, now, action)
+    val musicActive = musicConfig.visible && musicWorldId != null &&
+        contact == null && section in listOf("home", "music")
+    val localPlayback = rememberLocalPlayback(musicActive && musicConfig.tracks.isNotEmpty())
+    val playbackState = rememberLocalPlaybackState(localPlayback, musicWorldId, musicActive)
+    val musicControls = LocalPlaybackActions(
+        toggle = { musicWorldId?.let(localPlayback::toggle) },
+        previous = { musicWorldId?.let(localPlayback::previous) },
+        next = { musicWorldId?.let(localPlayback::next) },
+        seek = { position -> musicWorldId?.let { localPlayback.seek(it, position) } },
+        shuffle = { musicWorldId?.let(localPlayback::shuffle) },
+        repeat = { musicWorldId?.let(localPlayback::repeat) },
+        stop = { musicWorldId?.let(localPlayback::stop) }
+    )
     LaunchedEffect(target) {
         ProactivePhoneSettings.arrivals.collect { (arrival, _) ->
             if (arrival == target) inboxRevision++
@@ -263,10 +271,11 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     }
                     section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
                     section == "music" && musicConfig.visible -> key(musicWorldId) {
-                        PhoneMusicPage(musicConfig, mediaState, ::updateMusic,
-                            onOpenPlaylist = { url -> openPhonePlaylist(context, url) },
-                            onOpenMediaSettings = { openPhoneMediaAccessSettings(context) },
-                            onTransport = ::transport)
+                        PhoneMusicPage(musicConfig, playbackState, ::updateMusic,
+                            onPlay = { queue, start, shuffle ->
+                                musicWorldId?.let { localPlayback.playQueue(it, queue, start, shuffle) }
+                                    ?: "This world is unavailable."
+                            }, controls = musicControls)
                     }
                     section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -296,8 +305,9 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             onRecent = { id -> section = "texts"; contactId = id },
                             musicVisible = musicConfig.visible,
                             onMusic = { section = "music" },
-                            nowPlaying = mediaState.nowPlaying,
-                            onTransport = ::transport
+                            localPlaybackState = playbackState,
+                            localTrack = musicConfig.tracks.find { playbackState.mediaId?.substringAfter(':') == it.id },
+                            musicControls = musicControls
                         )
                     }
                 }
@@ -321,8 +331,9 @@ internal fun PersonaPhoneLauncher(
     onRecent: (String) -> Unit = {},
     musicVisible: Boolean = false,
     onMusic: () -> Unit = {},
-    nowPlaying: PhoneNowPlaying? = null,
-    onTransport: (PhoneNowPlaying, PhoneTransport) -> Boolean = { _, _ -> false }
+    localPlaybackState: LocalPlaybackState = LocalPlaybackState(),
+    localTrack: LocalAudioTrack? = null,
+    musicControls: LocalPlaybackActions = LocalPlaybackActions()
 ) {
     val context = LocalContext.current
     val time by produceState(System.currentTimeMillis()) {
@@ -366,8 +377,8 @@ internal fun PersonaPhoneLauncher(
                     style = MaterialTheme.typography.displayLarge,
                     modifier = Modifier.testTag("phone_launcher_clock"))
                 Spacer(Modifier.height(28.dp))
-                if (musicVisible && nowPlaying != null) {
-                    PhoneNowPlayingCard(nowPlaying, onTransport)
+                if (musicVisible && localPlaybackState.activeHere) {
+                    LocalNowPlayingCard(localPlaybackState, localTrack, musicControls, compact = true, onOpen = onMusic)
                     Spacer(Modifier.height(20.dp))
                 }
                 if (recent != null && recent.latest != null) {

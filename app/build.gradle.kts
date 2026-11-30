@@ -168,6 +168,8 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(project(":phone-core"))
+  implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.session)
   add("phoneIntegrationImplementation", libs.androidx.compose.ui.test.manifest)
   implementation(platform(libs.androidx.compose.bom))
   // implementation(libs.accompanist.permissions)
