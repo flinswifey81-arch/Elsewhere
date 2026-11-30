@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <application>
+    <application android:label="${phoneLabLabel}" tools:replace="android:label">
+        <activity android:name=".MainActivity"
+            android:label="${phoneLabLabel}" tools:replace="android:label" />
         <service android:name=".phone.ProactivePhoneJob"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="true" />
