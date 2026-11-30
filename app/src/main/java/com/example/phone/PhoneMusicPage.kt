@@ -261,7 +261,7 @@ internal fun PhoneMusicPage(
             confirmButton = { TextButton(onClick = {
                 onChange(config.copy(playlists = config.playlists.filterNot { it.id == id }))
                 deleting = null
-            }) { Text("Remove") } },
+            }, modifier = Modifier.testTag("phone_music_confirm_remove")) { Text("Remove") } },
             dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } })
     }
 }
