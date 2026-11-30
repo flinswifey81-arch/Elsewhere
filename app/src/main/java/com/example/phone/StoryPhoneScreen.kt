@@ -35,12 +35,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -135,18 +137,14 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
             modifier = Modifier.fillMaxSize().imePadding(),
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                TopAppBar(
+                if (section != "home" || contact != null || inbox == null) TopAppBar(
                     title = {
                         if (contact != null) {
                             Row(verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                                 PhoneAvatar(contact.name, contactPortrait, size = 38.dp, header = true)
-                                Column {
-                                    Text(contact.name, style = MaterialTheme.typography.titleSmall,
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text("Private conversation", style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
-                                }
+                                Text(contact.name, style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         } else Text(when (section) {
                             "texts" -> "Contacts"
@@ -199,9 +197,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                 Icon(Icons.Default.Close, "Clear search")
                             } }) else null)
                         val filtered = inbox.contacts.filter { row ->
-                            listOf(row.name, row.introducedIn.orEmpty(),
-                                if (row.role == ContactRole.LEAD) "Story Character" else "NPC")
-                                .any { it.contains(search.trim(), ignoreCase = true) }
+                            row.name.contains(search.trim(), ignoreCase = true)
                         }
                         val recent = filtered.filter { it.latest != null }
                         val directory = filtered.filter { it.latest == null }.sortedBy { it.name.lowercase() }
@@ -231,11 +227,11 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                                     Text(row.name, style = MaterialTheme.typography.titleMedium,
                                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    val description = if (row.role == ContactRole.LEAD) "Story character" else "NPC"
-                                                    Text(row.latest?.text ?: listOfNotNull(description, row.introducedIn).joinToString(" · "),
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                                        style = MaterialTheme.typography.bodySmall)
+                                                    row.latest?.let { latest ->
+                                                        Text(latest.text, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                            style = MaterialTheme.typography.bodySmall)
+                                                    }
                                                 }
                                                 row.latest?.let { Text(phoneTime(it.timestamp), style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -249,29 +245,15 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     }
                     section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
                     section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook)
-                    else -> Box(Modifier.fillMaxSize().testTag("phone_launcher")) {
-                        PhoneWallpaperPanel(look, phoneAppearance.file(target.personaId), Modifier.fillMaxSize())
-                        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(22.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            val time by produceState(System.currentTimeMillis()) {
-                                while (true) {
-                                    value = System.currentTimeMillis()
-                                    kotlinx.coroutines.delay(60_000L)
-                                }
-                            }
-                            Text(phoneTime(time), color = Color.White, style = MaterialTheme.typography.displayMedium)
-                            Text("${persona.second}’s phone", color = Color.White, style = MaterialTheme.typography.headlineMedium)
-                            Text(if (inbox.campaignLinked) "Inside this playthrough" else "Inside this Story",
-                                color = Color.White.copy(alpha = .88f))
-                            Spacer(Modifier.height(12.dp))
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                PhoneAppTile("Texting", Icons.Default.ChatBubbleOutline, "phone_texting", Modifier.weight(1f)) { section = "texts" }
-                                if (look.pulseEnabled) PhoneAppTile("World Pulse", Icons.Default.Public,
-                                    "phone_world_pulse", Modifier.weight(1f)) { section = "pulse" }
-                                PhoneAppTile("Settings", Icons.Default.Settings, "phone_settings", Modifier.weight(1f)) { section = "settings" }
-                            }
-                        }
-                    }
+                    else -> PersonaPhoneLauncher(
+                        look = look,
+                        wallpaperPhoto = phoneAppearance.file(target.personaId),
+                        personaName = persona.second,
+                        onMessages = { section = "texts" },
+                        onPulse = { section = "pulse" },
+                        onSettings = { section = "settings" },
+                        onClose = onClose
+                    )
                 }
             }
         }
@@ -279,18 +261,105 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
 }
 
+/** A phone shell, not a second narrative engine. All routes use the existing phone actions. */
+@Composable
+internal fun PersonaPhoneLauncher(
+    look: PhoneLook,
+    wallpaperPhoto: File?,
+    personaName: String,
+    onMessages: () -> Unit,
+    onPulse: () -> Unit,
+    onSettings: () -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val time by produceState(System.currentTimeMillis()) {
+        while (true) {
+            value = System.currentTimeMillis()
+            kotlinx.coroutines.delay(60_000L)
+        }
+    }
+    // The device clock is display-only; it is not the narrative clock.
+    val date = remember(time, context) {
+        val locale = context.resources.configuration.locales[0]
+        val pattern = android.text.format.DateFormat.getBestDateTimePattern(locale, "EEE MMM d")
+        java.text.SimpleDateFormat(pattern, locale).format(Date(time))
+    }
+    Box(Modifier.fillMaxSize().testTag("phone_launcher")) {
+        PhoneWallpaperPanel(look, wallpaperPhoto, Modifier.fillMaxSize())
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(
+            Color.Black.copy(alpha = .65f), Color.Black.copy(alpha = .30f), Color.Black.copy(alpha = .65f)
+        ))))
+        Column(
+            Modifier.align(Alignment.Center).widthIn(max = 480.dp).fillMaxSize()
+                .padding(horizontal = 20.dp, vertical = 12.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("$personaName’s phone", color = Color.White,
+                    style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Surface(color = Color.Black.copy(alpha = .42f), shape = CircleShape) {
+                    IconButton(onClick = onClose, modifier = Modifier.testTag("phone_return_story")) {
+                        Icon(Icons.Default.Close, "Return to Story", tint = Color.White)
+                    }
+                }
+            }
+            Column(
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Spacer(Modifier.height(22.dp))
+                Text(date, color = Color.White, style = MaterialTheme.typography.titleMedium)
+                Text(phoneTime(time), color = Color.White,
+                    style = MaterialTheme.typography.displayLarge,
+                    modifier = Modifier.testTag("phone_launcher_clock"))
+                Spacer(Modifier.height(28.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+                    PhoneAppTile("Settings", Icons.Default.Settings, "phone_settings",
+                        Modifier.widthIn(max = 100.dp), onSettings)
+                }
+                Spacer(Modifier.height(20.dp))
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth().testTag("phone_launcher_dock"),
+                shape = RoundedCornerShape(28.dp),
+                color = Color.Black.copy(alpha = .46f)
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    PhoneAppTile("Messages", Icons.Default.ChatBubbleOutline, "phone_texting",
+                        Modifier.weight(1f), onMessages)
+                    if (look.pulseEnabled) PhoneAppTile("World Pulse", Icons.Default.Public,
+                        "phone_world_pulse", Modifier.weight(1f), onPulse)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun PhoneAppTile(title: String, icon: ImageVector, tag: String, modifier: Modifier, onOpen: () -> Unit) {
-    Card(onClick = onOpen, modifier = modifier.heightIn(min = 88.dp).testTag(tag),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = .94f))) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 5.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.primaryContainer) {
-                Icon(icon, contentDescription = null, modifier = Modifier.padding(10.dp).size(25.dp),
-                    tint = MaterialTheme.colorScheme.onPrimaryContainer)
+    Column(
+        modifier.clip(RoundedCornerShape(18.dp))
+            .clickable(role = Role.Button, onClick = onOpen)
+            .testTag(tag).padding(horizontal = 4.dp, vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.primary,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.size(56.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(icon, contentDescription = null, modifier = Modifier.size(28.dp))
             }
-            Text(title, style = MaterialTheme.typography.labelMedium,
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+        }
+        Surface(shape = RoundedCornerShape(8.dp), color = Color.Black.copy(alpha = .65f)) {
+            Text(title, color = Color.White, style = MaterialTheme.typography.labelMedium,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
         }
     }
 }
