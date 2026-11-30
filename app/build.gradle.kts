@@ -7,6 +7,8 @@ plugins {
 
 val legacyApplicationId = "com.aistudio.elsewhere.abwzy"
 val productionApplicationId = "com.aistudio.elsewhere.abwzy.v15"
+// Explicit opt-in: the immersion APK must never overwrite the normal Test installation.
+val phoneImmersionPreview = providers.environmentVariable("ELSEWHERE_PHONE_IMMERSION").orNull == "1"
 val testSigningValues = mapOf(
   "path" to System.getenv("ELSEWHERE_TEST_KEYSTORE_PATH"),
   "storePassword" to System.getenv("ELSEWHERE_TEST_STORE_PASSWORD"),
@@ -82,12 +84,13 @@ android {
     }
     create("phoneIntegration") {
       initWith(getByName("debug"))
-      applicationIdSuffix = ".test.lab"
-      versionNameSuffix = "-test-lab"
+      applicationIdSuffix = if (phoneImmersionPreview) ".test.lab.immersion" else ".test.lab"
+      versionNameSuffix = if (phoneImmersionPreview) "-phone-immersion" else "-test-lab"
+      manifestPlaceholders["phoneLabLabel"] = if (phoneImmersionPreview) "Elsewhere Phone Lab" else "Elsewhere Test"
       matchingFallbacks += listOf("debug")
       buildConfigField(
         "String", "BACKUP_IMPORT_SOURCE_APPLICATION_ID",
-        "\"$legacyApplicationId.test.phoneintegration\""
+        if (phoneImmersionPreview) "\"$legacyApplicationId.test.lab\"" else "\"$legacyApplicationId.test.phoneintegration\""
       )
       if (System.getenv("ELSEWHERE_LAB_UNSIGNED") == "1") signingConfig = null
       else signingConfigs.findByName("testing")?.let { signingConfig = it }
