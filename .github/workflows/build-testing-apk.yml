@@ -51,9 +51,10 @@ jobs:
           if [ "$sha" != "$GITHUB_SHA" ]; then
             gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" |
               jq -e '.status == "ahead" and (.total_commits <= 10)
-                and (.files | length > 0 and length <= 2)
+                and (.files | length > 0 and length <= 3)
                 and all(.files[]; .filename == ".github/workflows/build-testing-apk.yml"
-                  or .filename == "docs/PHONE_LAB_SIGNING.md")' >/dev/null || {
+                  or .filename == "docs/PHONE_LAB_SIGNING.md"
+                  or .filename == "qa/setup-phone-lab-signing.ps1")' >/dev/null || {
                 echo "::error::Current source has not passed the Phone Lab preview. Run or wait for its successful build before signing."
                 exit 1
               }
@@ -115,31 +116,31 @@ jobs:
           "$bt/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/phone-lab-aligned.apk"
           "$bt/zipalign" -c -P 16 4 "$RUNNER_TEMP/phone-lab-aligned.apk"
 
-      - name: Sign only the isolated APK with the permanent Test key
+      - name: Sign only the isolated APK with its dedicated permanent Lab key
         env:
-          TEST_KEYSTORE_BASE64: ${{ secrets.ELSEWHERE_TEST_KEYSTORE_BASE64 }}
-          TEST_STORE_PASSWORD: ${{ secrets.ELSEWHERE_TEST_STORE_PASSWORD }}
-          TEST_KEY_ALIAS: ${{ secrets.ELSEWHERE_TEST_KEY_ALIAS }}
-          TEST_KEY_PASSWORD: ${{ secrets.ELSEWHERE_TEST_KEY_PASSWORD }}
-          EXPECTED_TEST_CERT: ${{ vars.ELSEWHERE_TEST_CERT_SHA256 }}
+          LAB_KEYSTORE_BASE64: ${{ secrets.ELSEWHERE_PHONE_LAB_KEYSTORE_BASE64 }}
+          LAB_STORE_PASSWORD: ${{ secrets.ELSEWHERE_PHONE_LAB_STORE_PASSWORD }}
+          LAB_KEY_ALIAS: ${{ secrets.ELSEWHERE_PHONE_LAB_KEY_ALIAS }}
+          LAB_KEY_PASSWORD: ${{ secrets.ELSEWHERE_PHONE_LAB_KEY_PASSWORD }}
+          EXPECTED_LAB_CERT: ${{ vars.ELSEWHERE_PHONE_LAB_CERT_SHA256 }}
           SOURCE_SHA: ${{ steps.preview.outputs.source_sha }}
           VERSION_CODE: ${{ steps.preview.outputs.version_code }}
           PREVIEW_RUN: ${{ steps.preview.outputs.run_id }}
         run: |
           set -euo pipefail
           # Never use production credentials, or fall back to an ephemeral debug key.
-          for value in TEST_KEYSTORE_BASE64 TEST_STORE_PASSWORD TEST_KEY_ALIAS TEST_KEY_PASSWORD; do
+          for value in LAB_KEYSTORE_BASE64 LAB_STORE_PASSWORD LAB_KEY_ALIAS LAB_KEY_PASSWORD; do
             if [ -z "${!value}" ]; then
-              echo "::error::Missing permanent Test signing secret: $value. Configure the existing Test signer; do not substitute the production key."
+              echo "::error::Missing dedicated Phone Lab signing secret: $value. Run the owner setup in docs/PHONE_LAB_SIGNING.md."
               exit 1
             fi
           done
           umask 077
           key=$(mktemp "$RUNNER_TEMP/phone-lab-key.XXXXXXXX")
           trap 'rm -f "$key"' EXIT
-          printf '%s' "$TEST_KEYSTORE_BASE64" | base64 --decode > "$key"
-          unset TEST_KEYSTORE_BASE64
-          cert=$(keytool -exportcert -keystore "$key" -storepass:env TEST_STORE_PASSWORD -alias "$TEST_KEY_ALIAS" |
+          printf '%s' "$LAB_KEYSTORE_BASE64" | base64 --decode > "$key"
+          unset LAB_KEYSTORE_BASE64
+          cert=$(keytool -exportcert -keystore "$key" -storepass:env LAB_STORE_PASSWORD -alias "$LAB_KEY_ALIAS" |
             sha256sum | awk '{print $1}')
           [[ "$cert" =~ ^[0-9a-f]{64}$ ]]
           # Frozen historical production certificate; must never sign this lab.
@@ -148,16 +149,21 @@ jobs:
             echo "::error::Refusing production signing identity."
             exit 1
           fi
-          if [ -n "$EXPECTED_TEST_CERT" ]; then
-            expected_cert=$(printf '%s' "$EXPECTED_TEST_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
-            test "$cert" = "$expected_cert"
+          expected_cert=$(printf '%s' "$EXPECTED_LAB_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [[ ! "$expected_cert" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set the public ELSEWHERE_PHONE_LAB_CERT_SHA256 Actions variable using the owner setup instructions."
+            exit 1
+          fi
+          if [ "$cert" != "$expected_cert" ]; then
+            echo "::error::Phone Lab key does not match its pinned certificate. Refusing to sign."
+            exit 1
           fi
           bt="$ANDROID_HOME/build-tools/36.0.0"
           out="$RUNNER_TEMP/phone-lab-signed"
           mkdir -p "$out"
           apk="$out/Elsewhere-Phone-Lab.apk"
-          "$bt/apksigner" sign --ks "$key" --ks-key-alias "$TEST_KEY_ALIAS" \
-            --ks-pass env:TEST_STORE_PASSWORD --key-pass env:TEST_KEY_PASSWORD \
+          "$bt/apksigner" sign --ks "$key" --ks-key-alias "$LAB_KEY_ALIAS" \
+            --ks-pass env:LAB_STORE_PASSWORD --key-pass env:LAB_KEY_PASSWORD \
             --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
             --out "$apk" "$RUNNER_TEMP/phone-lab-aligned.apk"
           "$bt/apksigner" verify --verbose --print-certs "$apk" > "$out/SIGNATURE.txt"
@@ -175,7 +181,7 @@ jobs:
           printf '%s\n' "$PREVIEW_RUN" > "$out/PREVIEW-RUN"
           printf '%s\n' "$cert" > "$out/SIGNER-SHA256"
           (cd "$out" && sha256sum Elsewhere-Phone-Lab.apk > SHA256SUMS)
-          printf '### Signed Phone Lab\n\nSource: `%s`\n\nVersion code: %s\n\nTest signer SHA-256: `%s`\n' \
+          printf '### Signed Phone Lab\n\nSource: `%s`\n\nVersion code: %s\n\nPhone Lab signer SHA-256: `%s`\n' \
             "$SOURCE_SHA" "$VERSION_CODE" "$cert" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload installable Phone Lab (never a production release)
