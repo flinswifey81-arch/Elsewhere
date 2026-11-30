@@ -6,6 +6,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import com.example.ui.screens.ChatDetailScreen
 import androidx.compose.ui.test.junit4.createComposeRule
+import com.github.takahirom.roborazzi.captureRoboImage
 import com.example.data.model.EngineDefaultsEntity
 import com.example.data.model.ManualCharacterFields
 import com.example.data.model.ManualPersonaFields
@@ -154,7 +155,9 @@ class RedesignStoryPhoneTest {
         compose.onNodeWithText("A moment passes before", substring = true).assertDoesNotExist()
         compose.onNodeWithContentDescription("Phone home").performClick()
         awaitTag("phone_recent_widget")
-        compose.onNodeWithTag("phone_recent_widget").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("phone_recent_widget").assertIsDisplayed()
+        compose.onRoot().captureRoboImage(filePath = "build/outputs/roborazzi/ui-review/redesign_phone_launcher_immersion.png")
+        compose.onNodeWithTag("phone_recent_widget").performClick()
         awaitTag("phone_text_composer")
         compose.waitUntil(10000) {
             compose.onAllNodesWithText("Meet me in the garage.").fetchSemanticsNodes().isNotEmpty()
