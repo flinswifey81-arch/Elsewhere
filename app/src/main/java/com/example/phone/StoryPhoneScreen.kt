@@ -245,15 +245,20 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     }
                     section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
                     section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook)
-                    else -> PersonaPhoneLauncher(
+                    else -> {
+                        val recent = inbox.contacts.filter { it.latest != null }.maxByOrNull { it.latest!!.timestamp }
+                        PersonaPhoneLauncher(
                         look = look,
                         wallpaperPhoto = phoneAppearance.file(target.personaId),
                         personaName = persona.second,
                         onMessages = { section = "texts" },
                         onPulse = { section = "pulse" },
                         onSettings = { section = "settings" },
-                        onClose = onClose
+                        onClose = onClose,
+                        recent = recent,
+                        onRecent = { id -> section = "texts"; contactId = id }
                     )
+                    }
                 }
             }
         }
@@ -270,7 +275,9 @@ internal fun PersonaPhoneLauncher(
     onMessages: () -> Unit,
     onPulse: () -> Unit,
     onSettings: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    recent: StoryPhoneActions.Contact? = null,
+    onRecent: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val time by produceState(System.currentTimeMillis()) {
@@ -314,6 +321,32 @@ internal fun PersonaPhoneLauncher(
                     style = MaterialTheme.typography.displayLarge,
                     modifier = Modifier.testTag("phone_launcher_clock"))
                 Spacer(Modifier.height(28.dp))
+                if (recent != null && recent.latest != null) {
+                    val latest = recent.latest
+                    Surface(
+                        onClick = { onRecent(recent.id) },
+                        modifier = Modifier.fillMaxWidth().testTag("phone_recent_widget"),
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = .96f)
+                    ) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Default.ChatBubbleOutline, contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                Text("Messages", style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(phoneTime(latest.timestamp), style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Text(recent.name, style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(latest.text, style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    Spacer(Modifier.height(20.dp))
+                }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
                     PhoneAppTile("Settings", Icons.Default.Settings, "phone_settings",
                         Modifier.widthIn(max = 100.dp), onSettings)
