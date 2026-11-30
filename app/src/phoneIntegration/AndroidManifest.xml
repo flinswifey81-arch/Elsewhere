@@ -5,6 +5,15 @@
     <application android:label="${phoneLabLabel}" tools:replace="android:label">
         <activity android:name=".MainActivity"
             android:label="${phoneLabLabel}" tools:replace="android:label" />
+        <!-- Explicit user grant is required. The listener never consumes notification contents. -->
+        <service android:name=".phone.PhoneMediaAccessService"
+            android:label="Phone Music playback controls"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
         <service android:name=".phone.ProactivePhoneJob"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="true" />
