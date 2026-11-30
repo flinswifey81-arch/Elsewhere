@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -110,6 +111,22 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val inbox = loaded?.getOrNull()
     val contact = inbox?.contacts?.find { it.id == contactId }
+    val musicStore = remember(context.applicationContext) { PhoneMusicStore(context.applicationContext) }
+    val mediaBridge = remember(context.applicationContext) { PhoneMediaBridge(context.applicationContext) }
+    val musicWorldId = inbox?.worldId
+    var musicConfig by remember(musicWorldId) {
+        mutableStateOf(musicWorldId?.let(musicStore::read) ?: PhoneMusicConfig(visible = false))
+    }
+    fun updateMusic(config: PhoneMusicConfig) {
+        val worldId = musicWorldId ?: return
+        musicStore.write(worldId, config)
+        musicConfig = config
+        if (!config.visible && section == "music") section = "home"
+    }
+    val mediaState = rememberPhoneMediaState(mediaBridge, musicWorldId, musicConfig,
+        contact == null && section in listOf("home", "music"))
+    fun transport(now: PhoneNowPlaying, action: PhoneTransport): Boolean =
+        mediaBridge.send(musicConfig, now, action)
     LaunchedEffect(target) {
         ProactivePhoneSettings.arrivals.collect { (arrival, _) ->
             if (arrival == target) inboxRevision++
@@ -150,6 +167,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             "texts" -> "Contacts"
                             "pulse" -> "World Pulse"
                             "settings" -> "Phone Settings"
+                            "music" -> "Music"
                             else -> "Persona’s Phone"
                         })
                     },
@@ -244,7 +262,25 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                         }
                     }
                     section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
-                    section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook)
+                    section == "music" && musicConfig.visible -> key(musicWorldId) {
+                        PhoneMusicPage(musicConfig, mediaState, ::updateMusic,
+                            onOpenPlaylist = { url -> openPhonePlaylist(context, url) },
+                            onOpenMediaSettings = { openPhoneMediaAccessSettings(context) },
+                            onTransport = ::transport)
+                    }
+                    section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Show Music")
+                                Text("Applies to this world or standalone story. Hiding Music keeps saved playlists.",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(checked = musicConfig.visible, onCheckedChange = {
+                                updateMusic(musicConfig.copy(visible = it))
+                            }, modifier = Modifier.testTag("phone_enable_music"))
+                        }
+                    }
                     else -> {
                         val recent = inbox.contacts.filter { it.latest != null }
                             .maxByOrNull { it.latest?.timestamp ?: Long.MIN_VALUE }
@@ -257,7 +293,11 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             onSettings = { section = "settings" },
                             onClose = onClose,
                             recent = recent,
-                            onRecent = { id -> section = "texts"; contactId = id }
+                            onRecent = { id -> section = "texts"; contactId = id },
+                            musicVisible = musicConfig.visible,
+                            onMusic = { section = "music" },
+                            nowPlaying = mediaState.nowPlaying,
+                            onTransport = ::transport
                         )
                     }
                 }
@@ -278,7 +318,11 @@ internal fun PersonaPhoneLauncher(
     onSettings: () -> Unit,
     onClose: () -> Unit,
     recent: StoryPhoneActions.Contact? = null,
-    onRecent: (String) -> Unit = {}
+    onRecent: (String) -> Unit = {},
+    musicVisible: Boolean = false,
+    onMusic: () -> Unit = {},
+    nowPlaying: PhoneNowPlaying? = null,
+    onTransport: (PhoneNowPlaying, PhoneTransport) -> Boolean = { _, _ -> false }
 ) {
     val context = LocalContext.current
     val time by produceState(System.currentTimeMillis()) {
@@ -322,6 +366,10 @@ internal fun PersonaPhoneLauncher(
                     style = MaterialTheme.typography.displayLarge,
                     modifier = Modifier.testTag("phone_launcher_clock"))
                 Spacer(Modifier.height(28.dp))
+                if (musicVisible && nowPlaying != null) {
+                    PhoneNowPlayingCard(nowPlaying, onTransport)
+                    Spacer(Modifier.height(20.dp))
+                }
                 if (recent != null && recent.latest != null) {
                     val latest = recent.latest
                     Surface(
@@ -368,6 +416,8 @@ internal fun PersonaPhoneLauncher(
                         Modifier.weight(1f), onMessages)
                     if (look.pulseEnabled) PhoneAppTile("World Pulse", Icons.Default.Public,
                         "phone_world_pulse", Modifier.weight(1f), onPulse)
+                    if (musicVisible) PhoneAppTile("Music", Icons.Default.MusicNote,
+                        "phone_music", Modifier.weight(1f), onMusic)
                 }
             }
         }
