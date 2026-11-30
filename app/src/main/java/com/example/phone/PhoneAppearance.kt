@@ -149,7 +149,8 @@ internal fun PersonaPhoneTheme(look: PhoneLook, content: @Composable () -> Unit)
         surfaceContainerHigh = Color(0xFFE8EDF8), primaryContainer = Color(0xFFDDE6FF),
         onPrimaryContainer = Color(0xFF151B34), onBackground = Color(0xFF12182A)
     )
-    MaterialTheme(colorScheme = scheme, content = content)
+    // A Persona's device uses its own system typography, not Elsewhere's story typography.
+    MaterialTheme(colorScheme = scheme, typography = Typography(), content = content)
 }
 
 internal fun contrast(first: Color, second: Color): Float {
