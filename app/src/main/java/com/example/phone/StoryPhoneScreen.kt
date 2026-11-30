@@ -246,18 +246,19 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
                     section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook)
                     else -> {
-                        val recent = inbox.contacts.filter { it.latest != null }.maxByOrNull { it.latest!!.timestamp }
+                        val recent = inbox.contacts.filter { it.latest != null }
+                            .maxByOrNull { it.latest?.timestamp ?: Long.MIN_VALUE }
                         PersonaPhoneLauncher(
-                        look = look,
-                        wallpaperPhoto = phoneAppearance.file(target.personaId),
-                        personaName = persona.second,
-                        onMessages = { section = "texts" },
-                        onPulse = { section = "pulse" },
-                        onSettings = { section = "settings" },
-                        onClose = onClose,
-                        recent = recent,
-                        onRecent = { id -> section = "texts"; contactId = id }
-                    )
+                            look = look,
+                            wallpaperPhoto = phoneAppearance.file(target.personaId),
+                            personaName = persona.second,
+                            onMessages = { section = "texts" },
+                            onPulse = { section = "pulse" },
+                            onSettings = { section = "settings" },
+                            onClose = onClose,
+                            recent = recent,
+                            onRecent = { id -> section = "texts"; contactId = id }
+                        )
                     }
                 }
             }
@@ -289,7 +290,7 @@ internal fun PersonaPhoneLauncher(
     // The device clock is display-only; it is not the narrative clock.
     val date = remember(time, context) {
         val locale = context.resources.configuration.locales[0]
-        val pattern = android.text.format.DateFormat.getBestDateTimePattern(locale, "EEE MMM d")
+        val pattern = android.text.format.DateFormat.getBestDateTimePattern(locale, "EEEMMMd")
         java.text.SimpleDateFormat(pattern, locale).format(Date(time))
     }
     Box(Modifier.fillMaxSize().testTag("phone_launcher")) {
