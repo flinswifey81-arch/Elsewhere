@@ -1,78 +1,195 @@
 name: Build Android Testing APK
 
+# This branch's implementation signs an already-verified Phone Lab artifact.
+# The workflow's existing default-branch registration makes it manually dispatchable
+# without a change to main. Never merge this branch-specific replacement to main.
 on:
   workflow_dispatch:
 
+run-name: Sign Elsewhere Phone Lab (${{ github.ref_name }})
+
 permissions:
+  actions: read
   contents: read
 
+concurrency:
+  group: phone-lab-manual-signing
+  cancel-in-progress: false
+
 jobs:
-  build-testing-apk:
-    name: Build Elsewhere Test APK
+  sign-phone-lab:
+    name: Sign verified Elsewhere Phone Lab APK
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-
+    timeout-minutes: 15
     steps:
-      - name: Check out selected branch
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref }}
-          persist-credentials: false
+      - name: Require the isolated Phone Lab branch
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "flinswifey81-arch/Elsewhere"
+          test "$GITHUB_REF" = "refs/heads/work/persona-phone-immersion"
+          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
 
-      - name: Set up Java
-        uses: actions/setup-java@v4
+      - name: Resolve a successful Phone Lab preview from the same source
+        id: preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          run=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/435154110/runs" \
+            -f branch=work/persona-phone-immersion -f status=success -f event=push -F per_page=10 |
+            jq -ce '.workflow_runs | map(select(.head_branch == "work/persona-phone-immersion"
+              and .event == "push" and .status == "completed" and .conclusion == "success"
+              and .workflow_id == 435154110
+              and .path == ".github/workflows/persona-phone-immersion-preview.yml"
+              and .head_repository.full_name == "flinswifey81-arch/Elsewhere")) | first // error("No successful preview")')
+          run_id=$(jq -r '.id' <<< "$run")
+          sha=$(jq -r '.head_sha' <<< "$run")
+          number=$(jq -r '.run_number' <<< "$run")
+          [[ "$run_id" =~ ^[0-9]+$ && "$number" =~ ^[0-9]+$ && "$sha" =~ ^[0-9a-f]{40}$ ]]
+          # Allow signing/docs-only changes after the last passing app build.
+          # Otherwise refuse to sign an older APK in place of the current app.
+          if [ "$sha" != "$GITHUB_SHA" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/compare/$sha...$GITHUB_SHA" |
+              jq -e '.status == "ahead" and (.total_commits <= 10)
+                and (.files | length > 0 and length <= 2)
+                and all(.files[]; .filename == ".github/workflows/build-testing-apk.yml"
+                  or .filename == "docs/PHONE_LAB_SIGNING.md")' >/dev/null || {
+                echo "::error::Current source has not passed the Phone Lab preview. Run or wait for its successful build before signing."
+                exit 1
+              }
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" |
+            jq -e '[.artifacts[] | select(.name == "Elsewhere-Phone-Lab-Signing-Input-Not-Installable" and .expired == false)] | length == 1' >/dev/null || {
+              echo "::error::Signing input is missing or expired. Re-run the successful preview."
+              exit 1
+            }
+          printf 'run_id=%s\nsource_sha=%s\nversion_code=%s\n' "$run_id" "$sha" "$((1000 + number))" >> "$GITHUB_OUTPUT"
+          printf 'Selected preview %s, source %s\n' "$run_id" "$sha"
+
+      - name: Download verified unsigned signing input
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ steps.preview.outputs.run_id }}
+          name: Elsewhere-Phone-Lab-Signing-Input-Not-Installable
+          path: ${{ runner.temp }}/phone-lab-input
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: '21'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v4
+      - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
 
-      - name: Install required Android SDK packages
-        run: sdkmanager "platforms;android-36.1" "build-tools;36.0.0"
+      - name: Install signing and alignment tools
+        run: sdkmanager 'build-tools;36.0.0'
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          cache-read-only: true
+      - name: Validate source, checksum, package, version and unsigned status
+        env:
+          SOURCE_SHA: ${{ steps.preview.outputs.source_sha }}
+          VERSION_CODE: ${{ steps.preview.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          input="$RUNNER_TEMP/phone-lab-input"
+          apk="$input/Elsewhere-Phone-Lab-UNSIGNED.apk"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          test -s "$apk"
+          test "$(cat "$input/SOURCE-COMMIT")" = "$SOURCE_SHA"
+          test "$(cat "$input/VERSION-CODE")" = "$VERSION_CODE"
+          read -r expected filename extra < "$input/SHA256SUMS"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          test "$filename" = "Elsewhere-Phone-Lab-UNSIGNED.apk"
+          test -z "${extra:-}"
+          test "$(sha256sum "$apk" | awk '{print $1}')" = "$expected"
+          "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/phone-lab-badging"
+          grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab.immersion' versionCode='$VERSION_CODE'" "$RUNNER_TEMP/phone-lab-badging"
+          grep -Fx "application-label:'Elsewhere Phone Lab'" "$RUNNER_TEMP/phone-lab-badging"
+          grep -Fx 'application-debuggable' "$RUNNER_TEMP/phone-lab-badging"
+          if "$bt/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo "::error::Expected an unsigned input."
+            exit 1
+          fi
+          "$bt/zipalign" -P 16 -f 4 "$apk" "$RUNNER_TEMP/phone-lab-aligned.apk"
+          "$bt/zipalign" -c -P 16 4 "$RUNNER_TEMP/phone-lab-aligned.apk"
 
-      - name: Restore dedicated testing signing key
+      - name: Sign only the isolated APK with the permanent Test key
         env:
           TEST_KEYSTORE_BASE64: ${{ secrets.ELSEWHERE_TEST_KEYSTORE_BASE64 }}
           TEST_STORE_PASSWORD: ${{ secrets.ELSEWHERE_TEST_STORE_PASSWORD }}
           TEST_KEY_ALIAS: ${{ secrets.ELSEWHERE_TEST_KEY_ALIAS }}
           TEST_KEY_PASSWORD: ${{ secrets.ELSEWHERE_TEST_KEY_PASSWORD }}
+          EXPECTED_TEST_CERT: ${{ vars.ELSEWHERE_TEST_CERT_SHA256 }}
+          SOURCE_SHA: ${{ steps.preview.outputs.source_sha }}
+          VERSION_CODE: ${{ steps.preview.outputs.version_code }}
+          PREVIEW_RUN: ${{ steps.preview.outputs.run_id }}
         run: |
+          set -euo pipefail
+          # Never use production credentials, or fall back to an ephemeral debug key.
           for value in TEST_KEYSTORE_BASE64 TEST_STORE_PASSWORD TEST_KEY_ALIAS TEST_KEY_PASSWORD; do
             if [ -z "${!value}" ]; then
-              echo "Missing required testing-signing secret: $value" >&2
+              echo "::error::Missing permanent Test signing secret: $value. Configure the existing Test signer; do not substitute the production key."
               exit 1
             fi
           done
           umask 077
-          printf '%s' "$TEST_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/elsewhere-test.jks"
-
-      - name: Build separately installable testing APK
-        env:
-          ELSEWHERE_TEST_KEYSTORE_PATH: ${{ runner.temp }}/elsewhere-test.jks
-          ELSEWHERE_TEST_STORE_PASSWORD: ${{ secrets.ELSEWHERE_TEST_STORE_PASSWORD }}
-          ELSEWHERE_TEST_KEY_ALIAS: ${{ secrets.ELSEWHERE_TEST_KEY_ALIAS }}
-          ELSEWHERE_TEST_KEY_PASSWORD: ${{ secrets.ELSEWHERE_TEST_KEY_PASSWORD }}
-        run: bash ./gradlew :app:assembleSandbox --no-daemon --no-configuration-cache
-
-      - name: Remove temporary testing signing key
-        if: always()
-        run: |
-          if [ -f "$RUNNER_TEMP/elsewhere-test.jks" ]; then
-            shred --remove "$RUNNER_TEMP/elsewhere-test.jks" 2>/dev/null || rm -f "$RUNNER_TEMP/elsewhere-test.jks"
+          key=$(mktemp "$RUNNER_TEMP/phone-lab-key.XXXXXXXX")
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$TEST_KEYSTORE_BASE64" | base64 --decode > "$key"
+          unset TEST_KEYSTORE_BASE64
+          cert=$(keytool -exportcert -keystore "$key" -storepass:env TEST_STORE_PASSWORD -alias "$TEST_KEY_ALIAS" |
+            sha256sum | awk '{print $1}')
+          [[ "$cert" =~ ^[0-9a-f]{64}$ ]]
+          # Frozen historical production certificate; must never sign this lab.
+          production_cert=7c1fa02f0732d179d509d5333afa40933743e3c5dc8b70ef0aff2607c1e759f5
+          if [ "$cert" = "$production_cert" ]; then
+            echo "::error::Refusing production signing identity."
+            exit 1
           fi
+          if [ -n "$EXPECTED_TEST_CERT" ]; then
+            expected_cert=$(printf '%s' "$EXPECTED_TEST_CERT" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+            test "$cert" = "$expected_cert"
+          fi
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          out="$RUNNER_TEMP/phone-lab-signed"
+          mkdir -p "$out"
+          apk="$out/Elsewhere-Phone-Lab.apk"
+          "$bt/apksigner" sign --ks "$key" --ks-key-alias "$TEST_KEY_ALIAS" \
+            --ks-pass env:TEST_STORE_PASSWORD --key-pass env:TEST_KEY_PASSWORD \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
+            --out "$apk" "$RUNNER_TEMP/phone-lab-aligned.apk"
+          "$bt/apksigner" verify --verbose --print-certs "$apk" > "$out/SIGNATURE.txt"
+          grep -Fx 'Number of signers: 1' "$out/SIGNATURE.txt"
+          grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' "$out/SIGNATURE.txt"
+          signed_cert=$(awk '/^Signer #1 certificate SHA-256 digest: / {print $NF}' "$out/SIGNATURE.txt")
+          test "$signed_cert" = "$cert"
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          "$bt/aapt" dump badging "$apk" > "$out/APK-IDENTITY.txt"
+          grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab.immersion' versionCode='$VERSION_CODE'" "$out/APK-IDENTITY.txt"
+          grep -Fx "application-label:'Elsewhere Phone Lab'" "$out/APK-IDENTITY.txt"
+          grep -Fx 'application-debuggable' "$out/APK-IDENTITY.txt"
+          printf '%s\n' "$SOURCE_SHA" > "$out/SOURCE-COMMIT"
+          printf '%s\n' "$VERSION_CODE" > "$out/VERSION-CODE"
+          printf '%s\n' "$PREVIEW_RUN" > "$out/PREVIEW-RUN"
+          printf '%s\n' "$cert" > "$out/SIGNER-SHA256"
+          (cd "$out" && sha256sum Elsewhere-Phone-Lab.apk > SHA256SUMS)
+          printf '### Signed Phone Lab\n\nSource: `%s`\n\nVersion code: %s\n\nTest signer SHA-256: `%s`\n' \
+            "$SOURCE_SHA" "$VERSION_CODE" "$cert" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload testing APK
+      - name: Upload installable Phone Lab (never a production release)
         uses: actions/upload-artifact@v4
         with:
-          name: Elsewhere-Test-APK
-          path: app/build/outputs/apk/sandbox/app-sandbox.apk
+          name: Elsewhere-Phone-Lab-APK
+          path: |
+            ${{ runner.temp }}/phone-lab-signed/Elsewhere-Phone-Lab.apk
+            ${{ runner.temp }}/phone-lab-signed/SIGNATURE.txt
+            ${{ runner.temp }}/phone-lab-signed/APK-IDENTITY.txt
+            ${{ runner.temp }}/phone-lab-signed/SOURCE-COMMIT
+            ${{ runner.temp }}/phone-lab-signed/VERSION-CODE
+            ${{ runner.temp }}/phone-lab-signed/PREVIEW-RUN
+            ${{ runner.temp }}/phone-lab-signed/SIGNER-SHA256
+            ${{ runner.temp }}/phone-lab-signed/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
