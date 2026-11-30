@@ -188,6 +188,12 @@ internal fun PhoneLocalImage(source: File, modifier: Modifier, revision: Long? =
 @Composable
 internal fun PhoneAppearancePage(
     persona: String, name: String, look: PhoneLook, store: PhoneAppearanceStore, onChange: (PhoneLook) -> Unit
+) = PhoneAppearancePage(persona, name, look, store, onChange, {})
+
+@Composable
+internal fun PhoneAppearancePage(
+    persona: String, name: String, look: PhoneLook, store: PhoneAppearanceStore, onChange: (PhoneLook) -> Unit,
+    additionalSettings: @Composable () -> Unit
 ) {
     val job = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
@@ -250,6 +256,7 @@ internal fun PhoneAppearancePage(
             Switch(checked = look.pulseEnabled, onCheckedChange = { onChange(look.copy(pulseEnabled = it)) },
                 enabled = !busy, modifier = Modifier.testTag("phone_enable_pulse"))
         }
+        additionalSettings()
         TextButton(enabled = !busy, onClick = { onChange(PhoneLook(pulseEnabled = look.pulseEnabled)); notice = null }) { Text("Restore defaults") }
         if (busy) LinearProgressIndicator()
         notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
