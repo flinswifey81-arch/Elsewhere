@@ -1,0 +1,86 @@
+name: Persona Phone Immersion Preview
+
+on:
+  push:
+    branches: [work/persona-phone-immersion]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: persona-phone-immersion-preview
+  cancel-in-progress: true
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - run: sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Verify the consolidated Test app offline
+        run: bash qa/verify-elsewhere-test.sh bash ./gradlew --no-daemon --no-configuration-cache -Proborazzi.test.record=true
+      - name: Print failing preview cases
+        if: failure()
+        run: |
+          python3 - <<'PYTEST'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          for directory in ("app/build/test-results/testPhoneIntegrationUnitTest", "phone-core/build/test-results/testDebugUnitTest"):
+            for file in Path(directory).glob("TEST-*.xml"):
+              for test in ET.parse(file).getroot().iter("testcase"):
+                  for f in test.findall("failure") + test.findall("error"):
+                      print(test.get("name"), f.get("message"), (f.text or "")[:2400])
+          PYTEST
+      # The long-lived test signer lives outside CI. Do not look up a production
+      # signer, and never ship an APK signed by the ephemeral runner debug key.
+      - name: Prepare an unsigned input for the isolated Elsewhere Test signer
+        env:
+          ELSEWHERE_LAB_UNSIGNED: "1"
+          ELSEWHERE_PHONE_IMMERSION: "1"
+        run: |
+          set -euo pipefail
+          export ELSEWHERE_LAB_VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
+          bash ./gradlew :app:assemblePhoneIntegration --no-daemon --no-configuration-cache
+          apk="$(find app/build/outputs/apk/phoneIntegration -maxdepth 1 -name '*-unsigned.apk' | head -1)"
+          test -s "$apk"
+          bt="$ANDROID_HOME/build-tools/36.0.0"
+          "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/redesign-badging"
+          grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab.immersion' versionCode='$ELSEWHERE_LAB_VERSION_CODE'" "$RUNNER_TEMP/redesign-badging"
+          grep -F "application-label:'Elsewhere Phone Lab'" "$RUNNER_TEMP/redesign-badging"
+          grep -F 'application-debuggable' "$RUNNER_TEMP/redesign-badging"
+          if "$bt/apksigner" verify "$apk" >/dev/null 2>&1; then
+            echo "::error::This signing input unexpectedly already contains a signature."
+            exit 1
+          fi
+          cp "$apk" Elsewhere-Phone-Lab-UNSIGNED.apk
+          printf '%s\n' "$GITHUB_SHA" > SOURCE-COMMIT
+          printf '%s\n' "$ELSEWHERE_LAB_VERSION_CODE" > VERSION-CODE
+          sha256sum Elsewhere-Phone-Lab-UNSIGNED.apk > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Elsewhere-Phone-Lab-Signing-Input-Not-Installable
+          path: |
+            Elsewhere-Phone-Lab-UNSIGNED.apk
+            SOURCE-COMMIT
+            VERSION-CODE
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Persona-Phone-Immersion-Screens
+          path: app/build/outputs/roborazzi/ui-review/redesign_*.png
+          if-no-files-found: warn
+          retention-days: 14
