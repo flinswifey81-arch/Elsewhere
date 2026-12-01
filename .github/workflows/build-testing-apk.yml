@@ -166,11 +166,51 @@ jobs:
             --ks-pass env:LAB_STORE_PASSWORD --key-pass env:LAB_KEY_PASSWORD \
             --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
             --out "$apk" "$RUNNER_TEMP/phone-lab-aligned.apk"
-          "$bt/apksigner" verify --verbose --print-certs "$apk" > "$out/SIGNATURE.txt"
-          grep -Fx 'Number of signers: 1' "$out/SIGNATURE.txt"
-          grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true' "$out/SIGNATURE.txt"
-          signed_cert=$(awk '/^Signer #1 certificate SHA-256 digest: / {print $NF}' "$out/SIGNATURE.txt")
-          test "$signed_cert" = "$cert"
+          # Verify on the APK's declared supported Android range. Modern Android
+          # preferentially verifies v3; v2 can report false when it was not needed.
+          "$bt/apksigner" verify --verbose --print-certs "$apk" | tee "$out/SIGNATURE.txt"
+          if ! grep -Fxq 'Number of signers: 1' "$out/SIGNATURE.txt"; then
+            echo "::error::Expected exactly one APK signer."
+            exit 1
+          fi
+          if ! grep -Eq '^Verified using v(2|3|3[.]1) scheme [(]APK Signature Scheme v(2|3|3[.]1)[)]: true
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          "$bt/aapt" dump badging "$apk" > "$out/APK-IDENTITY.txt"
+          grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab.immersion' versionCode='$VERSION_CODE'" "$out/APK-IDENTITY.txt"
+          grep -Fx "application-label:'Elsewhere Phone Lab'" "$out/APK-IDENTITY.txt"
+          grep -Fx 'application-debuggable' "$out/APK-IDENTITY.txt"
+          printf '%s\n' "$SOURCE_SHA" > "$out/SOURCE-COMMIT"
+          printf '%s\n' "$VERSION_CODE" > "$out/VERSION-CODE"
+          printf '%s\n' "$PREVIEW_RUN" > "$out/PREVIEW-RUN"
+          printf '%s\n' "$cert" > "$out/SIGNER-SHA256"
+          (cd "$out" && sha256sum Elsewhere-Phone-Lab.apk > SHA256SUMS)
+          printf '### Signed Phone Lab\n\nSource: `%s`\n\nVersion code: %s\n\nPhone Lab signer SHA-256: `%s`\n' \
+            "$SOURCE_SHA" "$VERSION_CODE" "$cert" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload installable Phone Lab (never a production release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Elsewhere-Phone-Lab-APK
+          path: |
+            ${{ runner.temp }}/phone-lab-signed/Elsewhere-Phone-Lab.apk
+            ${{ runner.temp }}/phone-lab-signed/SIGNATURE.txt
+            ${{ runner.temp }}/phone-lab-signed/APK-IDENTITY.txt
+            ${{ runner.temp }}/phone-lab-signed/SOURCE-COMMIT
+            ${{ runner.temp }}/phone-lab-signed/VERSION-CODE
+            ${{ runner.temp }}/phone-lab-signed/PREVIEW-RUN
+            ${{ runner.temp }}/phone-lab-signed/SIGNER-SHA256
+            ${{ runner.temp }}/phone-lab-signed/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+ "$out/SIGNATURE.txt"; then
+            echo "::error::No verified modern APK signature scheme (v2/v3/v3.1)."
+            exit 1
+          fi
+          signed_cert=$(awk '/^Signer #1 certificate SHA-256 digest: / {print tolower($NF)}' "$out/SIGNATURE.txt")
+          if [ "$signed_cert" != "$cert" ]; then
+            echo "::error::Signed APK certificate does not match the pinned Lab key."
+            exit 1
+          fi
           "$bt/zipalign" -c -P 16 4 "$apk"
           "$bt/aapt" dump badging "$apk" > "$out/APK-IDENTITY.txt"
           grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab.immersion' versionCode='$VERSION_CODE'" "$out/APK-IDENTITY.txt"
