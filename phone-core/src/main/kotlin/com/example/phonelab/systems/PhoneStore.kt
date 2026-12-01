@@ -357,6 +357,19 @@ class PhoneStore(context: Context) :
         ).asReversed()
     }
 
+    /** A UI read watermark uses stored chapter/sequence order, never device-clock order. */
+    data class MessagePosition(val chapter: Int, val sequence: Long) : Comparable<MessagePosition> {
+        override fun compareTo(other: MessagePosition): Int =
+            compareValuesBy(this, other, MessagePosition::chapter, MessagePosition::sequence)
+    }
+
+    /** Only the exact message in this visible thread may advance a read watermark. */
+    fun visiblePosition(key: ThreadKey, cutoff: Int, id: String): MessagePosition? =
+        readableDatabase.queryList(
+            "SELECT chapter,seq FROM phone_text WHERE $THREAD AND chapter<=? AND id=? AND body<>''",
+            key.args(chapter(cutoff).toString(), stableId(id))
+        ) { MessagePosition(getInt(0), getLong(1)) }.singleOrNull()
+
     /** Opaque cursor for a single stable thread and chapter window. */
     class HistoryCursor internal constructor(
         internal val key: ThreadKey, internal val cutoff: Int, internal val chapter: Int, internal val sequence: Long

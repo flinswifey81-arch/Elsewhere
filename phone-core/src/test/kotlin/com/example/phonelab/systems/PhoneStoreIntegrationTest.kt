@@ -138,6 +138,13 @@ class PhoneStoreIntegrationTest {
                 cursor = page.older
             }
             assertEquals((1..160).map { "row-$it" }, older)
+            // Read indicators obey the same exact thread and chapter boundary as history.
+            val prior = requireNotNull(phone.visiblePosition(thread, 2, "row-199"))
+            val latest = requireNotNull(phone.visiblePosition(thread, 2, "row-200"))
+            assertTrue(latest > prior)
+            assertNull(phone.visiblePosition(thread, 2, "row-201"))
+            assertNull(phone.visiblePosition(thread, 2, "row-161"))
+            assertNull(phone.visiblePosition(thread, 2, "sibling-row"))
             assertNull(phone.visibleMessage(thread, 2, "row-201"))
             assertNull(phone.visibleMessage(thread, 2, "row-161"))
             assertNull(phone.visibleMessage(thread, 2, "sibling-row"))

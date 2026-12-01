@@ -23,7 +23,7 @@ Treat the phone as an in-world device owned by the selected Persona, not as a se
 - The isolated app does not share live data with the consolidated Test app. Its backup import source is explicitly the consolidated Test package for the preview build. Confirm actual import and restoration on a device before using a real backup; a reverse full backup import into Test is not assumed.
 - Added regression coverage: narrow screen launcher and callbacks; disabled Pulse; empty and populated recent widget; existing story-to-phone send and return; no extra model call; screenshot capture with real stored text. Baseline source at b629b94a3446bfcc8f8620722900a5300a09a16d passed CI in [run 46340507876](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/46340507876). APK signing and device acceptance remain outstanding.
 
-## Phase 2: Local Music (implementation pending CI/device acceptance)
+## Phase 2: Local Music (CI passed; initial Pixel acceptance reported)
 
 Owner decision: keep the player local-first; Apple MusicKit may be revisited later. The previous streaming-link/media-session bridge prototype compiled but its link editor UI regression timed out in run 46346713964. Its screen, tests and notification-listener registration are superseded by this local-only implementation; the prototype remains in Git history.
 
@@ -35,8 +35,16 @@ Owner decision: keep the player local-first; Apple MusicKit may be revisited lat
 - Reference: [Media3 foreground playback](https://developer.android.com/media/media3/session/background-playback), [SAF document access](https://developer.android.com/training/data-storage/shared/documents-files), [Media3 release notes](https://developer.android.com/jetpack/androidx/releases/media3).
 - Verify: offline model and Compose tests, existing Story Phone tests, unsigned preview build. Real-device acceptance: multi-select/import MP3 and FLAC, tags and artwork, playback queue/seek/shuffle/repeat, audio focus/headphones, background playback, missing files, isolation between worlds, and no notification-listener request. No release or merge before owner acceptance.
 
+## Phase 3: Contacts and Messages (implementation pending CI/device acceptance)
+
+- Separate Contacts launcher entry and Messages inbox; user-selected saved names and pins. The editor stores only presentation preferences keyed to the exact Story ID, Persona ID, and stable contact ID. Nicknames never replace canonical character identity, prompt content, or thread identifiers. Pins persist locally; Contacts can search original and saved names.
+- A real unread-conversation indicator uses the last eligible contact message and its database chapter/sequence position, not device time. Opening a conversation marks its loaded current history read; while the conversation is active/resumed, new loaded replies advance the watermark. The launcher badge counts conversations, not individual messages. Existing latest incoming messages with no read marker are initially considered unread. Markers and nicknames are device-local, not in current encrypted archives; imported histories may need read-state refinement. There are no new OS notifications, simulated messages, or extra generation calls.
+- Messages has one conversation-options menu for Contact details, Select texts, Check-ins, and Context Inspector. Per-message edit, delete, regeneration, historical inspection, Add to Story, photo and generation paths retain their existing semantics.
+- Pixel acceptance of the first signed local Music build was owner-reported successful. Screenshots exposed a false error on successful playback: the nullable success result was accidentally handled as a missing world. The new callback distinguishes those cases. Import feedback now differentiates new library tracks from playlist membership. Keep the local playback controller attached across Phone subpages when a library exists; recheck the launcher widget on device. No playback engine or file format change.
+- Tests cover saved-name and pin persistence/isolation, stored-order unread policy, exact thread/chapter position lookups, separate Contacts navigation, nickname not leaking into provider requests, and Context Inspector access through the new menu. Verify against the full offline suite before signing.
+
 ## Subsequent phases (not implemented here)
-1. Messages: quiet in-world UI, author tools in a separate contextual menu, unread state and pins grounded in stored events, optional contact aliases/portraits. Preserve stable identity and historical replay.
+1. Messages follow-up: custom contact portraits and conversation wallpapers; exact unread-message counts if needed, read-state archive lifecycle and device testing; group chats require a separately designed identity/context contract.
 2. Music follow-up: real-device compatibility, folder import, reusable catalog and grant cleanup, explicit resume after process death, portable playlist backup/import, and full-screen Now Playing. Apple MusicKit only if the owner revisits the option and its terms permit the integration.
 3. Optional Gallery, Notes and Calendar: persistent, persona-scoped fictional data; no access to real calendar or photo library without an explicit import action.
 4. World Pulse: configurable app names, icons and layouts; preserve world-specific feed definitions and public knowledge controls.

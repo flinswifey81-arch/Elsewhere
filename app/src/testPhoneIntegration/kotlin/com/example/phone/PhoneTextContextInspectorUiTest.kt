@@ -52,8 +52,9 @@ class PhoneTextContextInspectorUiTest {
         compose.waitUntil(10_000) {
             compose.onAllNodes(hasTestTag("phone_text_composer") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
-        inspect.assertIsNotEnabled()
+        inspect.assertDoesNotExist()
         editor.performTextInput("Draft for Alex only.")
+        compose.onNodeWithTag("phone_author_tools").performClick()
         inspect.assertIsEnabled().performClick()
         compose.waitUntil(10_000) {
             compose.onAllNodesWithTag("phone_text_context_preview").fetchSemanticsNodes().isNotEmpty()

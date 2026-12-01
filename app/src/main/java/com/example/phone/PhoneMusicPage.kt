@@ -188,10 +188,17 @@ internal fun PhoneMusicPage(
             scope.launch {
                 try {
                     val imported = importPhoneMusic(context, uris)
-                    val next = latest.importTracks(target, imported.tracks)
+                    val before = latest
+                    val next = before.importTracks(target, imported.tracks)
                     onChange(next)
-                    val added = next.tracks.size - latest.tracks.size
-                    notice = "Imported $added new tracks; ${imported.skipped} files could not be opened."
+                    val added = next.tracks.size - before.tracks.size
+                    val membershipAdded = if (target == null) 0 else next.queue(target).size - before.queue(target).size
+                    notice = buildList {
+                        if (added > 0) add("Added $added new tracks.")
+                        if (membershipAdded > 0) add("Added $membershipAdded tracks to this playlist.")
+                        if (imported.skipped > 0) add("${imported.skipped} files could not be opened.")
+                        if (isEmpty()) add("These tracks are already in your library or playlist.")
+                    }.joinToString(" ")
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { notice = "The files could not be imported. Try selecting them again." }
                 finally { busy = false }

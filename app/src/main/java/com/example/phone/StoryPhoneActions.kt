@@ -39,7 +39,8 @@ class StoryPhoneActions(
     data class Target(val chatId: String, val personaId: String)
     data class Contact(
         val id: String, val name: String, val role: ContactRole, val introducedIn: String? = null,
-        val latest: PhoneMessage? = null, val linkedPortraitId: String? = null
+        val latest: PhoneMessage? = null, val linkedPortraitId: String? = null,
+        val latestPosition: PhoneStore.MessagePosition? = null
     )
     data class Inbox(
         val worldId: String, val campaignId: String, val chapterId: String, val contacts: List<Contact>,
@@ -82,9 +83,16 @@ class StoryPhoneActions(
         val contacts = state.available.map { contact ->
             val latest = if (!phone.existsOnDisk()) null else
                 phone.history(state.thread(contact.id), state.textChapter(contact.id), 1).lastOrNull()
-            contact.copy(latest = latest)
+            contact.copy(latest = latest, latestPosition = latest?.let {
+                phone.visiblePosition(state.thread(contact.id), state.textChapter(contact.id), it.id)
+            })
         }.sortedWith(compareByDescending<Contact> { it.latest?.timestamp ?: Long.MIN_VALUE }.thenBy { it.name.lowercase() })
         Inbox(state.scope.worldId, state.scope.campaignId, state.chapterId, contacts, state.campaignLinked, pulseShared)
+    }
+
+    suspend fun messagePosition(target: Target, contactId: String, messageId: String): PhoneStore.MessagePosition? = local {
+        val state = resolve(target)
+        phone.visiblePosition(state.thread(contactId), state.textChapter(contactId), messageId)
     }
 
     suspend fun messages(target: Target, contactId: String): List<PhoneMessage> = local {

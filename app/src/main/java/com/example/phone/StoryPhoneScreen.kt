@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -50,6 +52,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import com.example.di.AppContainer
 import com.example.domain.repository.ProfileImageKind
 import java.io.File
@@ -69,6 +72,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
+import androidx.lifecycle.repeatOnLifecycle
 import java.util.UUID
 
 private suspend fun <T> attemptPhone(block: suspend () -> T): Result<T> = try {
@@ -88,6 +92,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     var search by rememberSaveable { mutableStateOf("") }
     var section by rememberSaveable { mutableStateOf("home") }
     var contactId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editContactId by rememberSaveable { mutableStateOf<String?>(null) }
     var personaId by rememberSaveable { mutableStateOf<String?>(null) }
     val candidates by produceState<List<Pair<String, String>>?>(null, chatId) {
         val active = app.chatRepository.getPersonaParticipantsForChat(chatId)
@@ -105,12 +110,29 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
         target?.let { appearanceScope.launch { phoneAppearance.save(it.personaId, newLook) } }
         look = newLook
     }
-    val loaded by produceState<Result<StoryPhoneActions.Inbox>?>(null, target, inboxRevision) {
+    val ownedLoad by produceState<Pair<StoryPhoneActions.Target, Result<StoryPhoneActions.Inbox>>?>(null, target, inboxRevision) {
         if (target == null) value = null
-        if (target != null) value = attemptPhone { phone.inbox(target) }
+        else value = target to attemptPhone { phone.inbox(target) }
     }
+    val loaded = ownedLoad?.takeIf { it.first == target }?.second
     val inbox = loaded?.getOrNull()
     val contact = inbox?.contacts?.find { it.id == contactId }
+    val editingContact = inbox?.contacts?.find { it.id == editContactId }
+    val contactStore = remember(context.applicationContext) { PhoneContactPreferencesStore(context.applicationContext) }
+    var preferencesRevision by remember { mutableIntStateOf(0) }
+    val contactPreferences = remember(target, inbox, preferencesRevision) {
+        if (target == null) emptyMap()
+        else inbox?.contacts.orEmpty().associate { it.id to contactStore.read(target, it.id) }
+    }
+    fun preferences(row: StoryPhoneActions.Contact) = contactPreferences[row.id] ?: PhoneContactPreferences()
+    fun savedName(row: StoryPhoneActions.Contact) = preferences(row).displayName(row.name)
+    fun unread(row: StoryPhoneActions.Contact) = preferences(row).unread(row)
+    val unreadCount = inbox?.contacts.orEmpty().count(::unread)
+    fun updateContact(id: String, change: (PhoneContactPreferences) -> PhoneContactPreferences) {
+        val owner = target ?: return
+        contactStore.update(owner, id, change)
+        preferencesRevision++
+    }
     val musicStore = remember(context.applicationContext) { PhoneMusicStore(context.applicationContext) }
     val musicWorldId = inbox?.worldId
     var musicConfig by remember(musicWorldId) {
@@ -124,7 +146,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val musicActive = musicConfig.visible && musicWorldId != null &&
         contact == null && section in listOf("home", "music")
-    val localPlayback = rememberLocalPlayback(musicActive && musicConfig.tracks.isNotEmpty())
+    val localPlayback = rememberLocalPlayback(musicConfig.visible && musicWorldId != null && musicConfig.tracks.isNotEmpty())
     val playbackState = rememberLocalPlaybackState(localPlayback, musicWorldId, musicActive)
     val musicControls = LocalPlaybackActions(
         toggle = { musicWorldId?.let(localPlayback::toggle) },
@@ -151,7 +173,8 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     val drafts = rememberSaveableStateHolder()
     val replyEngine = remember(app, phone) { PhoneReplyEngine(app.chatRepository, app.modelProvider, phone) }
     fun back() {
-        if (contactId != null) { contactId = null; inboxRevision++ }
+        if (editContactId != null) editContactId = null
+        else if (contactId != null) { contactId = null; inboxRevision++ }
         else if (section != "home") section = "home"
         else onClose()
     }
@@ -162,17 +185,19 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
             modifier = Modifier.fillMaxSize().imePadding(),
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                if (section != "home" || contact != null || inbox == null) TopAppBar(
+                if (section != "home" || contact != null || editingContact != null || inbox == null) TopAppBar(
                     title = {
-                        if (contact != null) {
+                        if (editingContact != null) Text("Contact details")
+                        else if (contact != null) {
                             Row(verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                                PhoneAvatar(contact.name, contactPortrait, size = 38.dp, header = true)
-                                Text(contact.name, style = MaterialTheme.typography.titleMedium,
+                                PhoneAvatar(savedName(contact), contactPortrait, size = 38.dp, header = true)
+                                Text(savedName(contact), style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                         } else Text(when (section) {
-                            "texts" -> "Contacts"
+                            "texts" -> "Messages"
+                            "contacts" -> "Contacts"
                             "pulse" -> "World Pulse"
                             "settings" -> "Phone Settings"
                             "music" -> "Music"
@@ -187,7 +212,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     },
                     actions = {
                         if (section != "home" || contact != null) IconButton(onClick = {
-                            section = "home"; contactId = null; inboxRevision++
+                            section = "home"; contactId = null; editContactId = null; inboxRevision++
                         }) { Icon(Icons.Default.Home, "Phone home") }
                         IconButton(onClick = onClose, modifier = Modifier.testTag("phone_return_story")) {
                             Icon(Icons.Default.Close, "Return to Story")
@@ -210,10 +235,20 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     }
                     target == null -> Unit
                     inbox == null -> PhoneNotice(loaded?.exceptionOrNull()?.message ?: "This phone isn't available.")
-                    contact != null -> drafts.SaveableStateProvider("${target.personaId}:${contact.id}") {
-                        PhoneThread(target, persona.second, contact, phone, replyEngine, inbox.campaignLinked)
+                    editingContact != null -> key(target, editingContact.id) {
+                        PhoneContactEditor(editingContact, preferences(editingContact),
+                            onSave = { alias, pinned ->
+                                updateContact(editingContact.id) { it.copy(alias = alias, pinned = pinned) }
+                                editContactId = null
+                            }, onCancel = { editContactId = null })
                     }
-                    section == "texts" -> Column(Modifier.fillMaxSize()) {
+                    contact != null -> drafts.SaveableStateProvider("${target.personaId}:${contact.id}") {
+                        PhoneThread(target, persona.second, contact, phone, replyEngine, inbox.campaignLinked,
+                            displayName = savedName(contact),
+                            onReadPosition = { position -> updateContact(contact.id) { it.markRead(position) } },
+                            onContactDetails = { editContactId = contact.id })
+                    }
+                    section == "texts" || section == "contacts" -> Column(Modifier.fillMaxSize()) {
                         OutlinedTextField(search, { search = it }, modifier = Modifier.fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 8.dp).testTag("phone_contact_search"),
                             shape = RoundedCornerShape(26.dp),
@@ -223,21 +258,25 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                 Icon(Icons.Default.Close, "Clear search")
                             } }) else null)
                         val filtered = inbox.contacts.filter { row ->
-                            row.name.contains(search.trim(), ignoreCase = true)
+                            row.name.contains(search.trim(), ignoreCase = true) ||
+                                savedName(row).contains(search.trim(), ignoreCase = true)
                         }
-                        val recent = filtered.filter { it.latest != null }
-                        val directory = filtered.filter { it.latest == null }.sortedBy { it.name.lowercase() }
+                        val pinned = filtered.filter { preferences(it).pinned }
+                        val unpinned = filtered.filterNot { preferences(it).pinned }
+                        val directoryOnly = section == "contacts"
+                        val recent = if (directoryOnly) emptyList() else unpinned.filter { it.latest != null }
+                        val directory = (if (directoryOnly) unpinned else unpinned.filter { it.latest == null })
+                            .sortedBy { savedName(it).lowercase() }
                         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("phone_contacts"),
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 5.dp, bottom = 18.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             if (filtered.isEmpty()) item {
-                                PhoneNotice(if (search.isNotBlank()) "No matching contacts." else "No story characters are available to text yet.")
+                                PhoneNotice(if (search.isNotBlank()) "No matching contacts." else "No contacts yet.")
                             }
-                            listOf("Recent conversations" to recent, "All other contacts" to directory)
+                            listOf("Pinned" to pinned, "Recent conversations" to recent, "All contacts" to directory)
                                 .filter { it.second.isNotEmpty() }.forEach { (heading, contacts) ->
-                                    val displayHeading = if (recent.isEmpty()) "All contacts" else heading
                                     item(key = heading) {
-                                        Text(displayHeading, Modifier.padding(start = 14.dp, top = 12.dp, bottom = 5.dp),
+                                        Text(heading, Modifier.padding(start = 14.dp, top = 12.dp, bottom = 5.dp),
                                             style = MaterialTheme.typography.labelLarge,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
@@ -249,20 +288,39 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                             Row(Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
                                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                                 verticalAlignment = Alignment.CenterVertically) {
-                                                PhoneAvatar(row.name, image)
+                                                PhoneAvatar(savedName(row), image)
                                                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                                    Text(row.name, style = MaterialTheme.typography.titleMedium,
+                                                    Text(savedName(row), style = MaterialTheme.typography.titleMedium,
+                                                        fontWeight = if (unread(row)) FontWeight.Bold else FontWeight.Medium,
                                                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    row.latest?.let { latest ->
-                                                        Text(latest.text, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    if (directoryOnly && preferences(row).alias.isNotBlank()) {
+                                                        Text(row.name, style = MaterialTheme.typography.bodySmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    } else if (!directoryOnly) row.latest?.let { latest ->
+                                                        Text((if (latest.speaker == Speaker.PERSONA) "You: " else "") +
+                                                            (if (latest.hasPhoto && latest.text == PhonePhotoContract.PHOTO_ONLY) "Photo" else latest.text),
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                             maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                                            fontWeight = if (unread(row)) FontWeight.SemiBold else FontWeight.Normal,
                                                             style = MaterialTheme.typography.bodySmall)
                                                     }
                                                 }
-                                                row.latest?.let { Text(phoneTime(it.timestamp), style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                                                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null,
-                                                    modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    if (!directoryOnly) row.latest?.let {
+                                                        Text(phoneTime(it.timestamp), style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                    }
+                                                    if (unread(row)) Box(Modifier.size(9.dp)
+                                                        .background(MaterialTheme.colorScheme.primary, CircleShape)
+                                                        .testTag("phone_unread_${row.id}")
+                                                        .semantics { contentDescription = "Unread conversation" })
+                                                    if (preferences(row).pinned) Icon(Icons.Default.PushPin, "Pinned",
+                                                        modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                                                }
+                                                IconButton(onClick = { editContactId = row.id },
+                                                    modifier = Modifier.testTag("phone_contact_details_${row.id}")) {
+                                                    Icon(Icons.Default.MoreVert, "Contact details")
+                                                }
                                             }
                                         }
                                     }
@@ -273,8 +331,8 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     section == "music" && musicConfig.visible -> key(musicWorldId) {
                         PhoneMusicPage(musicConfig, playbackState, ::updateMusic,
                             onPlay = { queue, start, shuffle ->
-                                musicWorldId?.let { localPlayback.playQueue(it, queue, start, shuffle) }
-                                    ?: "This world is unavailable."
+                                if (musicWorldId == null) "This world is unavailable."
+                                else localPlayback.playQueue(musicWorldId, queue, start, shuffle)
                             }, controls = musicControls)
                     }
                     section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook) {
@@ -291,8 +349,10 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                         }
                     }
                     else -> {
-                        val recent = inbox.contacts.filter { it.latest != null }
-                            .maxByOrNull { it.latest?.timestamp ?: Long.MIN_VALUE }
+                        val recent = inbox.contacts.filter { it.latest != null }.let { candidates ->
+                            candidates.filter(::unread).ifEmpty { candidates }
+                                .maxByOrNull { it.latest?.timestamp ?: Long.MIN_VALUE }
+                        }
                         PersonaPhoneLauncher(
                             look = look,
                             wallpaperPhoto = phoneAppearance.file(target.personaId),
@@ -307,7 +367,11 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             onMusic = { section = "music" },
                             localPlaybackState = playbackState,
                             localTrack = musicConfig.tracks.find { playbackState.mediaId?.substringAfter(':') == it.id },
-                            musicControls = musicControls
+                            musicControls = musicControls,
+                            onContacts = { section = "contacts" },
+                            unreadConversations = unreadCount,
+                            recentDisplayName = recent?.let(::savedName),
+                            recentUnread = recent?.let(::unread) == true
                         )
                     }
                 }
@@ -333,7 +397,11 @@ internal fun PersonaPhoneLauncher(
     onMusic: () -> Unit = {},
     localPlaybackState: LocalPlaybackState = LocalPlaybackState(),
     localTrack: LocalAudioTrack? = null,
-    musicControls: LocalPlaybackActions = LocalPlaybackActions()
+    musicControls: LocalPlaybackActions = LocalPlaybackActions(),
+    onContacts: (() -> Unit)? = null,
+    unreadConversations: Int = 0,
+    recentDisplayName: String? = null,
+    recentUnread: Boolean = false
 ) {
     val context = LocalContext.current
     val time by produceState(System.currentTimeMillis()) {
@@ -394,12 +462,12 @@ internal fun PersonaPhoneLauncher(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Icon(Icons.Default.ChatBubbleOutline, contentDescription = null,
                                     tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                Text("Messages", style = MaterialTheme.typography.labelMedium,
+                                Text(if (recentUnread) "New message" else "Messages", style = MaterialTheme.typography.labelMedium,
                                     modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 Text(phoneTime(latest.timestamp), style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            Text(recent.name, style = MaterialTheme.typography.titleMedium,
+                            Text(recentDisplayName ?: recent.name, style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(latest.text, style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -410,6 +478,8 @@ internal fun PersonaPhoneLauncher(
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
                     PhoneAppTile("Settings", Icons.Default.Settings, "phone_settings",
                         Modifier.widthIn(max = 100.dp), onSettings)
+                    if (onContacts != null) PhoneAppTile("Contacts", Icons.Default.Person, "phone_directory",
+                        Modifier.widthIn(max = 100.dp), onContacts)
                 }
                 Spacer(Modifier.height(20.dp))
             }
@@ -424,7 +494,7 @@ internal fun PersonaPhoneLauncher(
                     verticalAlignment = Alignment.Top
                 ) {
                     PhoneAppTile("Messages", Icons.Default.ChatBubbleOutline, "phone_texting",
-                        Modifier.weight(1f), onMessages)
+                        Modifier.weight(1f), onMessages, badgeCount = unreadConversations)
                     if (look.pulseEnabled) PhoneAppTile("World Pulse", Icons.Default.Public,
                         "phone_world_pulse", Modifier.weight(1f), onPulse)
                     if (musicVisible) PhoneAppTile("Music", Icons.Default.MusicNote,
@@ -436,7 +506,9 @@ internal fun PersonaPhoneLauncher(
 }
 
 @Composable
-private fun PhoneAppTile(title: String, icon: ImageVector, tag: String, modifier: Modifier, onOpen: () -> Unit) {
+private fun PhoneAppTile(title: String, icon: ImageVector, tag: String, modifier: Modifier,
+    onOpen: () -> Unit, badgeCount: Int = 0
+) {
     Column(
         modifier.clip(RoundedCornerShape(18.dp))
             .clickable(role = Role.Button, onClick = onOpen)
@@ -444,12 +516,18 @@ private fun PhoneAppTile(title: String, icon: ImageVector, tag: String, modifier
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.primary,
-            contentColor = MaterialTheme.colorScheme.onPrimary,
-            modifier = Modifier.size(56.dp)) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(icon, contentDescription = null, modifier = Modifier.size(28.dp))
+        Box {
+            Surface(shape = RoundedCornerShape(18.dp), color = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(56.dp)) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(icon, contentDescription = null, modifier = Modifier.size(28.dp))
+                }
             }
+            if (badgeCount > 0) Badge(Modifier.align(Alignment.TopEnd).offset(x = 5.dp, y = (-5).dp)
+                .testTag("phone_messages_unread_badge").semantics {
+                    contentDescription = "$badgeCount unread conversations"
+                }) { Text(if (badgeCount > 99) "99+" else badgeCount.toString()) }
         }
         Surface(shape = RoundedCornerShape(8.dp), color = Color.Black.copy(alpha = .65f)) {
             Text(title, color = Color.White, style = MaterialTheme.typography.labelMedium,
@@ -520,10 +598,15 @@ internal fun PhoneThread(
     contact: StoryPhoneActions.Contact,
     phone: StoryPhoneActions,
     engine: PhoneReplyEngine,
-    campaignLinked: Boolean
+    campaignLinked: Boolean,
+    displayName: String = contact.name,
+    onReadPosition: (PhoneStore.MessagePosition) -> Unit = {},
+    onContactDetails: (() -> Unit)? = null
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val readCallback by rememberUpdatedState(onReadPosition)
+    var authorMenu by remember { mutableStateOf(false) }
     var messages by remember { mutableStateOf<List<PhoneMessage>>(emptyList()) }
     var older by remember { mutableStateOf<PhoneStore.HistoryCursor?>(null) }
     var loadingOlder by remember { mutableStateOf(false) }
@@ -566,6 +649,16 @@ internal fun PhoneThread(
         attemptPhone { phone.messagePage(target, contact.id) }
             .onSuccess { page -> messages = page.messages; older = page.older; ready = true }
             .onFailure { notice = it.message ?: "This thread could not be loaded." }
+    }
+    val lastVisibleId = messages.lastOrNull()?.id
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(target, contact.id, ready, lastVisibleId, lifecycle) {
+        if (ready && lastVisibleId != null) {
+            lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
+                attemptPhone { phone.messagePosition(target, contact.id, lastVisibleId) }
+                    .getOrNull()?.let(readCallback)
+            }
+        }
     }
     fun updateVisible(id: String, updated: PhoneMessage?) {
         val index = messages.indexOfFirst { it.id == id }
@@ -664,27 +757,51 @@ internal fun PhoneThread(
             } finally { mutationRunning = false }
         }
     }
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    val latest = messages.lastOrNull()
+    val canSelectTexts = messages.isNotEmpty() && (contact.role == ContactRole.LEAD || campaignLinked)
+    val canInspect = ready && !requestRunning && !mutationRunning && !loadingOlder && !preparingPhoto &&
+        (((draft.isNotBlank() || pickedPhoto != null) && draft.length <= 4000) ||
+            (draft.isBlank() && pickedPhoto == null && latest?.speaker == Speaker.PERSONA))
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (messages.isNotEmpty() && (contact.role == ContactRole.LEAD || campaignLinked)) {
-                TextButton(enabled = !requestRunning && !mutationRunning, onClick = {
-                    selecting = !selecting; selected = emptySet()
-                }) { Text(if (selecting) "Cancel selection" else "Select texts") }
-                if (selecting) TextButton(enabled = selected.isNotEmpty(), onClick = {
+            if (selecting) {
+                TextButton(onClick = { selecting = false; selected = emptySet() }) { Text("Cancel selection") }
+                TextButton(enabled = selected.isNotEmpty(), onClick = {
                     reviewing = messages.filter { it.id in selected }; selected = emptySet(); selecting = false
                 }) { Text("Review ${selected.size} selected") }
-            }
-            if (!selecting) {
+            } else {
                 Spacer(Modifier.weight(1f))
-                TextButton(enabled = ready, onClick = {
-                    rule = phone.proactiveSettings.current(target.chatId)
-                    proactiveDialog = true
-                }, modifier = Modifier.testTag("phone_proactive_settings")) { Text("Check-ins") }
+                Box {
+                    IconButton(onClick = { authorMenu = true }, modifier = Modifier.testTag("phone_author_tools")) {
+                        Icon(Icons.Default.MoreVert, "Conversation options")
+                    }
+                    DropdownMenu(expanded = authorMenu, onDismissRequest = { authorMenu = false }) {
+                        if (onContactDetails != null) DropdownMenuItem(text = { Text("Contact details") },
+                            enabled = !requestRunning && !mutationRunning && !loadingOlder && !preparingPhoto && pickedPhoto == null,
+                            onClick = {
+                            authorMenu = false; onContactDetails()
+                        }, modifier = Modifier.testTag("phone_thread_contact_details"))
+                        if (canSelectTexts) DropdownMenuItem(text = { Text("Select texts") },
+                            enabled = !requestRunning && !mutationRunning, onClick = {
+                                authorMenu = false; selecting = true; selected = emptySet()
+                            })
+                        DropdownMenuItem(text = { Text("Check-ins") }, enabled = ready, onClick = {
+                            authorMenu = false
+                            rule = phone.proactiveSettings.current(target.chatId)
+                            proactiveDialog = true
+                        }, modifier = Modifier.testTag("phone_proactive_settings"))
+                        DropdownMenuItem(text = { Text("Context Inspector") }, enabled = canInspect, onClick = {
+                            authorMenu = false
+                            inspection = if (draft.isNotBlank() || pickedPhoto != null) PhoneTextPreview.Draft(draft, pickedPhoto)
+                                else latest?.let { PhoneTextPreview.Retry(it.id) }
+                        }, modifier = Modifier.testTag("phone_text_inspect_context"))
+                    }
+                }
             }
         }
         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("phone_messages"), reverseLayout = true,
             contentPadding = PaddingValues(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            if (requestRunning) item(key = "phone-typing-indicator") { PhoneTypingBubble(contact.name) }
+            if (requestRunning) item(key = "phone-typing-indicator") { PhoneTypingBubble(displayName) }
             items(messages.asReversed(), key = { it.id }) { message ->
                 val persona = message.speaker == Speaker.PERSONA
                 BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -715,7 +832,7 @@ internal fun PhoneThread(
                                     }
                                     photo?.let { bytes ->
                                         val canView = !selecting && !requestRunning
-                                        PhonePhotoView(bytes, if (persona) "Persona photo" else "Photo from ${contact.name}",
+                                        PhonePhotoView(bytes, if (persona) "Persona photo" else "Photo from $displayName",
                                             Modifier.fillMaxWidth().height(146.dp).testTag("phone_inline_photo")
                                                 .clickable(enabled = canView, onClickLabel = "View photo") { viewingPhoto = bytes })
                                     } ?: Text("Photo attachment", style = MaterialTheme.typography.labelMedium)
@@ -761,25 +878,14 @@ internal fun PhoneThread(
                 }
             }
             if (ready && messages.isEmpty() && older == null) item {
-                PhoneNotice("No texts yet. This thread is separate from the Story.")
+                PhoneNotice("No messages yet. Say hello!")
             }
         }
         notice?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.error) }
         savedNotice?.let { Text(it, Modifier.padding(horizontal = 12.dp), color = MaterialTheme.colorScheme.primary) }
-        val latest = messages.lastOrNull()
         if (!requestRunning && !loadingOlder && latest?.speaker == Speaker.PERSONA) {
             TextButton(onClick = { send(latest.id) }) { Text("Retry reply") }
         }
-        TextButton(
-            onClick = {
-                inspection = if (draft.isNotBlank() || pickedPhoto != null) PhoneTextPreview.Draft(draft, pickedPhoto)
-                else latest?.let { PhoneTextPreview.Retry(it.id) }
-            },
-            enabled = ready && !requestRunning && !mutationRunning && !loadingOlder && !preparingPhoto &&
-                (((draft.isNotBlank() || pickedPhoto != null) && draft.length <= 4000) ||
-                    (draft.isBlank() && pickedPhoto == null && latest?.speaker == Speaker.PERSONA)),
-            modifier = Modifier.align(Alignment.End).padding(end = 12.dp).testTag("phone_text_inspect_context")
-        ) { Text("Context Inspector") }
         if (preparingPhoto) Text("Preparing photo…", Modifier.padding(horizontal = 14.dp), style = MaterialTheme.typography.bodySmall)
         pickedPhoto?.let { photo ->
             Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp),
@@ -799,7 +905,7 @@ internal fun PhoneThread(
             }, modifier = Modifier.testTag("phone_attach_photo")) { Icon(Icons.Default.Image, "Attach photo") }
             OutlinedTextField(draft, { draft = it }, modifier = Modifier.weight(1f).testTag("phone_text_composer"),
                 shape = RoundedCornerShape(26.dp),
-                label = { Text("Text ${contact.name}") }, maxLines = 4,
+                label = { Text("Text $displayName") }, maxLines = 4,
                 isError = draft.length > 4000, enabled = ready && !requestRunning && !loadingOlder)
             Button(onClick = { send() }, enabled = ready && !requestRunning && !loadingOlder && !preparingPhoto &&
                 (draft.isNotBlank() || pickedPhoto != null) && draft.length <= 4000) {
