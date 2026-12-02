@@ -357,6 +357,20 @@ class PhoneStore(context: Context) :
         ).asReversed()
     }
 
+    data class VisiblePhoto(val messageId: String, val timestamp: Long)
+
+    /** Read only attachment metadata, within the same chapter window and exact thread. */
+    fun visiblePhotos(key: ThreadKey, cutoff: Int, speaker: Speaker, limit: Int): List<VisiblePhoto> {
+        require(limit in 1..200)
+        if (!existsOnDisk()) return emptyList()
+        return readableDatabase.queryList(
+            "SELECT id,stamp FROM phone_text WHERE $THREAD AND chapter<=? AND speaker=? AND body<>'' " +
+                "AND EXISTS(SELECT 1 FROM phone_photo p WHERE p.world=phone_text.world AND p.campaign=phone_text.campaign AND p.persona=phone_text.persona AND p.contact=phone_text.contact AND p.message=phone_text.id) " +
+                "ORDER BY stamp DESC,seq DESC LIMIT ?",
+            key.args(chapter(cutoff).toString(), speaker.name, limit.toString())
+        ) { VisiblePhoto(getString(0), getLong(1)) }
+    }
+
     /** A UI read watermark uses stored chapter/sequence order, never device-clock order. */
     data class MessagePosition(val chapter: Int, val sequence: Long) : Comparable<MessagePosition> {
         override fun compareTo(other: MessagePosition): Int =

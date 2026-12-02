@@ -117,6 +117,24 @@ class StoryPhoneActions(
         phone.readPhoto(state.thread(contactId), state.textChapter(contactId), messageId)
     }
 
+    internal data class GalleryAttachment(
+        val contactId: String, val contactName: String, val messageId: String,
+        val speaker: Speaker, val timestamp: Long
+    )
+
+    /** The newest 100 photos per direction across contacts visible in this Story/chapter. */
+    internal suspend fun galleryAttachments(target: Target): List<GalleryAttachment> = local {
+        val state = resolve(target)
+        if (!phone.existsOnDisk()) return@local emptyList()
+        Speaker.entries.flatMap { speaker ->
+            state.available.asSequence().flatMap { contact ->
+                phone.visiblePhotos(state.thread(contact.id), state.textChapter(contact.id), speaker, 100)
+                    .asSequence().map { GalleryAttachment(contact.id, contact.name, it.messageId, speaker, it.timestamp) }
+            }.sortedWith(compareByDescending<GalleryAttachment> { it.timestamp }
+                .thenBy { it.contactId }.thenBy { it.messageId }).take(100).toList()
+        }
+    }
+
     /** Persists the exact outgoing message and its picked attachment, but does not invoke a model. */
     suspend fun prepareText(
         target: Target, contactId: String, messageId: String, text: String, timestamp: Long, photo: ByteArray? = null

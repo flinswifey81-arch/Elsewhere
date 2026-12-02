@@ -104,6 +104,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val persona = candidates.orEmpty().singleOrNull() ?: candidates.orEmpty().find { it.first == personaId }
     val target = persona?.let { StoryPhoneActions.Target(chatId, it.first) }
+    var galleryShare by remember(target) { mutableStateOf<Pair<String, ByteArray>?>(null) }
     val appearanceScope = rememberCoroutineScope()
     var look by remember(target?.personaId) { mutableStateOf(target?.let { phoneAppearance.read(it.personaId) } ?: PhoneLook()) }
     fun updateLook(newLook: PhoneLook) {
@@ -174,7 +175,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     val replyEngine = remember(app, phone) { PhoneReplyEngine(app.chatRepository, app.modelProvider, phone) }
     fun back() {
         if (editContactId != null) editContactId = null
-        else if (contactId != null) { contactId = null; inboxRevision++ }
+        else if (contactId != null) { contactId = null; galleryShare = null; inboxRevision++ }
         else if (section != "home") section = "home"
         else onClose()
     }
@@ -201,6 +202,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             "pulse" -> "World Pulse"
                             "settings" -> "Phone Settings"
                             "music" -> "Music"
+                            "gallery" -> "Gallery"
                             else -> "Persona’s Phone"
                         })
                     },
@@ -212,7 +214,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     },
                     actions = {
                         if (section != "home" || contact != null) IconButton(onClick = {
-                            section = "home"; contactId = null; editContactId = null; inboxRevision++
+                            section = "home"; contactId = null; editContactId = null; galleryShare = null; inboxRevision++
                         }) { Icon(Icons.Default.Home, "Phone home") }
                         IconButton(onClick = onClose, modifier = Modifier.testTag("phone_return_story")) {
                             Icon(Icons.Default.Close, "Return to Story")
@@ -246,7 +248,9 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                         PhoneThread(target, persona.second, contact, phone, replyEngine, inbox.campaignLinked,
                             displayName = savedName(contact),
                             onReadPosition = { position -> updateContact(contact.id) { it.markRead(position) } },
-                            onContactDetails = { editContactId = contact.id })
+                            onContactDetails = { editContactId = contact.id },
+                            sharedPhoto = galleryShare?.takeIf { it.first == contact.id }?.second,
+                            onSharedPhotoAccepted = { galleryShare = null })
                     }
                     section == "texts" || section == "contacts" -> Column(Modifier.fillMaxSize()) {
                         OutlinedTextField(search, { search = it }, modifier = Modifier.fillMaxWidth()
@@ -328,6 +332,18 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                         }
                     }
                     section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
+                    section == "gallery" -> key(target) {
+                        PhoneGalleryPage(target, phone, inbox.contacts.map { it.id to savedName(it) },
+                            onWallpaper = { jpeg ->
+                                val revision = phoneAppearance.setGalleryWallpaper(target.personaId, jpeg)
+                                look = phoneAppearance.read(target.personaId).copy(photoRevision = revision)
+                            },
+                            onShare = { id, bytes ->
+                                galleryShare = id to bytes
+                                section = "texts"
+                                contactId = id
+                            }, inboxRevision = inboxRevision)
+                    }
                     section == "music" && musicConfig.visible -> key(musicWorldId) {
                         PhoneMusicPage(musicConfig, playbackState, ::updateMusic,
                             onPlay = { queue, start, shuffle ->
@@ -371,7 +387,8 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             onContacts = { section = "contacts" },
                             unreadConversations = unreadCount,
                             recentDisplayName = recent?.let(::savedName),
-                            recentUnread = recent?.let(::unread) == true
+                            recentUnread = recent?.let(::unread) == true,
+                            onGallery = { section = "gallery" }
                         )
                     }
                 }
@@ -401,7 +418,8 @@ internal fun PersonaPhoneLauncher(
     onContacts: (() -> Unit)? = null,
     unreadConversations: Int = 0,
     recentDisplayName: String? = null,
-    recentUnread: Boolean = false
+    recentUnread: Boolean = false,
+    onGallery: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val time by produceState(System.currentTimeMillis()) {
@@ -480,6 +498,8 @@ internal fun PersonaPhoneLauncher(
                         Modifier.widthIn(max = 100.dp), onSettings)
                     if (onContacts != null) PhoneAppTile("Contacts", Icons.Default.Person, "phone_directory",
                         Modifier.widthIn(max = 100.dp), onContacts)
+                    if (onGallery != null) PhoneAppTile("Gallery", Icons.Default.Image, "phone_gallery",
+                        Modifier.widthIn(max = 100.dp), onGallery)
                 }
                 Spacer(Modifier.height(20.dp))
             }
@@ -601,7 +621,9 @@ internal fun PhoneThread(
     campaignLinked: Boolean,
     displayName: String = contact.name,
     onReadPosition: (PhoneStore.MessagePosition) -> Unit = {},
-    onContactDetails: (() -> Unit)? = null
+    onContactDetails: (() -> Unit)? = null,
+    sharedPhoto: ByteArray? = null,
+    onSharedPhotoAccepted: () -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -631,7 +653,17 @@ internal fun PhoneThread(
     var inspection by remember(target, contact.id) { mutableStateOf<PhoneTextPreview?>(null) }
     var pickedPhoto by remember(target, contact.id) { mutableStateOf<ByteArray?>(null) }
     var viewingPhoto by remember(target, contact.id) { mutableStateOf<ByteArray?>(null) }
+    var savingGalleryPhoto by remember { mutableStateOf(false) }
+    var gallerySaveError by remember { mutableStateOf<String?>(null) }
+    val galleryStore = remember(context.applicationContext) { PhoneGalleryStore(context.applicationContext) }
     var preparingPhoto by remember { mutableStateOf(false) }
+    val consumeSharedPhoto by rememberUpdatedState(onSharedPhotoAccepted)
+    LaunchedEffect(sharedPhoto) {
+        if (sharedPhoto != null) {
+            pickedPhoto = sharedPhoto
+            consumeSharedPhoto()
+        }
+    }
     val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null && !requestRunning) {
             preparingPhoto = true
@@ -834,7 +866,7 @@ internal fun PhoneThread(
                                         val canView = !selecting && !requestRunning
                                         PhonePhotoView(bytes, if (persona) "Persona photo" else "Photo from $displayName",
                                             Modifier.fillMaxWidth().height(146.dp).testTag("phone_inline_photo")
-                                                .clickable(enabled = canView, onClickLabel = "View photo") { viewingPhoto = bytes })
+                                                .clickable(enabled = canView, onClickLabel = "View photo") { gallerySaveError = null; viewingPhoto = bytes })
                                     } ?: Text("Photo attachment", style = MaterialTheme.typography.labelMedium)
                                 }
                                 if (!message.hasPhoto || message.text != PhonePhotoContract.PHOTO_ONLY) {
@@ -947,9 +979,31 @@ internal fun PhoneThread(
         )
     }
     viewingPhoto?.let { photo ->
-        AlertDialog(onDismissRequest = { viewingPhoto = null }, title = { Text("Photo") },
-            text = { PhonePhotoView(photo, "Full photo", Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 380.dp).height(340.dp)) },
-            confirmButton = { TextButton(onClick = { viewingPhoto = null }) { Text("Done") } })
+        AlertDialog(onDismissRequest = { if (!savingGalleryPhoto) viewingPhoto = null }, title = { Text("Photo") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PhonePhotoView(photo, "Full photo", Modifier.fillMaxWidth().height(280.dp))
+                    gallerySaveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    if (savingGalleryPhoto) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !savingGalleryPhoto, modifier = Modifier.testTag("phone_save_message_photo"),
+                    onClick = {
+                        savingGalleryPhoto = true
+                        gallerySaveError = null
+                        scope.launch {
+                            try {
+                                galleryStore.saveCopy(target, photo, "Photo from conversation with $displayName")
+                                viewingPhoto = null
+                                savedNotice = "Saved to camera roll."
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { gallerySaveError = e.message ?: "Could not save this photo." }
+                            finally { savingGalleryPhoto = false }
+                        }
+                    }) { Text("Save to Gallery") }
+            },
+            dismissButton = { TextButton(enabled = !savingGalleryPhoto, onClick = { viewingPhoto = null }) { Text("Done") } })
     }
     inspection?.let { operation ->
         val result by produceState<Result<PhoneTextInspection>?>(null, target, contact.id, operation) {

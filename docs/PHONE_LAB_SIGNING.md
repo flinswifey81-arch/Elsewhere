@@ -1,10 +1,10 @@
-# Phone Lab — independent manual signing
+# Phone Lab — independent signing
 
 Phone Lab is a separate installable Android application. It has no dependency on Hazel's Test signer.
 
 - Package: `com.aistudio.elsewhere.abwzy.test.lab.immersion`
 - Launcher: **Elsewhere Phone Lab**
-- Baseline local Music + launcher build: [run 46349782959](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/46349782959), source `961c7e60079153d7e0700a6ae169bf2ceb3fff2c`. CI passed; device acceptance remains outstanding.
+- Baseline local Music + launcher build: [run 46349782959](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/46349782959), source `961c7e60079153d7e0700a6ae169bf2ceb3fff2c`. CI passed; the owner reported successful installation and playback.
 - Initial manual signing attempt [46353302814](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/46353302814) verified the unsigned input and stopped because the older Test keystore secret was not available. No signed Phone Lab APK was produced by that attempt.
 - Since this is a first installation, use a new permanent **Phone Lab-only** key. Do not substitute the production or Test keys. If a Phone Lab APK has already been signed/installed separately, recover its original signer rather than creating a replacement.
 
@@ -32,7 +32,7 @@ Review the downloaded script. Then run it:
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:TEMP\setup-phone-lab-signing.ps1"
 ```
 
-The execution-policy setting applies only to that child PowerShell process. Type CREATE for a first-time key, enter a strong password (at least 12 printable ASCII characters, no spaces), confirm it, and type CONFIGURE to authorize the encrypted GitHub secret upload. The script writes only the four dedicated Lab secrets and the Lab certificate pin. It keeps the key at `%USERPROFILE%\.elsewhere-signing\phone-lab.p12`, outside the repository, and refuses to replace a configured identity. Back up that key securely and save its password in your password manager. Never upload the key to a public artifact, GitHub commit, or chat. The script is a proposed owner-run helper, not yet executed on the owner's machine.
+The execution-policy setting applies only to that child PowerShell process. Type CREATE for a first-time key, enter a strong password (at least 12 printable ASCII characters, no spaces), confirm it, and type CONFIGURE to authorize the encrypted GitHub secret upload. The script writes only the four dedicated Lab secrets and the Lab certificate pin. It keeps the key at `%USERPROFILE%\.elsewhere-signing\phone-lab.p12`, outside the repository, and refuses to replace a configured identity. Back up that key securely and save its password in your password manager. Never upload the key to a public artifact, GitHub commit, or chat. The owner successfully configured the dedicated signing key and installed signed Phone Lab builds. Do not repeat setup for ordinary updates.
 
 The dedicated repository Actions secrets are:
 
@@ -43,7 +43,11 @@ The dedicated repository Actions secrets are:
 
 The repository Actions **variable** (public certificate fingerprint, not a private key) is `ELSEWHERE_PHONE_LAB_CERT_SHA256`. The signer requires this pin. Existing production and Test secrets and variables are not changed. If the script is interrupted, rerun it with the same local key and password; never delete the key to solve an error.
 
-## Sign and install
+## Automatic signing (preferred)
+
+The isolated preview workflow now signs its own successful push build on a fresh runner. The signing job has no checkout or source build, receives only the same run's verified unsigned artifact, validates the exact commit and version, and uses the existing dedicated key and pinned certificate. It runs only for this repository's Phone Lab branch after all preview steps pass. Download **Elsewhere-Phone-Lab-APK** from the successful preview run on the phone; no laptop or manual trigger is needed. Do not uninstall an existing Phone Lab installation. If signing fails, review the job and correct the failure; never regenerate a working key.
+
+## Manual signing fallback
 
 1. Open [Build Android Testing APK](https://github.com/flinswifey81-arch/Elsewhere/actions/workflows/build-testing-apk.yml).
 2. Click **Run workflow** and choose **work/persona-phone-immersion** (not main).
@@ -57,4 +61,4 @@ Unsigned artifacts expire after three days; rerun a successful preview if expire
 
 ## Merge boundary
 
-GitHub registers the manual workflow from the default branch. To avoid changing main, this branch replaces the existing `.github/workflows/build-testing-apk.yml` only here. Preserve the original Sandbox-signing workflow when integrating app features. Do not merge this branch-specific signing replacement to main or the consolidated Test branch.
+GitHub registers the manual workflow from the default branch. To avoid changing main, this branch replaces the existing `.github/workflows/build-testing-apk.yml` only here. Preserve the original Sandbox-signing workflow when integrating app features. Do not merge either branch-specific signing workflow to main or the consolidated Test branch.
