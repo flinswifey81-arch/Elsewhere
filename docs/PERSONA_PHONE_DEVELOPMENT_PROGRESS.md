@@ -146,6 +146,20 @@ bash qa/verify-elsewhere-test.sh bash ./gradlew --offline --no-daemon \
 - **IMPLEMENTED** for World Pulse review, editable JSON copies and export from the existing Phone screen. Review can show the authored public JSON before approving the selected Campaign's starter. Selected authored definitions and approved starter content use the same public v1 validator during import, export and archive inspection. Existing live history stays scoped to the original pack. Settings distinguishes whole-app backups, additive World archives and definitions, and shows validated image counts before replacement. Music saves participate in the same data replacement guard as the other Persona Phone stores, so a queued edit from an older data revision cannot overwrite a restored library.
 - **UNVERIFIED** on a device. Exercise the exact World and Campaign mapping, an edited Feed Pack copy, a password-protected backup on disposable data, restored photo organization and Music relinking. Also check real Android picker behavior, a signed in-place upgrade and preserved vision input on the owner's provider account.
 
+| Test 1037 work | Status and scope |
+| --- | --- |
+| Resource integration | IMPLEMENTED on `e9618f5651fc2106a455cce588b43c9d95df77e3`. AUTOMATED TESTED in the dedicated import and migration suites. |
+| Encrypted media portability | IMPLEMENTED on `25387b54deee7d6f0658b5f0b8f491f225e09946`. The first focused media run was AUTOMATED TESTED. Whole-app archives carry Gallery, Photo Bank and Music data. World archives carry their existing selected history. |
+| Import and restore UI | IMPLEMENTED on `25387b5` and `598cdf3d0376d40b55240a17b505922992288f14`. Device acceptance remains UNVERIFIED. Contact portraits, per-conversation wallpapers and in-place Pulse branding remain deferred. |
+| Test 1036 recovery baseline | MANUALLY VERIFIED by the owner at the scope reported above. |
+
+### Device acceptance for a signed Test 1037 candidate
+
+1. Confirm the signed candidate's package, version, certificate and exact unsigned CI payload. Install the update over Test 1036. Check an existing Story, Campaign, Scenario, saved memories, message variants and private Texting history.
+2. In a disposable World, review a mixed batch and its public starter JSON. Confirm exact Campaign selection, explicit same-ID replacement, and independent copy and reimport behavior. Open active and sibling playthroughs to check that only the reviewed scope received starter posts.
+3. Restore a password-protected backup using disposable data. Verify photos and album membership, editable Photo Bank labels, contact aliases and read markers, and saved public Pulse state. Confirm Music tracks require relinking and playlist order survives. Check that automatic contact check-ins require a fresh opt-in.
+4. On the owner's model account, cold-launch with Sonnet 4.5 selected and check an image send in Story and Private Texting. Compare Context Inspector with a historical action and the active thread's eligible history.
+
 ## Remaining acceptance and backlog
 
 - Resolve remaining unfiltered JVM failures and perform device acceptance for the next signed candidate.
