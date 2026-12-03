@@ -774,8 +774,10 @@ internal fun PhoneThread(
                         }
                 }
                 val replyId = engine.reply(pending)
-                updateVisible(replyId, phone.message(target, contact.id, replyId))
-                phone.message(target, contact.id, "$replyId-2")?.let { updateVisible(it.id, it) }
+                val reply = phone.message(target, contact.id, replyId)
+                val followUp = phone.message(target, contact.id, "$replyId-2")
+                updateVisible(replyId, reply)
+                followUp?.let { updateVisible(it.id, it) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

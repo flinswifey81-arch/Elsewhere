@@ -147,6 +147,10 @@ class RedesignStoryPhoneTest {
         compose.onNodeWithTag("phone_contact_alias").performTextInput("Garage Buddy")
         compose.onNodeWithTag("phone_contact_pin").performClick()
         compose.onNodeWithTag("phone_contact_save").performClick()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("Pinned").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("Garage Buddy").fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithText("Pinned").assertIsDisplayed()
         compose.onNodeWithText("Garage Buddy").assertIsDisplayed()
         compose.onNodeWithTag("phone_contact_character:$lead").performClick()
