@@ -7,7 +7,7 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.model.*
 
-const val APP_DATABASE_VERSION = 28
+const val APP_DATABASE_VERSION = 29
 
 @Database(
     entities = [
@@ -57,7 +57,8 @@ const val APP_DATABASE_VERSION = 28
         CampaignMemoryShareEntity::class,
         IdentityCollectionEntity::class,
         IdentityCollectionCharacterEntity::class,
-        IdentityCollectionPersonaEntity::class
+        IdentityCollectionPersonaEntity::class,
+        CombinedImportReceipt::class
     ],
     version = APP_DATABASE_VERSION,
     exportSchema = false
@@ -80,8 +81,16 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun campaignDao(): CampaignDao
 
     abstract fun identityCollectionDao(): IdentityCollectionDao
+    abstract fun combinedImportReceiptDao(): CombinedImportReceiptDao
 
     companion object {
+        /** Durable witness for coordinated combined import file promotion. */
+        val MIGRATION_28_29 = object : Migration(28, 29) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE combined_import_receipts (id TEXT NOT NULL PRIMARY KEY)")
+            }
+        }
+
         /** Local Library organization only: neither profiles nor stories are rewritten. */
         val MIGRATION_27_28 = object : Migration(27, 28) {
             override fun migrate(db: SupportSQLiteDatabase) {

@@ -31,6 +31,7 @@ fi
   --tests 'com.example.domain.backup.BackupCryptoTest' \
   --tests 'com.example.domain.PromptOptionalContextFitterTest' \
   --tests 'com.example.AppDatabaseMigrationTest.migrationFrom27To28OpensExistingRoomDatabaseAndKeepsStory' \
+  --tests 'com.example.AppDatabaseMigrationTest.migrationFrom28To29KeepsExistingStoryAndCreatesOnlyAnEmptyImportReceiptTable' \
   --tests 'com.example.AppDatabaseMigrationTest.migrationFrom26To27KeepsExistingSettingsAndDefaultsToSpotlight' \
   --tests 'com.example.ChatDetailGenerationTest.naturalSoloCastAcceptsNpcOnlyReplyWithoutReassigningPriorSpotlightHistory' \
   --tests 'com.example.ChatDetailGenerationTest.dedicatedStoryRequestUsesOnlyExplicitlySavedPhoneAndPulseContent'

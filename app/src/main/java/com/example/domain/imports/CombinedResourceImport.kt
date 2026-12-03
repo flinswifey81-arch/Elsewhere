@@ -1,7 +1,9 @@
 package com.example.domain.imports
 
+import android.content.Context
 import androidx.room.withTransaction
 import com.example.data.AppDatabase
+import com.example.data.CombinedImportReceipt
 import com.example.data.model.ScenarioCodec
 import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.AppDataRevision
@@ -13,14 +15,18 @@ import com.example.domain.repository.PersonaRepository
 import com.example.domain.repository.ScenarioRepository
 import com.example.domain.repository.WorldRepository
 import com.example.domain.world.WorldDefinitionCodec
+import com.example.phonelab.PulseFeedPack
+import com.example.phonelab.PulseImportStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
-/** Library definition imports. No backup restore, in-progress story state, or file-backed resources. */
+/** Reviewed library definitions and public Feed Pack starters. */
 class CombinedResourceImport(
     private val database: AppDatabase,
     private val coordinator: AppDataMaintenanceCoordinator,
@@ -31,7 +37,10 @@ class CombinedResourceImport(
     private val npc: NpcRepository,
     private val worlds: WorldRepository,
     moshi: Moshi,
+    context: Context? = null,
 ) {
+    private val pulseJournal = context?.let { CombinedPulseJournal(it.noBackupFilesDir) }
+
     enum class Kind(val wire: String, val label: String) {
         CHARACTER("character", "Character"),
         PERSONA("persona", "Persona"),
@@ -39,6 +48,7 @@ class CombinedResourceImport(
         NPC_LIBRARY("npc_library", "NPC Library"),
         SCENARIO("scenario", "Scenario"),
         WORLD("world", "World Definition"),
+        PULSE_FEED_PACK("pulse_feed_pack", "World Pulse Feed Pack"),
     }
 
     data class Source(val filename: String, val json: String)
@@ -46,21 +56,29 @@ class CombinedResourceImport(
     data class Imported(val entry: Entry, val id: String, val replaced: Boolean = false)
     data class Target(val kind: Kind, val id: String)
     data class Collision(val target: Target, val entry: Entry, val existingLabel: String)
+    data class PulseDestination(val worldId: String, val worldTitle: String, val campaignId: String? = null,
+                                val campaignTitle: String? = null) {
+        val label: String get() = "$worldTitle · ${campaignTitle ?: "World templates only"}"
+    }
+    class PulseDestinationRequired : IllegalArgumentException("Choose a saved World or Campaign for the World Pulse Feed Packs.")
 
     class Preview internal constructor(
         internal val owner: CombinedResourceImport,
         internal val revision: AppDataRevision,
         internal val resources: List<Resource>,
         internal val existing: Map<Target, Existing>,
+        val pulseDestination: PulseDestination?,
     ) {
         val entries: List<Entry> get() = resources.map(Resource::entry)
+        val feedPacks: List<PulseFeedPack> get() = resources.mapNotNull(Resource::feedPack)
         val collisions: List<Collision> get() = resources.mapNotNull { resource ->
             val target = resource.target ?: return@mapNotNull null
             existing[target]?.let { Collision(target, resource.entry, it.label) }
         }
     }
 
-    internal data class Resource(val entry: Entry, val json: String, val target: Target? = null)
+    internal data class Resource(val entry: Entry, val json: String, val target: Target? = null,
+                                 val feedPack: PulseFeedPack? = null)
 
     // Full data-class snapshots avert same-millisecond races and detect a Lorebook-entry edit
     // even when the parent book timestamp did not change. These never leave the process.
@@ -73,9 +91,9 @@ class CombinedResourceImport(
     /**
      * Run DB-only readers/validators in a transaction that always rolls back. Existing
      * targets use the approved-in-principle replacement path for validation only.
-     * Never add file/network work to [applyOne] without revisiting this boundary.
+     * Feed Packs are validated without opening their destination store.
      */
-    suspend fun preview(sources: List<Source>): Preview {
+    suspend fun preview(sources: List<Source>, pulseDestination: PulseDestination? = null): Preview {
         val revision = coordinator.captureRevision()
         val resources = withContext(Dispatchers.Default) {
             val seen = mutableSetOf<Target>()
@@ -87,32 +105,67 @@ class CombinedResourceImport(
                 }
             }
         }
+        val destination = if (resources.any { it.feedPack != null }) {
+            requireNotNull(pulseJournal) { "World Pulse import is unavailable in this installation." }
+            pulseDestination ?: throw PulseDestinationRequired()
+        } else null
         var existing = emptyMap<Target, Existing>()
         coordinator.withMutation(revision) {
             try {
                 database.withTransaction {
+                    destination?.let { requireDestination(it) }
                     existing = resources.mapNotNull { resource ->
                         val target = resource.target ?: return@mapNotNull null
                         currentDefinition(target)?.let { target to it }
                     }.toMap()
-                    resources.forEach { applyOne(it, it.target?.let(existing::containsKey) == true) }
+                    resources.filter { it.feedPack == null }.forEach {
+                        applyOne(it, it.target?.let(existing::containsKey) == true)
+                    }
                     throw RollBackPreview()
                 }
             } catch (_: RollBackPreview) {
                 // A thrown exception leaves the outer Room transaction uncommitted.
             }
         }
-        return Preview(this, revision, resources, existing)
+        return Preview(this, revision, resources, existing, destination)
+    }
+
+    suspend fun pulseDestinations(): List<PulseDestination> {
+        if (pulseJournal == null) return emptyList()
+        val campaigns = database.campaignDao().getAllCampaigns().groupBy { it.worldId }
+        return database.worldDao().getWorlds().flatMap { world ->
+            listOf(PulseDestination(world.worldId, world.title)) + campaigns[world.worldId].orEmpty().map {
+                PulseDestination(world.worldId, world.title, it.campaignId, it.title)
+            }
+        }
+    }
+
+    private suspend fun requireDestination(destination: PulseDestination) {
+        val world = database.worldDao().getWorld(destination.worldId)
+        val campaign = destination.campaignId?.let { database.campaignDao().getCampaign(it) }
+        require(world != null && world.title == destination.worldTitle &&
+            (destination.campaignId == null || campaign != null &&
+                campaign.worldId == world.worldId && campaign.title == destination.campaignTitle)) {
+            "The selected World or Campaign changed after review. Choose its destination and review again."
+        }
     }
 
     /** Exact, explicit per-target consent; all preflight rechecks run before any committed write. */
-    suspend fun apply(preview: Preview, confirmedReplacements: Set<Target> = emptySet()): List<Imported> {
-        require(preview.owner === this) { "Preview this import again before applying." }
+    suspend fun apply(
+        preview: Preview, confirmedReplacements: Set<Target> = emptySet(), approvedPublicStarters: Boolean = false
+    ): List<Imported> = withContext(Dispatchers.IO) {
+        require(preview.owner === this@CombinedResourceImport) { "Preview this import again before applying." }
         require(confirmedReplacements.toSet() == preview.existing.keys) {
             "Confirm each existing resource you want to replace before importing the batch."
         }
-        return coordinator.withMutation(preview.revision) {
-            database.withTransaction {
+        val destination = preview.pulseDestination
+        require(!approvedPublicStarters || (destination?.campaignId != null && preview.feedPacks.any { it.starterId != null })) {
+            "Choose a Campaign and review public starter content before importing it."
+        }
+        coordinator.withMutation(preview.revision) {
+            recoverPulseImport()
+            val imported = try { database.withTransaction {
+                destination?.let { requireDestination(it) }
                 preview.resources.forEach { resource ->
                     val target = resource.target ?: return@forEach
                     val current = currentDefinition(target)
@@ -121,9 +174,46 @@ class CombinedResourceImport(
                         "${resource.entry.source}: The existing ${target.kind.label} changed after review. Review the entire batch again."
                     }
                 }
-                preview.resources.map { applyOne(it, it.target?.let(preview.existing::containsKey) == true) }
+                val results = preview.resources.filter { it.feedPack == null }
+                    .map { applyOne(it, it.target?.let(preview.existing::containsKey) == true) }
+                if (destination == null) results else results + applyFeedPacks(preview, destination, approvedPublicStarters)
+            } } catch (failure: Throwable) {
+                try { recoverPulseImport() } catch (recovery: Exception) { failure.addSuppressed(recovery) }
+                throw failure
+            }
+            recoverPulseImport()
+            imported
+        }
+    }
+
+    private suspend fun applyFeedPacks(preview: Preview, destination: PulseDestination, useStarter: Boolean): List<Imported> {
+        val journal = checkNotNull(pulseJournal)
+        val results = mutableListOf<Imported>()
+        val record = journal.stage(destination.worldId) { staging: File ->
+            val store = PulseImportStore(staging.toPath(), object : PulseImportStore.Membership {
+                override fun worldExists(worldId: String) = worldId == destination.worldId
+                override fun campaignBelongsToWorld(worldId: String, campaignId: String) =
+                    worldExists(worldId) && campaignId == destination.campaignId
+            })
+            for (resource in preview.resources.filter { it.feedPack != null }) entryError(resource.entry.source) {
+                val feed = store.preview(resource.json.toByteArray(Charsets.UTF_8), destination.worldId, destination.campaignId)
+                val receipt = store.apply(feed, useStarter && resource.feedPack?.starterId != null)
+                results += Imported(resource.entry, receipt.templateId)
             }
         }
+        if (record != null) {
+            database.combinedImportReceiptDao().commit(CombinedImportReceipt(record.id))
+            journal.promote(record)
+        }
+        return results
+    }
+
+    private suspend fun recoverPulseImport() = withContext(NonCancellable) {
+        val journal = pulseJournal ?: return@withContext
+        val record = journal.pending() ?: return@withContext
+        val receipts = database.combinedImportReceiptDao()
+        journal.finish(record, receipts.committed(record.id))
+        receipts.clear(record.id)
     }
 
     private suspend fun currentDefinition(target: Target): Existing? = when (target.kind) {
@@ -136,7 +226,7 @@ class CombinedResourceImport(
         Kind.SCENARIO -> scenarios.get(target.id)?.let {
             Existing(runCatching { ScenarioCodec.decode(it.definitionJson).title }.getOrDefault("Scenario"), it)
         }
-        Kind.NPC_LIBRARY, Kind.WORLD -> null
+        Kind.NPC_LIBRARY, Kind.WORLD, Kind.PULSE_FEED_PACK -> null
     }
 
     private suspend fun applyOne(resource: Resource, replace: Boolean): Imported = entryError(resource.entry.source) {
@@ -153,6 +243,7 @@ class CombinedResourceImport(
                 scenarioId
             }
             Kind.WORLD -> worlds.importDefinition(resource.json).worldId
+            Kind.PULSE_FEED_PACK -> error("A Feed Pack must be staged with its selected destination.")
         }
         Imported(resource.entry, id, replace)
     }
@@ -208,6 +299,7 @@ class CombinedResourceImport(
     }
 
     private fun resource(kind: Kind, source: String, data: Map<String, Any?>, raw: String, labelOverride: String?): Resource {
+        val feedPack = if (kind == Kind.PULSE_FEED_PACK) PulseFeedPack.parse(raw.toByteArray(Charsets.UTF_8)) else null
         fun label(value: Any?): String? = (value as? String)?.lineSequence()?.firstOrNull()?.trim()?.take(150)?.ifBlank { null }
         val guessed = when (kind) {
             Kind.CHARACTER -> data["display_name"] ?: data["name"] ?: (data["data"] as? Map<*, *>)?.get("name")
@@ -215,6 +307,7 @@ class CombinedResourceImport(
             Kind.LOREBOOK, Kind.NPC_LIBRARY -> data["name"]
             Kind.SCENARIO -> data["title"]
             Kind.WORLD -> (data["world"] as? Map<*, *>)?.get("title")
+            Kind.PULSE_FEED_PACK -> feedPack?.name
         }
         val name = label(labelOverride) ?: label(guessed) ?: source.substringBefore(", item ").removeSuffix(".json").take(150)
         val typedId = when (kind) {
@@ -223,6 +316,7 @@ class CombinedResourceImport(
             Kind.LOREBOOK -> data["id"]
             Kind.SCENARIO -> data["scenario_id"] ?: UUID.randomUUID().toString()
             Kind.NPC_LIBRARY, Kind.WORLD -> null
+            Kind.PULSE_FEED_PACK -> feedPack?.templateId
         }
         val target = typedId?.let {
             require(it is String && it.isNotBlank() && it.length <= 200) {
@@ -230,13 +324,11 @@ class CombinedResourceImport(
             }
             Target(kind, it)
         }
-        return Resource(Entry(source, kind, name), raw, target)
+        return Resource(Entry(source, kind, name), raw, target, feedPack)
     }
 
     private fun detect(obj: Map<String, Any?>): Kind? {
-        if (obj["format"] == "elsewhere.world-pulse.feed-pack") {
-            error("Import a World Pulse Feed Pack from Persona’s Phone, where you can choose its World and playthrough.")
-        }
+        if (obj["format"] == "elsewhere.world-pulse.feed-pack") return Kind.PULSE_FEED_PACK
         if (obj["format"] == WorldDefinitionCodec.FORMAT) return Kind.WORLD
         val matches = buildList {
             if (obj.containsKey("character_id") || obj.containsKey("character_name") ||

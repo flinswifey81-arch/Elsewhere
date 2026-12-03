@@ -332,7 +332,7 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
         operation: (Path, MutableMap<String, Any?>) -> T,
     ): T = synchronized(IN_PROCESS) {
         checkScope(world, campaign)
-        val stem = pulseDigest(world)
+        val stem = snapshotFilename(world).removeSuffix(".json")
         val path = directory.resolve("$stem.json")
         if (!create && !Files.exists(path)) return@synchronized operation(path, linkedMapOf())
         Files.createDirectories(directory)
@@ -377,8 +377,9 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
         return contents[name] as? MutableMap<String, Any?> ?: throw IOException("Stored feed has an invalid section.")
     }
 
-    private companion object {
-        val IN_PROCESS = Any()
+    companion object {
+        private val IN_PROCESS = Any()
         const val MAX_WORLD_BYTES = 16 * 1024 * 1024
+        fun snapshotFilename(worldId: String): String = "${pulseDigest(worldId)}.json"
     }
 }

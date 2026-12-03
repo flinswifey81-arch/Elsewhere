@@ -108,8 +108,10 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
                 AppDatabase.MIGRATION_24_25,
                 AppDatabase.MIGRATION_25_26,
                 AppDatabase.MIGRATION_26_27,
-                AppDatabase.MIGRATION_27_28
+                AppDatabase.MIGRATION_27_28,
+                AppDatabase.MIGRATION_28_29
             )
+            .addCallback(com.example.domain.imports.CombinedPulseJournal(context.noBackupFilesDir).roomCallback())
             .build()
     }
 
@@ -117,7 +119,7 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
         if (com.example.BuildConfig.BUILD_TYPE == "phoneIntegration")
             com.example.domain.imports.CombinedResourceImport(
                 database, dataCoordinator, characterRepository, personaRepository, lorebookRepository,
-                scenarioRepository, npcRepository, worldRepository, moshi
+                scenarioRepository, npcRepository, worldRepository, moshi, context
             )
         else null
     }

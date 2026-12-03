@@ -47,6 +47,9 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
     var status by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
     var showPaste by remember { mutableStateOf(false) }
     var pasted by remember { mutableStateOf("") }
+    var selectDestination by remember {
+        mutableStateOf<Pair<List<CombinedResourceImport.Source>, List<CombinedResourceImport.PulseDestination>>?>(null)
+    }
 
     fun review(read: suspend () -> List<CombinedResourceImport.Source>) {
         if (busy) return
@@ -54,7 +57,15 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
         status = null
         scope.launch {
             try {
-                preview = importer.preview(read())
+                val sources = read()
+                try {
+                    preview = importer.preview(sources)
+                } catch (_: CombinedResourceImport.PulseDestinationRequired) {
+                    val destinations = importer.pulseDestinations()
+                    if (destinations.isEmpty()) {
+                        status = false to "Save a World before importing a Feed Pack here. An in-Story pack can be imported from the Persona Phone."
+                    } else selectDestination = sources to destinations
+                }
             } catch (c: CancellationException) { throw c }
             catch (e: Exception) { status = false to (e.message ?: "The import could not be previewed.") }
             finally { busy = false }
@@ -82,7 +93,7 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
         Text("Import resources together", style = MaterialTheme.typography.titleSmall)
         Text(
             "Review a mix of Characters, Personas, Lorebooks, NPC Library banks, Scenarios, and World Definitions. " +
-                "You choose whether to replace existing same-ID resources. Use the Phone to import a World Pulse pack.",
+                "You can also choose a saved World or Campaign for World Pulse Feed Packs.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -130,9 +141,39 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
         dismissButton = { TextButton(onClick = { showPaste = false }) { Text("Cancel") } }
     )
 
+    selectDestination?.let { (sources, destinations) ->
+        AlertDialog(
+            onDismissRequest = { selectDestination = null },
+            title = { Text("Choose a World Pulse destination") },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    destinations.forEach { destination ->
+                        TextButton(onClick = {
+                            selectDestination = null
+                            busy = true
+                            scope.launch {
+                                try { preview = importer.preview(sources, destination) }
+                                catch (c: CancellationException) { throw c }
+                                catch (e: Exception) { status = false to (e.message ?: "Review the destination again.") }
+                                finally { busy = false }
+                            }
+                        }) {
+                            Column {
+                                Text(destination.label)
+                                Text(destination.campaignId ?: destination.worldId, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { selectDestination = null }) { Text("Cancel") } }
+        )
+    }
+
     preview?.let { pending ->
         val collisions = remember(pending) { pending.collisions }
         var approved by remember(pending) { mutableStateOf(emptySet<CombinedResourceImport.Target>()) }
+        var useStarter by remember(pending) { mutableStateOf(false) }
         AlertDialog(
             onDismissRequest = { preview = null },
             title = { Text("Review resource import") },
@@ -144,6 +185,21 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
                     Text("No changes have been made. This whole batch will be applied together or not at all.")
                     for (entry in pending.entries) {
                         Text("${entry.kind.label}: ${entry.label}\n${entry.source}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    pending.pulseDestination?.let { destination ->
+                        Text("World Pulse destination: ${destination.label}")
+                        pending.feedPacks.forEach { pack ->
+                            Text("${pack.name} · ${pack.platforms} platforms · ${pack.accounts} accounts · " +
+                                "${pack.publicEvents} public events · ${pack.posts} posts · ${pack.replies} replies",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (destination.campaignId != null && pending.feedPacks.any { it.starterId != null }) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = useStarter, onCheckedChange = { useStarter = it },
+                                    modifier = Modifier.semantics { contentDescription = "Approve public Campaign starter content" })
+                                Text("I approve the packs' starter events, posts and replies as public in this Campaign.")
+                            }
+                        }
                     }
                     if (collisions.isNotEmpty()) {
                         Text(
@@ -194,7 +250,7 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
                         busy = true
                         scope.launch {
                             try {
-                                val results = importer.apply(pending, confirmed)
+                                val results = importer.apply(pending, confirmed, useStarter)
                                 val count = results.size
                                 val replaced = results.count { it.replaced }
                                 val message = when {
@@ -205,7 +261,7 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
                                 }
                                 status = true to message
                             } catch (c: CancellationException) { throw c }
-                            catch (e: Exception) { status = false to ("Nothing was imported. " + (e.message ?: "Please try again.")) }
+                            catch (e: Exception) { status = false to (e.message ?: "The import did not finish. Review the batch again.") }
                             finally { busy = false }
                         }
                     },

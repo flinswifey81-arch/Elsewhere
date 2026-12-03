@@ -136,6 +136,11 @@ bash qa/verify-elsewhere-test.sh bash ./gradlew --offline --no-daemon \
 
 - **UNVERIFIED** for the signed candidate and on-device data retention. The package matches the signed 1035 reference and the version increases from `1035` to `1036`. Room remains at schema 28 and the Persona Phone database stays at schema 3. Hazel must sign the exact unsigned input with the established Test key. The returned APK needs the same certificate as 1035 and an exact CI payload comparison before an in-place upgrade, followed by device acceptance and the owner's live vision check.
 
+## Resource integration and portability assignment
+
+- **MANUALLY VERIFIED** by the owner at the scope reported. The owner installed Test 1036 and reports that the app works, including the visible UI changes. No individual device test results were supplied. The accepted recovery point is `8b72532e71a7d433ee41e39e521fe11eecd8f4ca`, package `com.aistudio.elsewhere.abwzy.test.lab`, with owner-supplied signed APK SHA-256 `3455e6fe6caa6fce98e096b62639795b592278f7b5eb52cc111d9b5254196438`. Its established Test certificate SHA-256 is `b790bb5b4b4b2af11ce0084285cbd7683c59df1d4692cd471e1256a2d2ae6896`.
+- **IMPLEMENTED** for combined Feed Pack import. Room 28→29 adds an empty import-receipt table, with no change to existing rows, settings, relationships or media. A batch stages the next Pulse snapshot and retains the previous one before promoting anything. The receipt commits in the same Room transaction as the definitions. Recovery uses that receipt to resolve a process interruption between file promotion and the Room commit. Receipts stay outside portable backups. Feed Pack destinations use exact saved World or Campaign IDs, with an explicit Campaign starter option. Exact duplicate packs preserve the existing feed history. Edited packs have new immutable definitions, so they cannot overwrite the original feed or its posts.
+
 ## Remaining acceptance and backlog
 
 - Resolve the remaining unfiltered JVM failures. Perform the device acceptance checks using the verified signed Test 1035 APK.

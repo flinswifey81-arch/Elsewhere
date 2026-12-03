@@ -42,19 +42,45 @@ class AppDatabaseMigrationTest {
         try {
             room.chatDao().insertChat(chat)
             val db = room.openHelper.writableDatabase
+            db.execSQL("DROP TABLE combined_import_receipts")
             db.execSQL("DROP TABLE identity_collection_characters")
             db.execSQL("DROP TABLE identity_collection_personas")
             db.execSQL("DROP TABLE identity_collections")
             db.version = 27
         } finally { room.close() }
         val upgraded = Room.databaseBuilder(context, AppDatabase::class.java, databaseName)
-            .addMigrations(AppDatabase.MIGRATION_27_28).build()
+            .addMigrations(AppDatabase.MIGRATION_27_28, AppDatabase.MIGRATION_28_29).build()
         try {
-            assertEquals(28, upgraded.openHelper.writableDatabase.version)
+            assertEquals(29, upgraded.openHelper.writableDatabase.version)
             assertEquals(chat, upgraded.chatDao().getChatById(chat.chatId))
             assertTrue(upgraded.identityCollectionDao().collections().isEmpty())
             assertTrue(upgraded.identityCollectionDao().characters().isEmpty())
             assertTrue(upgraded.identityCollectionDao().personas().isEmpty())
+        } finally { upgraded.close() }
+    }
+
+    @Test
+    fun migrationFrom28To29KeepsExistingStoryAndCreatesOnlyAnEmptyImportReceiptTable() = runBlocking {
+        val chat = com.example.data.model.ChatEntity(
+            chatId = "preserved-v28", displayName = "Test 1036 Story", chatType = com.example.data.model.ChatType.SOLO
+        )
+        val room = Room.databaseBuilder(context, AppDatabase::class.java, databaseName).build()
+        try {
+            room.chatDao().insertChat(chat)
+            room.openHelper.writableDatabase.apply {
+                execSQL("DROP TABLE combined_import_receipts")
+                version = 28
+            }
+        } finally { room.close() }
+        val upgraded = Room.databaseBuilder(context, AppDatabase::class.java, databaseName)
+            .addMigrations(AppDatabase.MIGRATION_28_29).build()
+        try {
+            assertEquals(29, upgraded.openHelper.writableDatabase.version)
+            assertEquals(chat, upgraded.chatDao().getChatById(chat.chatId))
+            upgraded.openHelper.writableDatabase.query("SELECT COUNT(*) FROM combined_import_receipts").use {
+                assertTrue(it.moveToFirst())
+                assertEquals(0, it.getInt(0))
+            }
         } finally { upgraded.close() }
     }
 
@@ -525,7 +551,8 @@ class AppDatabaseMigrationTest {
                 AppDatabase.MIGRATION_24_25,
                 AppDatabase.MIGRATION_25_26,
                 AppDatabase.MIGRATION_26_27,
-                AppDatabase.MIGRATION_27_28
+                AppDatabase.MIGRATION_27_28,
+                AppDatabase.MIGRATION_28_29
             )
             .allowMainThreadQueries()
             .build()
