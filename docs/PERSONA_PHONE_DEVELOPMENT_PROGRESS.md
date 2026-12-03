@@ -120,6 +120,22 @@ bash qa/verify-elsewhere-test.sh bash ./gradlew --offline --no-daemon \
 - **AUTOMATED TESTED** for the signed 1035 upgrade baseline. Android Build Tools 36.0.0 verified `com.aistudio.elsewhere.abwzy.test.lab`, version `1035`, with one valid v3 signer. Its certificate SHA-256 is `b790bb5b4b4b2af11ce0084285cbd7683c59df1d4692cd471e1256a2d2ae6896`. The version ledger reserves `1036` with the same Test application ID. The application manifests, database schemas and signing configuration are unchanged. The consolidated README still matches its reference byte for byte.
 - **UNVERIFIED** on a device or with a live Sonnet 4.5 request. Regression coverage uses fake providers and HTTP interceptors. The official CI artifact is prepared unsigned for the established external Test signer. Signing, comparison with the installed certificate, and in-place device acceptance are separate checks.
 
+### Test 1036 signing handoff
+
+- **AUTOMATED TESTED** on `8b72532e71a7d433ee41e39e521fe11eecd8f4ca`. The offline focused run passed 54 app tests, including the Scenario Inspector and photo-bank privacy assertions. The independent offline consolidated run using the checked-in worker configuration passed all 229 app tests, including both selected Room migration tests. Gradle reused 15 passing phone-core results in both local runs. There were no failures or skips.
+- **AUTOMATED TESTED** in the first attempt of [CI run `47157058660`](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47157058660). The consolidated gate passed with the checked-in worker isolation, then `:app:assemblePhoneIntegration` succeeded. Android Build Tools 36.0.0 checked the package, version, debuggable flag, 16 KB alignment and unsigned state. The APK passed `sha256sum -c SHA256SUMS`, and the upload log and artifact metadata agreed on the ZIP checksum.
+
+| Handoff field | Verified value |
+| --- | --- |
+| Source commit | `8b72532e71a7d433ee41e39e521fe11eecd8f4ca` |
+| Package and version | `com.aistudio.elsewhere.abwzy.test.lab` · `1036` · `1.6.0-test-lab` |
+| Unsigned APK | `Elsewhere-Test-UNSIGNED.apk` |
+| APK SHA-256 | `a720fc03f35cc1cb17005b4fd4b22b600a7be77f34a4411aa92af3eff014e814` |
+| ZIP SHA-256 | `a9dda050ecc8fbc16815405c0dfc645b1b333a87060d868c9e4608544716065e` |
+| Signing input | [Artifact `15753555401`](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47157058660/artifacts/15753555401), expires `2026-12-17 17:11:15 UTC` |
+
+- **UNVERIFIED** for the signed candidate and on-device data retention. The package matches the signed 1035 reference and the version increases from `1035` to `1036`. Room remains at schema 28 and the Persona Phone database stays at schema 3. Hazel must sign the exact unsigned input with the established Test key. The returned APK needs the same certificate as 1035 and an exact CI payload comparison before an in-place upgrade, followed by device acceptance and the owner's live vision check.
+
 ## Remaining acceptance and backlog
 
 - Resolve the remaining unfiltered JVM failures. Perform the device acceptance checks using the verified signed Test 1035 APK.
