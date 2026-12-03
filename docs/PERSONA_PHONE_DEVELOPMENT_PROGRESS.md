@@ -19,15 +19,56 @@ The [consolidated Persona Phone reference](PERSONA_PHONE_README.md) records the 
 
 ## Unified Test stabilization
 
+- Commit `4b1a07215396910b436cde7ed781984e2898c6b0`.
 - **IMPLEMENTED**. Carried over the original consolidated README and its repository link. Gradle resolves the four Robolectric 4.16.1 runtimes used by the tests, stages them as a test input, and runs the workers with Robolectric's local dependency resolver. This preserves the existing SDK matrix and test selection. The jars are test inputs and are outside the APK dependency graph.
-- **AUTOMATED TESTED**. The phone-core portion of `bash qa/verify-elsewhere-test.sh bash ./gradlew --no-daemon --no-configuration-cache -Proborazzi.test.record=true` passed all 15 tests locally, including `PhoneStoreIntegrationTest`. The app regression and packaging results are tracked separately below as they complete.
+- **AUTOMATED TESTED**. The documented regression command `bash qa/verify-elsewhere-test.sh bash ./gradlew --no-daemon --no-configuration-cache -Proborazzi.test.record=true` passed all 239 tests locally, including 15 in phone-core and 224 in the unified app. There were zero failures or skips. The [GitHub Actions preview](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47032430304) also passed and produced the [unsigned Test signing input](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47032430304/artifacts/15685540150) and [Robolectric screenshots](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47032430304/artifacts/15684324231).
+- **AUTOMATED TESTED**. An unfiltered run of `:app:testPhoneIntegrationUnitTest`, `:phone-core:testDebugUnitTest` and `:phone-lab:testDebugUnitTest` on the stabilization commit reported 856 app cases, with 21 failures and six skips. Phone-core passed 15 and standalone phone-lab passed one. The unsigned assembly task succeeded and its package, label and unsigned state were verified locally. The failed app cases include older navigation, editor and message-menu expectations plus Story generation, compiler and scenario schema expectations. This broader run remains a separate open gate.
+- **BLOCKED** for a device-installable upgrade. The preview verified unsigned package `com.aistudio.elsewhere.abwzy.test.lab` at version code 1031. The existing Test signing identity must be available to the established separate signer. The permanent Phone Lab signer has a different package scope.
 - **UNVERIFIED** on device. Confirm the Test package, version and existing signer before an in-place update. Exercise Story draft/navigation, isolated import and restore, fresh and historical texts, Attach photo, Add to Story, per-World Music, Gallery, and public-only Pulse on an Android device. Keep the existing installation and data during signature checks.
+
+## Pulse portrayal and platform presentation
+
+- Commit `3581b4801682020c6680bfde1f7cde213ccf1926`.
+- **IMPLEMENTED**. A selected platform's eligible account bios and voice notes now reach the recording and live provider entry point as public source data. Bios guide perspective and voice guides wording. Event facts still come from separately approved public events. Platform names and formats keep their existing behavior. New Feed Packs can choose `icon` from `globe`, `camera`, `newspaper`, `forum` and `music` and set `accentColor` to an opaque `#RRGGBB` color. These are optional creation-time fields on the existing content-addressed pack. An in-place branding editor that keeps existing pack history is still open.
+- **AUTOMATED TESTED**. All 15 phone-core tests and eight app tests passed. The app filters covered `PulseReplyEngineTest`, `PulseViewsUiTest`, `StoryPhoneActionsTest`, `PhoneTextStoryIntegrationTest`, and `PhoneNarrativeContextTest`. The recording provider verified the specific Pulse model, no fallback directive, exact public portrayal payload, safe errors and returned generation details. Texting regressions exercised selected-recipient and later-chapter context. The [GitHub Actions preview](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47034480447) later reported one failure in the Story-to-phone test when the typing indicator overlapped a saved reply.
+- **UNVERIFIED** on device. Review a branded feed and compare account portrayals in a synthetic World. Full routing controls, richer layouts and media interactions remain open.
+
+## Contact presentation and encrypted restore
+
+- Commit `526e9466ec18a839cbe361b134f77882d0768a70`.
+- **IMPLEMENTED**. Full Phone state version 2 archives exact Story, Persona and contact preference keys with nicknames, pins and chapter/sequence read positions. Version 1 stays readable and retains local contact preferences. Restored read positions are still compared to persisted text order. No Room migration is needed.
+- **IMPLEMENTED**. Full data replacement turns off the installed app's automatic check-ins when replacement starts, including recovery from the private safety copy. The confirmation explains that they require a fresh opt-in. Check-in settings stay outside portable backups and private recovery snapshots.
+- **AUTOMATED TESTED**. All 35 tests in `BackupRepositoryTest`, `PhoneContactPreferencesTest` and `ProactivePhoneTest` passed locally. Coverage includes a full encrypted restore, injected rollback, a version 1 state fixture, exact contact scoping and the check-in reset on replacement.
+- **UNVERIFIED** on device. On an installed Test build, restore a synthetic encrypted backup and check aliases, pins and unread state on two Personas. Confirm that the restored conversation requires a new check-in opt-in.
+
+## Audio relinking and Gallery album renaming
+
+- Audio commit `e5f4e01a79e92f4dd32115cd281071e06e90f0e8`. **IMPLEMENTED**. Music management includes **Relink file** through Android's document picker. This changes the local audio location and keeps track IDs, labels, playlist memberships and ordering. The reader still recognizes older URI-derived track identities. The portable Music catalog format remains open.
+- Gallery commit `4eb163311f57e565b94d55b8bbd55ecd0f80c3c4`. **IMPLEMENTED**. Rename a selected album in place within its exact Story and Persona. Duplicate case-insensitive names are rejected. The existing album ID and photo membership stay intact.
+- **AUTOMATED TESTED**. Seven tests passed locally in `PhoneMusicTest`, `PhoneMusicPageTest` and `PhoneGalleryStoreTest`. These cover relinking a legacy catalog, reimporting its former URI, retaining playlist ordering, and renaming a Gallery album without moving photos or changing a neighboring Story.
+- **UNVERIFIED** on device. Revoke an audio document grant, relink the track through the picker and play it from two playlists. Rename an album containing a shared photo and verify that both albums retain the photo.
+
+## Texting indicator and combined acceptance
+
+- Commit `6790f38b8eb0f3fd491e306fbc4ba060a8a4ca21`.
+- **IMPLEMENTED**. Texting reads the saved reply and optional second bubble before updating visible messages. This keeps the typing indicator from overlapping an already visible saved reply. The existing integration assertion remains in place.
+- **AUTOMATED TESTED**. All four tests in `RedesignStoryPhoneTest` passed on the combined source with the restore, relinking, Gallery and Pulse changes. The 18-test combined run had 16 passes and two failures in navigation and Campaign test interactions. They are tracked separately from the passing Story-to-phone coverage.
 
 ## Remaining acceptance and backlog
 
-- Complete the unified offline suite and verify the unsigned Test signing input. Confirm the established signer for the installed Test package before making an installable update available.
+- Resolve the remaining unfiltered JVM failures. Confirm the established signer for the installed Test package before making an installable update available.
 - Verify Texting knowledge boundaries and historical actions. Exercise the independent Pulse model, authored public account voice, error reporting and generation details. Extend platform presentation and public-event checks.
 - Extend combined imports to reviewed Feed Packs and exercise conflict handling. Complete portable Gallery, Photo Bank, Music, contact/read-state and Pulse restore coverage. Require explicit audio relinking and keep check-in opt-in device-local.
 - Extend contact and conversation appearance, Gallery organization and history, Music controls and recovery, and operation-specific history controls.
 - Add the fictional lock screen, notification experiences driven by persisted activity, and local Notes and Calendar.
-- Document group participants, attribution, historical membership and per-participant visibility before implementing group Texting. Extend Pulse media interactions with stable identities and public event provenance.
+- Implement group Texting against the participant and context contract below. Extend Pulse media interactions with stable identities and public event provenance.
+
+## Group Texting participant and context contract
+
+**UNVERIFIED** until a group implementation exercises these rules. The one-to-one message and contact keys continue to be used for existing conversations.
+
+- Give each group an independent stable ID scoped to its owning Story and Persona. Membership uses exact resolved Persona, Character or NPC identities. Persist when each participant joins or leaves in the group's ordered history, with chapter and branch provenance.
+- Attribute each saved bubble to one stable sender with a display-name snapshot. Persist which participants received or were explicitly shown each message. Joining a group grants access to new deliveries. Earlier history requires an explicit share.
+- Compile each reply for one selected participant from that participant's portrayal and relationships, the messages they received, and the Story context their identity is already eligible to know. A one-to-one text, another participant's knowledge, or a private Lorebook or memory requires its own eligibility. Group membership alone grants no additional knowledge.
+- Historical actions use the target message's position, visibility and membership. Later arrivals, card edits and newly shared information cannot be treated as known at the original turn. A reply, edit or deletion preserves neighboring speakers and message IDs.
+- The initial generation flow requests one selected speaker at a time and commits only that speaker's result. Any future multi-speaker sequence needs a separate, explicit action. Group activity is private unless the user deliberately authors a public Pulse contribution.
