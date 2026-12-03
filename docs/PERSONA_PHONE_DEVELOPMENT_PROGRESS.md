@@ -99,11 +99,13 @@ The [consolidated Persona Phone reference](PERSONA_PHONE_README.md) records the 
 | ZIP SHA-256 | `2ce29fce9c790bd07d0d016b6db70c5bca54a61515888749bfceb094198d0b9c` |
 | Signing input | [Artifact `15694907856`](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47055380046/artifacts/15694907856), expires `2026-12-17 07:14:44 UTC` |
 
-- **UNVERIFIED** for signing and device acceptance. Hazel verified access to the established PKCS#12 signer entry `elsewhere-test-lab` and its expected certificate SHA-256 `b790bb5b4b4b2af11ce0084285cbd7683c59df1d4692cd471e1256a2d2ae6896`. Hazel will check `SHA256SUMS` and sign the exact unsigned APK from CI. After signing, verify the package, code and certificate with Android Build Tools. Acceptance then requires an in-place update from the installed 1034 and a check of existing Story, World and Persona Phone data and behavior.
+- **AUTOMATED TESTED** for the owner-provided signed `Elsewhere-Test-1035.apk`. The Drive ZIP passed the integrity and SHA-256 checks. APK SHA-256 is `ed04d8f5bcc201015976eb58b9bf8141edc462e5685ebdaefad94affe4f4ebdc`. Android Build Tools 36.0.0 verified the package and version above, a valid v3 signature, and 16 KB alignment. The single signer certificate SHA-256 is `b790bb5b4b4b2af11ce0084285cbd7683c59df1d4692cd471e1256a2d2ae6896`, which matches the signed 1034 baseline. The version code increases from `1034` to `1035` for the same package.
+- **AUTOMATED TESTED** for exact CI provenance. On a separate copy in memory, removing the JAR signature entries and APK signing block and reversing the ZIP alignment representation restored the unsigned APK byte for byte. Its SHA-256 matched `a8a6406c120dfe8688ded29a531b5b7faeae310819fd4ab5fc55235c1d515c32` from CI. The signed APK was left intact.
+- **UNVERIFIED** on device. The signed APK passed the artifact identity checks for an in-place update. Acceptance requires updating the existing 1034 installation in place and checking its Story, World and Persona Phone data and behavior.
 
 ## Remaining acceptance and backlog
 
-- Resolve the remaining unfiltered JVM failures. Obtain the exact Test 1035 artifact signed by Hazel, verify its certificate against the installed baseline, and perform the device acceptance checks.
+- Resolve the remaining unfiltered JVM failures. Perform the device acceptance checks using the verified signed Test 1035 APK.
 - Verify Texting knowledge boundaries and historical actions. Exercise the independent Pulse model, authored public account voice, error reporting and generation details. Extend platform presentation and public-event checks.
 - Extend combined imports to reviewed Feed Packs and exercise conflict handling. Complete portable Gallery, Photo Bank, Music, contact/read-state and Pulse restore coverage. Require explicit audio relinking and keep check-in opt-in device-local.
 - Extend contact and conversation appearance, Gallery organization and history, Music controls and recovery, and operation-specific history controls.
