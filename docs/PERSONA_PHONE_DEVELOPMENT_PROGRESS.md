@@ -83,9 +83,27 @@ The [consolidated Persona Phone reference](PERSONA_PHONE_README.md) records the 
 - **BLOCKED** for a monotonic upgrade from the owner baseline. Both APKs have version code `1034`. The existing CI APK cannot meet the increasing-version gate even with the correct signature. Build a verified candidate above `1034` and sign it through the established Test signer before attempting the in-place upgrade. Keep the owner installation and its data in place.
 - **UNVERIFIED** on device beyond the owner-reported installation. The installed APK establishes the certificate baseline for future updates. A later in-place upgrade candidate must match this package and certificate and use a version code greater than `1034`. Persona Phone acceptance checks on the existing installation and data retention across a future update remain open.
 
+## Test 1035 release pipeline and signing handoff
+
+- **IMPLEMENTED** in `bc9134ad1f7eba7c9feafc982fd46ba32f0fff52`. Hazel reports that installed Test 1034 was built locally from `c7a0c73a4526b57ae0dca752f7f740e78c14251f`, with the same source tree as GitHub commit `829b18dba0aab758e8bc651648781360f4a2089d`. Git verified that the GitHub commit is an ancestor of the unified integration source. The main manifest and Room database source, including entities and migrations, match the installed source reference. No baseline feature merge was needed. The release pipeline change modifies only the Test build configuration, workflow, and version gate. The consolidated README still matches `234edb64f128535b3dc93544ee2fa16e5da9c423` byte for byte.
+- **IMPLEMENTED**. `qa/elsewhere-test-version-code` is the version authority for `com.aistudio.elsewhere.abwzy.test.lab` on the unified branch. An authorized release advances that file in a fast-forward push. Gradle reads that exact value for the Test package. The Git history check starts from installed version `1034` and keeps the highest prior reservation, including when a build fails or the file is removed. Regular pushes still run the preview regressions. They produce a signing input only when the committed version advances. Hazel's signing handoff uses the versioned artifact from the unified branch.
+- **AUTOMATED TESTED** locally. The shell fixtures passed for the initial `1035` reservation, unchanged-version pushes, rollback rejection, rollback recovery without reuse, successful advancement, a deleted version file, and an invalid version code. The real release commit reserved `1035` against the prior unified branch head.
+- **AUTOMATED TESTED** on the first attempt of [CI run `47055380046`](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47055380046). The version fixtures and existing offline regression gate passed, and `:app:assemblePhoneIntegration` succeeded. Android Build Tools 36.0.0 checked the package, version, debuggable flag, 16 KB alignment and unsigned state. `sha256sum -c SHA256SUMS` passed. The Actions upload log and artifact metadata agreed on the archive checksum. The GitHub connector retrieved the published archive.
+
+| Handoff field | Verified value |
+| --- | --- |
+| Source commit | `bc9134ad1f7eba7c9feafc982fd46ba32f0fff52` |
+| Package and version | `com.aistudio.elsewhere.abwzy.test.lab` · `1035` · `1.6.0-test-lab` |
+| Unsigned APK | `Elsewhere-Test-UNSIGNED.apk` |
+| APK SHA-256 | `a8a6406c120dfe8688ded29a531b5b7faeae310819fd4ab5fc55235c1d515c32` |
+| ZIP SHA-256 | `2ce29fce9c790bd07d0d016b6db70c5bca54a61515888749bfceb094198d0b9c` |
+| Signing input | [Artifact `15694907856`](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47055380046/artifacts/15694907856), expires `2026-12-17 07:14:44 UTC` |
+
+- **UNVERIFIED** for signing and device acceptance. Hazel verified access to the established PKCS#12 signer entry `elsewhere-test-lab` and its expected certificate SHA-256 `b790bb5b4b4b2af11ce0084285cbd7683c59df1d4692cd471e1256a2d2ae6896`. Hazel will check `SHA256SUMS` and sign the exact unsigned APK from CI. After signing, verify the package, code and certificate with Android Build Tools. Acceptance then requires an in-place update from the installed 1034 and a check of existing Story, World and Persona Phone data and behavior.
+
 ## Remaining acceptance and backlog
 
-- Resolve the remaining unfiltered JVM failures. Confirm the established signer for the installed Test package before making an installable update available.
+- Resolve the remaining unfiltered JVM failures. Obtain the exact Test 1035 artifact signed by Hazel, verify its certificate against the installed baseline, and perform the device acceptance checks.
 - Verify Texting knowledge boundaries and historical actions. Exercise the independent Pulse model, authored public account voice, error reporting and generation details. Extend platform presentation and public-event checks.
 - Extend combined imports to reviewed Feed Packs and exercise conflict handling. Complete portable Gallery, Photo Bank, Music, contact/read-state and Pulse restore coverage. Require explicit audio relinking and keep check-in opt-in device-local.
 - Extend contact and conversation appearance, Gallery organization and history, Music controls and recovery, and operation-specific history controls.
