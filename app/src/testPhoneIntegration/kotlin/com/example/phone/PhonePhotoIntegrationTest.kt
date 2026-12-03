@@ -49,7 +49,7 @@ class PhonePhotoIntegrationTest {
             val otherRow = bank.add(leads[1], Uri.fromFile(other))
             bank.rename(leads[1], otherRow.id, "OTHER_PRIVATE_BANK")
             val sent = mutableListOf<List<RoleplayMessage>>()
-            var vision = true
+            var vision: Boolean? = true
             var answer = "# Message from Ari\n\nHere's mine.\n[[PHOTO:1]]"
             val provider = object : ModelProvider {
                 override suspend fun getModels() = emptyList<OpenRouterModel>()
@@ -94,17 +94,45 @@ class PhonePhotoIntegrationTest {
             assertArrayEquals(storedBank, phone.messagePhoto(first, contact, result))
             assertTrue(engine.inspectHistorical(first, contact, result).offeredPhotos.isEmpty())
 
+            // A subsequent caption-free reference can see the earlier picture,
+            // while another thread cannot see it, and old regeneration cannot
+            // see a photo sent after its original reply.
+            val followUp = engine.inspectDraft(first, contact, "What was in that photo?")
+            assertArrayEquals(outgoing, followUp.messages.single { it.sourceMessageId == "m1" }.images.single().bytes)
+            assertTrue(followUp.messages.last().images.isEmpty())
+            val otherContact = "character:${leads[1]}"
+            val otherPreview = engine.inspectDraft(second, otherContact, "Hello")
+            assertTrue(otherPreview.messages.all { it.images.isEmpty() })
+            assertFalse(otherPreview.messages.first().content.contains("MY_GARAGE_PHOTO"))
+            assertTrue(otherPreview.messages.first().content.contains("OTHER_PRIVATE_BANK"))
+            val laterPhoto = CharacterPhotoBank.prepareJpeg(context, Uri.fromFile(other))
+            answer = "I can see both photos."
+            engine.reply(phone.prepareText(first, contact, "later-photo", "And this?", 2000, laterPhoto))
+            assertArrayEquals(outgoing, sent.last().single { it.sourceMessageId == "m1" }.images.single().bytes)
+            assertArrayEquals(laterPhoto, sent.last().last().images.single().bytes)
+            val past = engine.inspectHistorical(first, contact, result)
+            assertTrue(past.messages.none { it.sourceMessageId == "later-photo" })
+            assertArrayEquals(outgoing, past.messages.flatMap { it.images }.single().bytes)
+            val continued = engine.inspectHistorical(first, contact, result, continuation = true)
+            assertArrayEquals(outgoing, continued.messages.flatMap { it.images }.single().bytes)
+
+            val before = sent.size
             vision = false
-            answer = "I recognize the caption, not the image."
-            val secondPreview = engine.inspectDraft(second, "character:${leads[1]}", "Caption only", outgoing)
-            assertTrue(secondPreview.messages.last().images.isEmpty())
-            assertTrue(secondPreview.messages.last().content.contains("did not receive the image"))
-            assertTrue(secondPreview.messages.last().content.contains("Caption only"))
-            assertFalse(secondPreview.messages.first().content.contains("MY_GARAGE_PHOTO"))
-            assertTrue(secondPreview.messages.first().content.contains("OTHER_PRIVATE_BANK"))
-            engine.reply(phone.prepareText(second, "character:${leads[1]}", "m2", "Caption only", 2000, outgoing))
-            assertTrue(sent.last().last().images.isEmpty())
-            assertArrayEquals(outgoing, phone.messagePhoto(second, "character:${leads[1]}", "m2"))
+            assertTrue(runCatching { engine.inspectDraft(second, otherContact, "Photo", outgoing) }
+                .exceptionOrNull() is UnsupportedImageModelException)
+            val pending = phone.prepareText(second, otherContact, "m2", "Photo", 3000, outgoing)
+            assertTrue(runCatching { engine.reply(pending) }.exceptionOrNull() is UnsupportedImageModelException)
+            assertEquals(before, sent.size)
+            assertArrayEquals(outgoing, phone.messagePhoto(second, otherContact, "m2"))
+            vision = null
+            assertTrue(runCatching { engine.reply(phone.retryText(second, otherContact, "m2")) }
+                .exceptionOrNull() is UnconfirmedImageCapabilityException)
+            assertEquals(before, sent.size)
+            vision = true
+            engine.reply(phone.retryText(second, otherContact, "m2"))
+            assertEquals(before + 1, sent.size)
+            assertArrayEquals(outgoing, sent.last().last().images.single().bytes)
+            assertArrayEquals(outgoing, phone.messagePhoto(second, otherContact, "m2"))
         } finally {
             user.delete()
             owned.delete()

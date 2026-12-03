@@ -107,7 +107,10 @@ class PhoneTextStoryIntegrationTest {
                 val saved = phone.prepareText(main, contact, "text-one", draft, 1000)
                 val reply = engine.reply(saved)
                 assertEquals(1, sent.size)
-                assertEquals(viewed.messages, sent.single().first)
+                val outgoing = viewed.messages.last()
+                assertEquals("inspected-unsent-draft", outgoing.sourceMessageId)
+                // Saving the draft assigns its real ID; all request content and earlier IDs must still agree.
+                assertEquals(viewed.messages.dropLast(1) + outgoing.copy(sourceMessageId = "text-one"), sent.single().first)
                 assertEquals(viewed.options, sent.single().second)
                 assertEquals(44, phone.textGenerationDetails(main, contact, reply)?.promptTokens)
 

@@ -63,19 +63,24 @@ class OpenRouterModelProviderTest {
 
     private class RoutingStreamingInterceptor : Interceptor {
         lateinit var request: okhttp3.Request
+        var catalogRequests = 0
+        var generationRequests = 0
+        var catalogBody = """{"data":[{"id":"mock/model","name":"Vision","context_length":1000,"pricing":{},"architecture":{"input_modalities":["text","image"]}}]}"""
 
         override fun intercept(chain: Interceptor.Chain): Response {
             val incoming = chain.request()
             if (incoming.method == "GET") {
+                catalogRequests++
                 return Response.Builder()
                     .request(incoming)
                     .protocol(Protocol.HTTP_1_1)
                     .code(200)
                     .message("OK")
                     .header("Content-Type", "application/json")
-                    .body("""{"data":[{"id":"mock/model","name":"Vision","context_length":1000,"pricing":{},"architecture":{"input_modalities":["text","image"]}}]}""".toResponseBody("application/json".toMediaType()))
+                    .body(catalogBody.toResponseBody("application/json".toMediaType()))
                     .build()
             }
+            generationRequests++
             request = incoming
             return Response.Builder()
                 .request(request)
@@ -290,8 +295,9 @@ class OpenRouterModelProviderTest {
     }
 
     @Test
-    fun imageRequestFailsClosedBeforeCatalogCapabilityIsKnown() = runBlocking {
+    fun coldStartImageRequestRefreshesCatalogAndSendsActualImage() = runBlocking {
         val interceptor = RoutingStreamingInterceptor()
+        interceptor.catalogBody = interceptor.catalogBody.replace("mock/model", "anthropic/claude-sonnet-4.5")
         val provider = OpenRouterModelProvider(
             OkHttpClient.Builder().addInterceptor(interceptor).build(),
             Moshi.Builder().build()
@@ -299,10 +305,40 @@ class OpenRouterModelProviderTest {
 
         val events = provider.streamResponse(
             listOf(RoleplayMessage(Role.USER, "Look", images = listOf(ProviderImage("image/png", byteArrayOf(1), "sha")))),
-            GenerationOptions(modelId = "mock/model")
+            GenerationOptions(modelId = "anthropic/claude-sonnet-4.5")
         ).toList()
 
-        assertTrue(events.filterIsInstance<StreamEvent.Error>().single().exception.message.orEmpty().contains("not been confirmed"))
+        assertTrue(events.none { it is StreamEvent.Error })
+        assertEquals(1, interceptor.catalogRequests)
+        assertEquals(1, interceptor.generationRequests)
+        val json = Buffer().also { interceptor.request.body!!.writeTo(it) }.readUtf8()
+        assertTrue(json.contains("image_url"))
+        assertTrue(json.contains("data:image/png;base64,AQ=="))
+        assertEquals(true, provider.supportsImageInput("anthropic/claude-sonnet-4.5"))
+        assertEquals(1, interceptor.catalogRequests)
+    }
+
+    @Test
+    fun missingAndUnsupportedCapabilitiesNeverSendCaptionOnly() = runBlocking {
+        val interceptor = RoutingStreamingInterceptor()
+        val provider = OpenRouterModelProvider(
+            OkHttpClient.Builder().addInterceptor(interceptor).build(), Moshi.Builder().build()
+        ) { "mock-openrouter-key" }
+        val messages = listOf(RoleplayMessage(Role.USER, "Look", images = listOf(ProviderImage("image/png", byteArrayOf(1), "sha"))))
+        val options = GenerationOptions(modelId = "mock/model")
+        interceptor.catalogBody = """{"data":[{"id":"mock/model","architecture":{"input_modalities":["text"]}}]}"""
+        val unsupported = provider.streamResponse(messages, options).toList().filterIsInstance<StreamEvent.Error>().single()
+        assertTrue(unsupported.exception is com.example.domain.provider.UnsupportedImageModelException)
+        assertEquals(0, interceptor.generationRequests)
+        interceptor.catalogBody = """{"data":[{"id":"mock/model","architecture":{}}]}"""
+        provider.getModels()
+        val unknown = provider.streamResponse(messages, options).toList().filterIsInstance<StreamEvent.Error>().single()
+        assertTrue(unknown.exception is com.example.domain.provider.UnconfirmedImageCapabilityException)
+        assertEquals(0, interceptor.generationRequests)
+        interceptor.catalogBody = """{"data":[{"id":"mock/model","architecture":{"input_modalities":["text","image"]}}]}"""
+        provider.getModels()
+        assertTrue(provider.streamResponse(messages, options).toList().none { it is StreamEvent.Error })
+        assertEquals(1, interceptor.generationRequests)
     }
 
     @Test

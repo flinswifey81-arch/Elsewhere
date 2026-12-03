@@ -33,7 +33,7 @@ internal fun PhoneTextContextInspectorDialog(
         text = {
             when {
                 inspection == null -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Preparing a local preview for $contactName…")
+                    Text("Preparing a preview for $contactName… Model metadata may refresh; no generation is sent.")
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 inspection.isFailure -> Text(

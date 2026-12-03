@@ -29,7 +29,8 @@ internal class PhoneReplyEngine(
     private suspend fun inspectPending(pending: StoryPhoneActions.PendingText): PhoneTextInspection =
         inspect(pending.target, PhoneTextInput(pending.request, pending.textContext,
             pending.regeneration?.continuation == true, pending.outgoingPhoto,
-            doubleText = !pending.textContext.historical, initiating = pending.initiation != null))
+            doubleText = !pending.textContext.historical, initiating = pending.initiation != null,
+            historyPhotos = pending.historyPhotos))
 
     private suspend fun inspect(target: StoryPhoneActions.Target, input: PhoneTextInput): PhoneTextInspection {
         val settings = requireNotNull(chats.getEffectiveChatSettings(target.chatId)) {
@@ -39,8 +40,19 @@ internal class PhoneReplyEngine(
             "Choose a provider endpoint in Story settings before retrying."
         }
         val model = settings.selectedModelId ?: "openrouter/auto"
-        val canSeePhoto = input.outgoingPhoto != null && provider.supportsImageInput(model) == true
-        return PhoneTextContextAssembler.assemble(input, settings, provider.cachedContextLength(model), canSeePhoto)
+        val outgoingIndex = input.request.history.lastIndex - if (input.continuation) 2 else 0
+        val attached = input.outgoingPhoto != null
+        val expectedPhoto = !input.initiating && input.request.history.getOrNull(outgoingIndex)?.hasPhoto == true
+        check(!expectedPhoto || attached) {
+            "The saved photo could not be read. No reply request was sent. Check the attachment before retrying."
+        }
+        val capability = if (attached || input.historyPhotos.isNotEmpty()) provider.supportsImageInput(model) else null
+        if (attached) when (capability) {
+            true -> Unit
+            false -> throw UnsupportedImageModelException(model)
+            null -> throw UnconfirmedImageCapabilityException(model)
+        }
+        return PhoneTextContextAssembler.assemble(input, settings, provider.cachedContextLength(model), capability == true)
     }
 
     suspend fun reply(pending: StoryPhoneActions.PendingText): String {
@@ -122,6 +134,9 @@ internal class PhoneReplyEngine(
 
 /** Provider response bodies can contain story or credential details; never display them here. */
 internal fun phoneReplyError(error: Throwable): String {
+    if (error is UnsupportedImageModelException || error is UnconfirmedImageCapabilityException) {
+        return error.message ?: "The image request could not be prepared. Retry the saved text."
+    }
     val message = error.message.orEmpty()
     return when {
         message == "API key not configured" || message.startsWith("HTTP 401:") ->

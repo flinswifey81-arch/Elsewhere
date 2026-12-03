@@ -3,7 +3,12 @@ package com.example.phonelab.systems
 /** No source from the main story, another Persona or another contact is accepted by the store adapter. */
 data class PhoneTextRequest(val instructions: String, val history: List<Turn>) {
     enum class Role { USER, ASSISTANT }
-    data class Turn(val role: Role, val text: String)
+    data class Turn(
+        val role: Role,
+        val text: String,
+        val sourceMessageId: String? = null,
+        val hasPhoto: Boolean = false
+    )
     internal companion object {
         const val MAX_ITEMS = 24
 
@@ -13,7 +18,8 @@ data class PhoneTextRequest(val instructions: String, val history: List<Turn>) {
                 "The pending Persona text is no longer the last message"
             }
             val included = ordered.takeLast(MAX_ITEMS).map { m ->
-                Turn(if (m.speaker == Speaker.PERSONA) Role.USER else Role.ASSISTANT, m.text)
+                Turn(if (m.speaker == Speaker.PERSONA) Role.USER else Role.ASSISTANT,
+                    m.text, sourceMessageId = m.id, hasPhoto = m.hasPhoto)
             }
             return PhoneTextRequest(
                 "Reply only with the text your contact sends in this one-to-one conversation. " +

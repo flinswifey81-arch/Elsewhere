@@ -103,6 +103,23 @@ The [consolidated Persona Phone reference](PERSONA_PHONE_README.md) records the 
 - **AUTOMATED TESTED** for exact CI provenance. On a separate copy in memory, removing the JAR signature entries and APK signing block and reversing the ZIP alignment representation restored the unsigned APK byte for byte. Its SHA-256 matched `a8a6406c120dfe8688ded29a531b5b7faeae310819fd4ab5fc55235c1d515c32` from CI. The signed APK was left intact.
 - **UNVERIFIED** on device. The signed APK passed the artifact identity checks for an in-place update. Acceptance requires updating the existing 1034 installation in place and checking its Story, World and Persona Phone data and behavior.
 
+## Multimodal repair and Test 1036
+
+- **IMPLEMENTED** from baseline `985606e63ebff647900a6a53c811389bedb6cd05`. The supplied repair script's dry run matched all 13 proposed files before application. Story Chat, Scenario and Private Texting now resolve image capability from the same cached OpenRouter catalog on demand, including after cold launch. An explicit attachment stays saved when capability or image data cannot be confirmed, and generation stops with a visible error.
+- **IMPLEMENTED**. Story and Private Texting preserve the originating Persona image through Send, Retry, Regenerate and Continue. Earlier photos are optional within the selected conversation, history and image budgets. Private Texting never replays other threads, later turns or photo-bank assets as historical inputs. Context Inspector reports the images in the fitted request and the historical images omitted. No release configuration, persistence schema, or consolidated README changed.
+- **AUTOMATED TESTED** in the initial focused run. 52 app tests and 15 phone-core tests passed. The first consolidated run passed 228 of 229 app tests. The failing inspector parity assertion compared the unsaved draft's provisional ID with the saved turn's actual ID. The fixture now checks that saving assigns the real ID and every other request field still agrees.
+- **AUTOMATED TESTED** on the vision worktree before release review. The focused rerun passed 53 app tests and reused the 15 passing phone-core results. A second standard consolidated run passed 228 of 229 app tests. `LorebookUiTest.scenarioInspectorShowsSavedDraftAndEstimatedInputWithoutSending` timed out after 15 seconds while using shared Robolectric workers. The full consolidated test selection then passed all 229 app tests with isolated workers and reused the 15 passing phone-core results. The isolated run had no failures or skips.
+- **IMPLEMENTED** reproducible worker isolation. `qa/isolated-robolectric.gradle` applies `forkEvery = 1` and `maxParallelForks = 2` only to `:app:testPhoneIntegrationUnitTest`. The established Test CI workflow uses this script with three Gradle workers. The invocation below applies the same worker configuration locally with warmed dependency caches. Test selectors and Scenario Inspector assertions are unchanged. The release diff review retained the original photo-bank privacy assertions and corrected the Inspector's memory counts after fitting context.
+
+```bash
+bash qa/verify-elsewhere-test.sh bash ./gradlew --offline --no-daemon \
+  --no-configuration-cache --max-workers=3 -I qa/isolated-robolectric.gradle \
+  -Proborazzi.test.record=true
+```
+
+- **AUTOMATED TESTED** for the signed 1035 upgrade baseline. Android Build Tools 36.0.0 verified `com.aistudio.elsewhere.abwzy.test.lab`, version `1035`, with one valid v3 signer. Its certificate SHA-256 is `b790bb5b4b4b2af11ce0084285cbd7683c59df1d4692cd471e1256a2d2ae6896`. The version ledger reserves `1036` with the same Test application ID. The application manifests, database schemas and signing configuration are unchanged. The consolidated README still matches its reference byte for byte.
+- **UNVERIFIED** on a device or with a live Sonnet 4.5 request. Regression coverage uses fake providers and HTTP interceptors. The official CI artifact is prepared unsigned for the established external Test signer. Signing, comparison with the installed certificate, and in-place device acceptance are separate checks.
+
 ## Remaining acceptance and backlog
 
 - Resolve the remaining unfiltered JVM failures. Perform the device acceptance checks using the verified signed Test 1035 APK.

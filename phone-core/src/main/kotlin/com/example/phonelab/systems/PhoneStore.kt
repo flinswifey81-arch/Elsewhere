@@ -282,7 +282,8 @@ class PhoneStore(context: Context) :
         val name = queryList("SELECT name FROM phone_contact WHERE $THREAD", key.args()) { getString(0) }.single()
         val request = PhoneTextRequest.compile(name, source.id, prefix)
         val continuationRequest = if (!continuation) request else request.copy(history = request.history +
-            PhoneTextRequest.Turn(PhoneTextRequest.Role.ASSISTANT, reply.text) +
+            PhoneTextRequest.Turn(PhoneTextRequest.Role.ASSISTANT, reply.text,
+                sourceMessageId = reply.id, hasPhoto = reply.hasPhoto) +
             PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
                 "[APP DIRECTION] Continue your last text. Only write the new words, without repeating it."))
         return Regeneration(reply, source, continuationRequest, continuation)

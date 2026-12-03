@@ -55,7 +55,8 @@ class StoryPhoneActions(
         internal val textContext: PhoneTextContext = PhoneTextContext(),
         internal val outgoingPhoto: ByteArray? = null,
         internal val contactName: String? = null,
-        internal val initiation: Initiation? = null
+        internal val initiation: Initiation? = null,
+        internal val historyPhotos: Map<String, ByteArray> = emptyMap()
     ) {
         internal val portrayal: String get() = textContext.identity.joinToString("\n")
     }
@@ -164,8 +165,11 @@ class StoryPhoneActions(
         val thread = state.thread(contactId)
         val displayName = state.available.first { it.id == contactId }.name
         val storedBody = draft.takeUnless { it.isBlank() && photo != null } ?: PhonePhotoContract.PHOTO_ONLY
-        PhoneTextInput(phone.previewReply(thread, state.textChapter(contactId), displayName, storedBody),
-            assembleTextContext(target, contactId, draft, historical = false), outgoingPhoto = photo)
+        val ordinal = state.textChapter(contactId)
+        val request = phone.previewReply(thread, ordinal, displayName, storedBody)
+        PhoneTextInput(request, assembleTextContext(target, contactId, draft, historical = false),
+            outgoingPhoto = photo,
+            historyPhotos = priorTextPhotos(thread, ordinal, request, request.history.last().sourceMessageId))
     }
 
     suspend fun editText(target: Target, contactId: String, expectedMessage: PhoneMessage, text: String) = local {
@@ -189,7 +193,8 @@ class StoryPhoneActions(
             thread, dataCoordinator.captureRevision(), regeneration,
             assembleTextContext(target, contactId, source.text, historical = true),
             outgoingPhoto = phone.readPhoto(thread, state.textChapter(contactId), source.id),
-            contactName = state.available.first { it.id == contactId }.name)
+            contactName = state.available.first { it.id == contactId }.name,
+            historyPhotos = priorTextPhotos(thread, state.textChapter(contactId), regeneration.request, source.id))
     }
 
     internal suspend fun configureProactive(target: Target, contactId: String, enabled: Boolean) = local {
@@ -228,7 +233,8 @@ class StoryPhoneActions(
                 "Keep it low-pressure, natural, and in character. Use only known facts; do not claim the Persona said or did anything new. " +
                 "Never reveal that a check-in timer or a nudge caused this text.",
             history.map { row ->
-                PhoneTextRequest.Turn(if (row.speaker == Speaker.PERSONA) PhoneTextRequest.Role.USER else PhoneTextRequest.Role.ASSISTANT, row.text)
+                PhoneTextRequest.Turn(if (row.speaker == Speaker.PERSONA) PhoneTextRequest.Role.USER else PhoneTextRequest.Role.ASSISTANT,
+                    row.text, sourceMessageId = row.id, hasPhoto = row.hasPhoto)
             } + PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
                 "[APP EVENT, not a Persona message] This contact may send a short check-in of their own. Start the conversation naturally.")
         )
@@ -241,13 +247,28 @@ class StoryPhoneActions(
         state: Resolved, target: Target, contactId: String, messageId: String, timestamp: Long, context: PhoneTextContext
     ): PendingText {
         val thread = state.thread(contactId)
+        val ordinal = state.textChapter(contactId)
+        val request = phone.prepareReply(thread, ordinal, messageId)
         return PendingText(target, contactId, messageId, timestamp,
-            phone.prepareReply(thread, state.textChapter(contactId), messageId),
+            request,
             state.chapterId, thread, dataCoordinator.captureRevision(),
             textContext = context,
-            outgoingPhoto = phone.readPhoto(thread, state.textChapter(contactId), messageId),
-            contactName = state.available.first { it.id == contactId }.name)
+            outgoingPhoto = phone.readPhoto(thread, ordinal, messageId),
+            contactName = state.available.first { it.id == contactId }.name,
+            historyPhotos = priorTextPhotos(thread, ordinal, request, messageId))
     }
+
+    /** Use request source IDs, not the current live history or a global photo bank. */
+    private fun priorTextPhotos(
+        thread: ThreadKey, ordinal: Int, request: PhoneTextRequest, currentMessageId: String?
+    ): Map<String, ByteArray> = request.history.asReversed().asSequence()
+        .filter { it.role == PhoneTextRequest.Role.USER && it.hasPhoto }
+        .mapNotNull { it.sourceMessageId }
+        .filter { it != currentMessageId }
+        .distinct()
+        .take(2)
+        .mapNotNull { id -> phone.readPhoto(thread, ordinal, id)?.let { id to it } }
+        .toMap()
 
     private suspend fun assembleTextContext(
         target: Target, contactId: String, outgoing: String, historical: Boolean

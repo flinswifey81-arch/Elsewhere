@@ -1,5 +1,6 @@
 package com.example.phone
 
+import android.graphics.Bitmap
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
 import com.example.data.model.EngineDefaultsEntity
@@ -17,6 +18,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import java.io.ByteArrayOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -30,6 +32,7 @@ class PhoneTextContextInspectorUiTest {
         val provider = object : ModelProvider {
             override suspend fun getModels(): List<OpenRouterModel> = error("Inspector must not fetch models")
             override suspend fun getEndpoints(modelId: String): List<ProviderEndpoint> = error("Inspector must not fetch endpoints")
+            override suspend fun supportsImageInput(modelId: String) = true
             override fun cachedContextLength(modelId: String): Int = 65_536
             override fun streamResponse(messages: List<RoleplayMessage>, options: GenerationOptions): kotlinx.coroutines.flow.Flow<StreamEvent> =
                 error("Inspector must not call a provider")
@@ -41,7 +44,16 @@ class PhoneTextContextInspectorUiTest {
             app.chatRepository.saveEngineDefaults(EngineDefaultsEntity(selectedModelId = "fake/text-inspector"))
             val target = StoryPhoneActions.Target(chat, persona)
             val contact = phone.inbox(target).contacts.single()
-            val pending = phone.prepareText(target, contact.id, "old-out", "Older text.", 100L)
+            val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+            val photo = try {
+                ByteArrayOutputStream().use {
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it))
+                    it.toByteArray()
+                }
+            } finally {
+                bitmap.recycle()
+            }
+            val pending = phone.prepareText(target, contact.id, "old-out", "Older text.", 100L, photo)
             phone.storeContactReply(pending, "old-in", "Older reply.", 200L)
             target to contact
         }
@@ -62,6 +74,8 @@ class PhoneTextContextInspectorUiTest {
         val preview = compose.onNodeWithTag("phone_text_context_preview")
         preview.performScrollToNode(hasText("Model: fake/text-inspector"))
         compose.onNodeWithText("Model: fake/text-inspector").assertExists()
+        preview.performScrollToNode(hasText("Includes 1 image attachment(s)."))
+        compose.onNodeWithText("Includes 1 image attachment(s).").assertExists()
         preview.performScrollToNode(hasTestTag("phone_text_context_part_3"))
         compose.onNodeWithText("4. USER").assertExists()
         compose.onNode(

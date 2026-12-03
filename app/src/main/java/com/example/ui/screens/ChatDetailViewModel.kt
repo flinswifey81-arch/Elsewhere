@@ -28,6 +28,7 @@ import com.example.domain.compiler.PromptOptionalContextChoices
 import com.example.domain.compiler.PromptOptionalContextFit
 import com.example.domain.compiler.ScenarioRequestAssembler
 import com.example.domain.compiler.ScenarioRequestBlocked
+import com.example.domain.compiler.StoryPromptImages
 import com.example.domain.memory.StoryMemoryRecord
 import com.example.domain.coop.CoopGenerationCommand
 import com.example.domain.coop.CoopGenerationRequestPayload
@@ -223,6 +224,7 @@ class ChatDetailViewModel(
     private var activeCoopGenerationExecutionId: String? = null
     private var coopContextAuthorizerToken: String? = null
     private val draftSaveMutex = Mutex()
+    private var draftImageImports = 0
     private val visibleHistoryGroupLimit = MutableStateFlow(INITIAL_VISIBLE_GROUPS)
     private val compiler = ContextCompilerV1()
     private val memoryManager = AutomaticMemoryManager(memoryRepository)
@@ -678,6 +680,10 @@ class ChatDetailViewModel(
     fun sendMessage() {
         val text = currentDraft.value
         val state = _uiState.value as? ChatUiState.Success ?: return
+        if (draftImageImports > 0) {
+            updateSuccessState { it.copy(generationError = "Wait for the image to finish attaching before sending.") }
+            return
+        }
         if ((text.isBlank() && state.draftAttachments.isEmpty()) || sendInProgress || inChatToolInProgress) return
         if (!canMutateMessageNow()) return
         val summary = chatSummary ?: return
@@ -734,8 +740,9 @@ class ChatDetailViewModel(
                     requireNotNull(coopSessionManager).publishMessage(userMsg)
                 } else {
                     dataCoordinator.withMutation(dataRevision) {
-                        if (state.draftAttachments.isNotEmpty()) {
-                            requireNotNull(messageAttachmentRepository) { "Image attachment storage is unavailable." }
+                        val attachments = messageAttachmentRepository
+                        if (state.draftAttachments.isNotEmpty() || attachments?.getDrafts(chatId).orEmpty().isNotEmpty()) {
+                            requireNotNull(attachments) { "Image attachment storage is unavailable." }
                                 .persistMessageWithDrafts(userMsg)
                         } else {
                             messageRepository.insertMessage(userMsg)
@@ -795,7 +802,7 @@ class ChatDetailViewModel(
 
     fun addDraftImage(uri: android.net.Uri) {
         val state = _uiState.value as? ChatUiState.Success ?: return
-        if (state.isGenerating) return
+        if (state.isGenerating || sendInProgress) return
         if (coopSessionManager?.state?.value?.room?.chatId == chatId) {
             updateSuccessState {
                 it.copy(generationError = "Image attachments are unavailable in local co-op until media sync is implemented.")
@@ -818,21 +825,24 @@ class ChatDetailViewModel(
                 current.messages.lastOrNull()?.messageId == startingLastMessageId &&
                 !hasPendingGenerationWork()
 
+        draftImageImports++
         viewModelScope.launch {
-            runCatching { repository.importDraftImage(chatId, uri) }
-                .onSuccess {
-                    updateSuccessState { current ->
-                        if (sameComposerOperation(current)) current.copy(generationError = null)
-                        else current
-                    }
+            try {
+                repository.importDraftImage(chatId, uri)
+                updateSuccessState { current ->
+                    if (sameComposerOperation(current)) current.copy(generationError = null) else current
                 }
-                .onFailure { error ->
-                    updateSuccessState { current ->
-                        if (sameComposerOperation(current)) {
-                            current.copy(generationError = error.message ?: "The image could not be attached.")
-                        } else current
-                    }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                updateSuccessState { current ->
+                    if (sameComposerOperation(current)) {
+                        current.copy(generationError = error.message ?: "The image could not be attached.")
+                    } else current
                 }
+            } finally {
+                draftImageImports--
+            }
         }
     }
 
@@ -1756,58 +1766,48 @@ class ChatDetailViewModel(
         }
 
         val modelId = settings.selectedModelId ?: "openrouter/auto"
-        // Admit reviewed story memories against the protected authored baseline.
-        // Generated summaries/legacy memory are lower priority and may be
-        // excluded by the final shared prompt fitter if space is tight.
-        val baseline = compileWithMemories(
-            emptyList(), includeLegacy = false, includeSummary = false
-        )
-        val allowedStoryMemories = StoryMemoryPromptBudget.select(
-            baseline, privatePhoneMemories + selectedStoryMemories, modelProvider.cachedContextLength(modelId),
-            modelWindowOnly = activeCoopRoom == null
-        ).selected
-        val imageSourceMessage = relevantPersonaMessage?.takeIf { !isContinuation && activeCoopRoom == null }
-        val currentImages = imageSourceMessage?.let { source ->
-            messageAttachmentRepository?.providerImagesForMessage(source.messageId).orEmpty()
-        }.orEmpty()
-        if (currentImages.isNotEmpty()) {
-            when (modelProvider.supportsImageInput(modelId)) {
-                false -> {
-                    updateSuccessState {
-                        it.copy(generationError = "The selected model does not support image input. Choose a vision-capable model or remove the images.")
-                    }
-                    return null
-                }
-                null -> {
-                    updateSuccessState {
-                        it.copy(
-                            generationError = "Image support has not been confirmed for the selected model. Refresh the model catalog and choose a model that advertises image input, then retry this turn."
-                        )
-                    }
-                    return null
-                }
-                true -> Unit
-            }
+        val images = try {
+            StoryPromptImages.prepare(
+                messageAttachmentRepository.takeIf { activeCoopRoom == null }, modelProvider, chatId, modelId,
+                (history.asSequence() + currentMessage).filter { it.speakerType == SpeakerType.PERSONA }
+                    .map { it.messageId }.toSet(),
+                relevantPersonaMessage?.messageId
+            )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            updateSuccessState { it.copy(generationError = error.message ?: "A Story image could not be prepared.") }
+            return null
         }
-        val fitted = fitPromptBudget(
-            modelId = modelId,
-            available = PromptOptionalContextChoices(
-                includeLegacyMemories = durableMemories.isNotEmpty(),
-                includeStoryMemories = allowedStoryMemories.isNotEmpty(),
-                includeSummary = !rollingSummary.isNullOrBlank()
-            )
-        ) { choices ->
-            val context = compileWithMemories(
-                if (choices.includeStoryMemories) allowedStoryMemories else emptyList(),
-                includeLegacy = choices.includeLegacyMemories,
-                includeSummary = choices.includeSummary
-            )
-            if (currentImages.isEmpty()) context else context.map { message ->
-                if (message.sourceMessageId == imageSourceMessage?.messageId) {
-                    message.copy(images = currentImages)
-                } else message
-            }
-        } ?: return null
+        // Fit memories after reserving space for the source turn's attachments.
+        val fitted = try {
+            val baseline = images.attachRequired(compileWithMemories(
+                emptyList(), includeLegacy = false, includeSummary = false
+            ))
+            val allowedStoryMemories = StoryMemoryPromptBudget.select(
+                baseline, privatePhoneMemories + selectedStoryMemories, modelProvider.cachedContextLength(modelId),
+                modelWindowOnly = activeCoopRoom == null
+            ).selected
+            val textFit = fitPromptBudget(
+                modelId = modelId,
+                available = PromptOptionalContextChoices(
+                    includeLegacyMemories = durableMemories.isNotEmpty(),
+                    includeStoryMemories = allowedStoryMemories.isNotEmpty(),
+                    includeSummary = !rollingSummary.isNullOrBlank()
+                )
+            ) { choices ->
+                images.attachRequired(compileWithMemories(
+                    if (choices.includeStoryMemories) allowedStoryMemories else emptyList(),
+                    includeLegacy = choices.includeLegacyMemories,
+                    includeSummary = choices.includeSummary
+                ))
+            } ?: return null
+            images.addHistory(textFit, modelProvider.cachedContextLength(modelId))
+        } catch (blocked: IllegalStateException) {
+            if (blocked is kotlinx.coroutines.CancellationException) throw blocked
+            updateSuccessState { it.copy(generationError = blocked.message) }
+            return null
+        }
 
         val routing = ModelRouting.fromSettings(settings.providerRoutingMode, settings.providerEndpoint)
 

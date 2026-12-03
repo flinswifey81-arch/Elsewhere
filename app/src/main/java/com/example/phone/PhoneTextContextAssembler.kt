@@ -7,6 +7,7 @@ import com.example.domain.provider.ModelRouting
 import com.example.domain.provider.Role
 import com.example.domain.provider.RoleplayMessage
 import com.example.domain.provider.ProviderImage
+import com.example.domain.provider.ProviderImageLimits
 import java.security.MessageDigest
 import com.example.phonelab.systems.PhoneTextRequest
 
@@ -24,7 +25,8 @@ internal data class PhoneTextInput(
     val request: PhoneTextRequest, val context: PhoneTextContext, val continuation: Boolean = false,
     val outgoingPhoto: ByteArray? = null,
     val doubleText: Boolean = !context.historical,
-    val initiating: Boolean = false
+    val initiating: Boolean = false,
+    val historyPhotos: Map<String, ByteArray> = emptyMap()
 )
 
 internal data class PhoneTextInspection(
@@ -58,20 +60,28 @@ internal object PhoneTextContextAssembler {
             "Honor the labels on memories: a belief or rumor is not an established fact."
         val attached = input.outgoingPhoto
         val outgoingIndex = request.history.lastIndex - if (input.continuation) 2 else 0
-        val image = if (attached != null && canSeePhoto) ProviderImage(
-            "image/jpeg", attached, MessageDigest.getInstance("SHA-256").digest(attached)
+        fun providerPhoto(bytes: ByteArray) = ProviderImage(
+            "image/jpeg", bytes, MessageDigest.getInstance("SHA-256").digest(bytes)
                 .joinToString("") { "%02x".format(it) }
-        ) else null
+        )
+        check(attached == null || canSeePhoto) { "Image input is unavailable. No reply request was sent." }
+        val image = attached?.let(::providerPhoto)
+        val sourceTurns = request.history.mapNotNull { turn ->
+            turn.sourceMessageId?.let { it to turn }
+        }.toMap()
         val history = request.history.mapIndexed { index, turn ->
             val role = if (turn.role == PhoneTextRequest.Role.USER) Role.USER else Role.ASSISTANT
-            if (index != outgoingIndex || attached == null || role != Role.USER) {
-                RoleplayMessage(role, turn.text)
-            } else if (image != null) {
-                RoleplayMessage(role, turn.text, images = listOf(image))
-            } else {
-                val caption = if (turn.text == PhonePhotoContract.PHOTO_ONLY) "" else "\nCaption: ${turn.text}"
-                RoleplayMessage(role, "[The Persona sent a photo, but this model did not receive the image. Do not claim to see it.]$caption")
+            val current = index == outgoingIndex && role == Role.USER && !input.initiating
+            check(!current || !turn.hasPhoto || image != null) {
+                "The saved photo could not be read. No reply request was sent."
             }
+            val includedImage = image.takeIf { current }
+            val content = if (turn.hasPhoto && includedImage == null) {
+                val caption = if (turn.text == PhonePhotoContract.PHOTO_ONLY) "" else "\nCaption: ${turn.text}"
+                "[An earlier text included a photo; its image data is not included in this request. Do not invent visual details.]$caption"
+            } else turn.text
+            RoleplayMessage(role, content, sourceMessageId = turn.sourceMessageId,
+                images = listOfNotNull(includedImage))
         }
         // The original outgoing message is mandatory even when Continue appends a reply and a director turn.
         val protected = if (input.continuation) 3 else 1
@@ -148,6 +158,32 @@ internal object PhoneTextContextAssembler {
         offer("World context known to this contact", context.world)
         offer("Active lore known to this contact", context.lore)
         admitHistory(history.size)
+        // Historical pictures are optional context, not a reason to drop the
+        // chronological text suffix or the current attachment. Admit only the
+        // most recent eligible pictures and only if the final request fits.
+        var historicalIncluded = 0
+        if (canSeePhoto && !input.initiating) {
+            for (index in privateTexts.indices.reversed()) {
+                if (historicalIncluded >= 2) break
+                val item = privateTexts[index]
+                val id = item.sourceMessageId ?: continue
+                if (item.role != Role.USER || item.images.isNotEmpty()) continue
+                val source = sourceTurns[id]?.takeIf { it.hasPhoto } ?: continue
+                val bytes = input.historyPhotos[id] ?: continue
+                val previous = privateTexts
+                privateTexts = privateTexts.toMutableList().apply {
+                    this[index] = item.copy(content = source.text, images = listOf(providerPhoto(bytes)))
+                }
+                val withinImageLimits = runCatching {
+                    ProviderImageLimits.validate(payload().flatMap { it.images })
+                }.isSuccess
+                if (!withinImageLimits || !decision().allowed) privateTexts = previous
+                else historicalIncluded++
+            }
+        }
+        val historicalPhotos = request.history.withIndex().count { (index, turn) ->
+            index != outgoingIndex && turn.hasPhoto
+        }
         val fit = decision()
         val options = GenerationOptions(
             modelId = settings.selectedModelId ?: "openrouter/auto",
@@ -159,6 +195,8 @@ internal object PhoneTextContextAssembler {
             omissions.map { (title, count) -> "$title: $count omitted to fit the model" } +
                 listOfNotNull((history.size - privateTexts.size).takeIf { it > 0 }?.let {
                     "$it older private-thread messages omitted to fit the model"
+                }, (historicalPhotos - historicalIncluded).takeIf { it > 0 }?.let {
+                    "$it earlier photo(s) not included (history, role, vision, or image/context budget)"
                 }),
             listOf(
                 "Only this Persona and contact's bounded private-thread history.",
@@ -166,8 +204,8 @@ internal object PhoneTextContextAssembler {
             ) + (if (context.historical) listOf(
                 "Historical operation: current Story circumstances and current character card, including How to text, are withheld when the original snapshot cannot be verified."
             ) else emptyList()) + listOfNotNull(
-                attached?.let { if (image != null) "Includes one Persona photo for this contact’s current exchange."
-                    else "Persona photo stays on this device; model image support is unavailable or unconfirmed." }
+                attached?.let { "Includes one Persona photo for this contact’s current exchange." },
+                historicalIncluded.takeIf { it > 0 }?.let { "Includes $it earlier Persona photo(s) from this private thread." }
             ) + context.scope.distinct(),
             fit.allowed, selected.mapNotNull { it.photoIndex }.toSet()
         )
