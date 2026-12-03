@@ -3,6 +3,7 @@ package com.example.phone
 import android.content.Context
 import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,7 +19,7 @@ class PhoneMusicTest {
         return LocalAudioTrack(phoneMusicHash(uri), uri, name, "Artist", "Album", 123000)
     }
 
-    @Test fun libraryAndPlaylistsRemainWorldScopedAndPersistInOrder() {
+    @Test fun libraryAndPlaylistsRemainWorldScopedAndPersistInOrder() = runBlocking<Unit> {
         val first = "race-world"
         val second = "hero-world"
         val a = song("Midnight")
@@ -73,7 +74,7 @@ class PhoneMusicTest {
         assertEquals("1:01:01", musicTime(3661000))
     }
 
-    @Test fun relinkingKeepsTrackIdentityAndPlaylistOrderForLegacyLibrary() {
+    @Test fun relinkingKeepsTrackIdentityAndPlaylistOrderForLegacyLibrary() = runBlocking<Unit> {
         val world = "legacy-world"
         val a = song("Original")
         val b = song("Second")
