@@ -72,4 +72,30 @@ class PhoneMusicTest {
         assertEquals("2:03", musicTime(123000))
         assertEquals("1:01:01", musicTime(3661000))
     }
+
+    @Test fun relinkingKeepsTrackIdentityAndPlaylistOrderForLegacyLibrary() {
+        val world = "legacy-world"
+        val a = song("Original")
+        val b = song("Second")
+        val old = """{"tracks":[{"uri":"${a.uri}","title":"Original"},{"uri":"${b.uri}","title":"Second"}],"playlists":[{"id":"mix","name":"Mix","tracks":["${b.id}","${a.id}"]}]}"""
+        context.getSharedPreferences("phone_music_files_v1", Context.MODE_PRIVATE).edit()
+            .putString(phoneMusicHash(world), old).commit()
+
+        val store = PhoneMusicStore(context)
+        val loaded = store.read(world)
+        assertEquals(listOf(b.id, a.id), loaded.queue("mix").map { it.id })
+        assertThrows(IllegalArgumentException::class.java) { loaded.relinkTrack(a.id, b.uri) }
+        val replacement = song("Replacement")
+        store.write(world, loaded.relinkTrack(a.id, replacement.uri))
+
+        val reopened = store.read(world)
+        assertEquals(a.id, reopened.queue("mix").last().id)
+        assertEquals("Original", reopened.queue("mix").last().title)
+        assertEquals(replacement.uri, reopened.queue("mix").last().uri)
+        assertEquals(reopened, reopened.importTracks("mix", listOf(replacement)))
+        val restoredOriginal = reopened.importTracks("mix", listOf(a))
+        assertEquals(3, restoredOriginal.tracks.size)
+        assertNotEquals(a.id, restoredOriginal.tracks.last().id)
+        assertEquals(a.uri, restoredOriginal.queue("mix").last().uri)
+    }
 }

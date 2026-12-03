@@ -170,6 +170,7 @@ internal fun PhoneMusicPage(
     val latest by rememberUpdatedState(config)
     var playlistId by rememberSaveable { mutableStateOf<String?>(null) }
     var importTarget by rememberSaveable { mutableStateOf<String?>(null) }
+    var relinkTarget by rememberSaveable { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var editName by rememberSaveable { mutableStateOf<String?>(null) }
@@ -201,6 +202,23 @@ internal fun PhoneMusicPage(
                     }.joinToString(" ")
                 } catch (e: CancellationException) { throw e }
                 catch (_: Exception) { notice = "The files could not be imported. Try selecting them again." }
+                finally { busy = false }
+            }
+        }
+    }
+    val relinkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val id = relinkTarget
+        relinkTarget = null
+        if (id != null && uri != null && !busy) {
+            busy = true
+            scope.launch {
+                try {
+                    val file = importPhoneMusic(context, listOf(uri)).tracks.singleOrNull()
+                        ?: error("The selected file could not be opened. Choose an accessible audio file.")
+                    onChange(latest.relinkTrack(id, file.uri))
+                    notice = "Audio file linked. Select the track to play it."
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { notice = e.message ?: "Could not link the selected file." }
                 finally { busy = false }
             }
         }
@@ -342,6 +360,10 @@ internal fun PhoneMusicPage(
                     }
                     if (manage) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            TextButton(enabled = !busy, onClick = {
+                                relinkTarget = song.id
+                                relinkPicker.launch(arrayOf("audio/*"))
+                            }) { Text("Relink file") }
                             IconButton(enabled = !busy && index > 0, onClick = { onChange(config.move(selected?.id, song.id, -1)) }) {
                                 Icon(Icons.Default.KeyboardArrowUp, "Move ${song.title} up")
                             }

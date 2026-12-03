@@ -144,15 +144,15 @@ internal class LocalPlaybackHandle(private val context: Context) {
             shuffle = c.shuffleModeEnabled, repeatMode = c.repeatMode,
             canSeek = c.isCurrentMediaItemSeekable, hasNext = c.hasNextMediaItem(),
             hasPrevious = c.hasPreviousMediaItem() || c.currentPosition > 0,
-            error = c.playerError?.let { "This track could not be played. Try another file or select it again." })
+            error = c.playerError?.let { "This track could not be played. Use Manage playlist to relink its file." })
     }
 
     fun playQueue(worldId: String, queue: List<LocalAudioTrack>, startId: String?, shuffle: Boolean): String? {
         val c = controller?.takeIf { it.isConnected } ?: return "Music is still connecting."
         if (queue.isEmpty()) return "Add audio files first."
         val valid = queue.filter { hasLocalMusicGrant(context, android.net.Uri.parse(it.uri)) }
-        if (valid.isEmpty()) return "These files are no longer available. Select them again."
-        if (startId != null && valid.none { it.id == startId }) return "This file is no longer available. Select it again."
+        if (valid.isEmpty()) return "These files are unavailable. Use Manage playlist to relink them."
+        if (startId != null && valid.none { it.id == startId }) return "This file is unavailable. Use Manage playlist to relink it."
         val index = if (shuffle && startId == null) Random.nextInt(valid.size)
             else valid.indexOfFirst { it.id == startId }.coerceAtLeast(0)
         return try {

@@ -31,12 +31,28 @@ internal data class PhoneMusicConfig(
     }
 
     fun importTracks(playlistId: String?, additions: List<LocalAudioTrack>): PhoneMusicConfig {
-        val all = (tracks + additions).distinctBy { it.id }.take(PhoneMusicStore.MAX_TRACKS)
+        val byUri = tracks.associateByTo(linkedMapOf()) { it.uri }
+        val ids = tracks.mapTo(mutableSetOf()) { it.id }
+        val resolved = additions.map { track ->
+            byUri.getOrPut(track.uri) {
+                if (ids.add(track.id)) track else track.copy(
+                    id = phoneMusicHash(UUID.randomUUID().toString()).also { ids.add(it) }
+                )
+            }
+        }
+        val all = byUri.values.take(PhoneMusicStore.MAX_TRACKS)
         val allowed = all.mapTo(hashSetOf()) { it.id }
         return copy(tracks = all, playlists = playlists.map { list ->
             if (list.id != playlistId) list else list.copy(
-                trackIds = (list.trackIds + additions.map { it.id }).distinct().filter { it in allowed })
+                trackIds = (list.trackIds + resolved.map { it.id }).distinct().filter { it in allowed })
         })
+    }
+
+    fun relinkTrack(id: String, uri: String): PhoneMusicConfig {
+        require(isLocalMusicUri(Uri.parse(uri))) { "Choose an audio file with the system picker." }
+        require(tracks.any { it.id == id }) { "This track is no longer in the library." }
+        require(tracks.none { it.id != id && it.uri == uri }) { "This file is already linked to another track." }
+        return copy(tracks = tracks.map { if (it.id == id) it.copy(uri = uri) else it })
     }
 
     fun createPlaylist(raw: String): PhoneMusicConfig {
@@ -99,7 +115,8 @@ internal class PhoneMusicStore(context: Context) {
             val item = songs.optJSONObject(i) ?: return@mapNotNull null
             val uri = item.optString("uri")
             if (!isLocalMusicUri(Uri.parse(uri))) return@mapNotNull null
-            LocalAudioTrack(phoneMusicHash(uri), uri, item.optString("title").take(250).ifBlank { "Audio track" },
+            val id = item.optString("id").takeIf(TRACK_ID::matches) ?: phoneMusicHash(uri)
+            LocalAudioTrack(id, uri, item.optString("title").take(250).ifBlank { "Audio track" },
                 item.optString("artist").take(250), item.optString("album").take(250),
                 item.optLong("durationMs", 0).coerceAtLeast(0))
         }.distinctBy { it.id }
@@ -121,8 +138,8 @@ internal class PhoneMusicStore(context: Context) {
         require(config.tracks.size <= MAX_TRACKS && config.playlists.size <= MAX_PLAYLISTS)
         val tracks = JSONArray()
         config.tracks.forEach { t ->
-            require(isLocalMusicUri(Uri.parse(t.uri)) && t.id == phoneMusicHash(t.uri))
-            tracks.put(JSONObject().put("uri", t.uri).put("title", t.title).put("artist", t.artist)
+            require(isLocalMusicUri(Uri.parse(t.uri)) && TRACK_ID.matches(t.id))
+            tracks.put(JSONObject().put("id", t.id).put("uri", t.uri).put("title", t.title).put("artist", t.artist)
                 .put("album", t.album).put("durationMs", t.durationMs))
         }
         val lists = JSONArray()
@@ -139,6 +156,7 @@ internal class PhoneMusicStore(context: Context) {
         const val MAX_PLAYLISTS = 32
         // Leave headroom below Android's per-app persisted-grant limit, including other features.
         const val MAX_DOCUMENT_GRANTS = 400
+        private val TRACK_ID = Regex("[a-f0-9]{64}")
     }
 }
 

@@ -41,6 +41,7 @@ class PhoneMusicPageTest {
         page.performScrollToNode(hasTestTag("phone_music_manage"))
         compose.onNodeWithTag("phone_music_manage").performClick()
         page.performScrollToNode(hasContentDescription("Remove Midnight Run"))
+        compose.onNodeWithText("Relink file").assertExists()
         compose.onNodeWithContentDescription("Remove Midnight Run").performClick()
         page.performScrollToNode(hasTestTag("phone_music_confirm_remove"))
         compose.onNodeWithTag("phone_music_confirm_remove").performClick()
