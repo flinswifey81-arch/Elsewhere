@@ -80,7 +80,7 @@ internal fun PhoneGalleryPage(
     var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
-    var newAlbum by remember { mutableStateOf(false) }
+    var albumDialogId by remember { mutableStateOf<String?>(null) }
     var albumName by remember { mutableStateOf("") }
     var deletePhoto by remember { mutableStateOf<PhoneGalleryStore.Photo?>(null) }
     var deleteAlbum by remember { mutableStateOf<PhoneGalleryStore.Album?>(null) }
@@ -137,7 +137,7 @@ internal fun PhoneGalleryPage(
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { importer.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
                 enabled = !busy, modifier = Modifier.weight(1f).testTag("phone_gallery_import")) { Text("Import photos") }
-            OutlinedButton(onClick = { albumName = ""; newAlbum = true }, enabled = !busy,
+            OutlinedButton(onClick = { notice = null; albumName = ""; albumDialogId = "" }, enabled = !busy,
                 modifier = Modifier.testTag("phone_gallery_new_album")) { Text("New album") }
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
@@ -150,7 +150,14 @@ internal fun PhoneGalleryPage(
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("${shown.size} photos", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-            if (currentAlbum != null) TextButton(onClick = { deleteAlbum = currentAlbum }, enabled = !busy) { Text("Delete album") }
+            if (currentAlbum != null) {
+                TextButton(onClick = {
+                    notice = null
+                    albumName = currentAlbum.name
+                    albumDialogId = currentAlbum.id
+                }, enabled = !busy) { Text("Rename") }
+                TextButton(onClick = { deleteAlbum = currentAlbum }, enabled = !busy) { Text("Delete album") }
+            }
             if (filter == "sent" || filter == "received") TextButton(onClick = { revision++ }, enabled = !busy) { Text("Refresh") }
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -197,14 +204,26 @@ internal fun PhoneGalleryPage(
         }
     }
 
-    if (newAlbum) AlertDialog(onDismissRequest = { if (!busy) newAlbum = false }, title = { Text("New album") },
-        text = { OutlinedTextField(albumName, { albumName = it.take(60) }, label = { Text("Album name") },
-            singleLine = true, modifier = Modifier.testTag("phone_gallery_album_name")) },
-        confirmButton = { TextButton(onClick = {
-            newAlbum = false
-            change("Album created.") { filter = "album:" + store.createAlbum(target, albumName) }
-        }, enabled = !busy && albumName.isNotBlank()) { Text("Create") } },
-        dismissButton = { TextButton(onClick = { newAlbum = false }) { Text("Cancel") } })
+    albumDialogId?.let { id ->
+        val creating = id.isEmpty()
+        AlertDialog(onDismissRequest = { if (!busy) albumDialogId = null },
+            title = { Text(if (creating) "New album" else "Rename album") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(albumName, { albumName = it.take(60) }, label = { Text("Album name") },
+                        enabled = !busy, singleLine = true, modifier = Modifier.testTag("phone_gallery_album_name"))
+                    notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = { TextButton(onClick = {
+                change(if (creating) "Album created." else "Album renamed.") {
+                    if (creating) filter = "album:" + store.createAlbum(target, albumName)
+                    else store.renameAlbum(target, id, albumName)
+                    albumDialogId = null
+                }
+            }, enabled = !busy && albumName.isNotBlank()) { Text(if (creating) "Create" else "Save") } },
+            dismissButton = { TextButton(enabled = !busy, onClick = { albumDialogId = null }) { Text("Cancel") } })
+    }
 
     if (selected != null && shareBytes == null) key(selected.key) {
         val bytes by produceState<ByteArray?>(null, target, selected.key, inboxRevision) {

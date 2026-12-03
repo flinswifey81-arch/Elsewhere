@@ -136,8 +136,7 @@ internal class PhoneGalleryStore(context: Context) {
     }
 
     suspend fun createAlbum(target: StoryPhoneActions.Target, name: String): String {
-        val label = name.trim()
-        require(label.isNotBlank() && label.length <= 60 && label.none(Char::isISOControl)) { "Use an album name of 1–60 characters." }
+        val label = albumLabel(name)
         return disk { db ->
             val key = owner(target)
             db.atomic {
@@ -147,6 +146,25 @@ internal class PhoneGalleryStore(context: Context) {
                 db.insertOrThrow("album", null, ContentValues().apply { put("owner", key); put("id", id); put("name", label) })
                 id
             }
+        }
+    }
+
+    suspend fun renameAlbum(target: StoryPhoneActions.Target, id: String, name: String) {
+        val label = albumLabel(name)
+        disk { db ->
+            val key = owner(target)
+            db.atomic {
+                require(db.count("SELECT count(*) FROM album WHERE owner=? AND id<>? AND name=? COLLATE NOCASE",
+                    arrayOf(key, id, label)) == 0) { "An album with that name already exists." }
+                require(db.update("album", ContentValues().apply { put("name", label) }, "owner=? AND id=?",
+                    arrayOf(key, id)) == 1) { "This album is no longer available on this phone." }
+            }
+        }
+    }
+
+    private fun albumLabel(name: String): String = name.trim().also { label ->
+        require(label.isNotBlank() && label.length <= 60 && label.none(Char::isISOControl)) {
+            "Use an album name of 1–60 characters."
         }
     }
 
