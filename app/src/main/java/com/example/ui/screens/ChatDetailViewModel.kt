@@ -800,18 +800,19 @@ class ChatDetailViewModel(
         }
     }
 
-    fun addDraftImage(uri: android.net.Uri) {
-        val state = _uiState.value as? ChatUiState.Success ?: return
-        if (state.isGenerating || sendInProgress) return
+    /** A saved draft row can become visible before this import job finishes. */
+    fun addDraftImage(uri: android.net.Uri): Job? {
+        val state = _uiState.value as? ChatUiState.Success ?: return null
+        if (state.isGenerating || sendInProgress) return null
         if (coopSessionManager?.state?.value?.room?.chatId == chatId) {
             updateSuccessState {
                 it.copy(generationError = "Image attachments are unavailable in local co-op until media sync is implemented.")
             }
-            return
+            return null
         }
         val repository = messageAttachmentRepository ?: run {
             updateSuccessState { it.copy(generationError = "Image attachment storage is unavailable.") }
-            return
+            return null
         }
         // Import completion can race a Send: Room may publish the draft row
         // before importDraftImage returns. Never let a stale upload callback
@@ -826,7 +827,7 @@ class ChatDetailViewModel(
                 !hasPendingGenerationWork()
 
         draftImageImports++
-        viewModelScope.launch {
+        return viewModelScope.launch {
             try {
                 repository.importDraftImage(chatId, uri)
                 updateSuccessState { current ->

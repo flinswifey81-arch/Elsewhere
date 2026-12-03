@@ -213,8 +213,8 @@ class LocalGroupGenerationTest {
         val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
         source.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
-        harness.viewModel.addDraftImage(Uri.fromFile(source))
         withTimeout(15_000) {
+            checkNotNull(harness.viewModel.addDraftImage(Uri.fromFile(source))).join()
             harness.viewModel.uiState.first { it is ChatUiState.Success && it.draftAttachments.size == 1 }
         }
         harness.viewModel.onDraftChanged("Both of you, inspect this.")
