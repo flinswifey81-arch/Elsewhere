@@ -34,7 +34,7 @@ class IdentityMacroResolverTest {
     fun compiledCharacterAndPersonaFieldsResolveWithoutMutatingStoredSources() {
         val importedCharacterSource = "Do not let {char} narrate {user}."
         val manualCharacterSource = "Keep {char} focused on {user}."
-        val importedPersonaSource = "{user} has known {char} for years."
+        val importedPersonaSource = """{"important_events":["{user} has known {char} for years."]}"""
         val manualPersonaSource = "Write {user} as distinct from {char}."
         val characterExtensions = ManualCharacterFieldsCodec.write(
             existingExtensionFieldsJson = null,

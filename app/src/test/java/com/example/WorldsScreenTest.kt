@@ -65,7 +65,7 @@ class WorldsScreenTest {
         compose.onNodeWithTag("save_world_event").assertIsNotEnabled()
         compose.onNodeWithText("Event title").performTextInput("City Hall hearing")
         compose.onNodeWithTag("save_world_event").assertIsNotEnabled()
-        compose.onNodeWithText("What happened").performTextInput("Venti meets the constituents.")
+        compose.replaceResourceText("What happened", "Venti meets the constituents.")
         compose.onNodeWithTag("save_world_event").assertIsEnabled().performClick()
         assertEquals("DRAFT", saved?.status)
     }

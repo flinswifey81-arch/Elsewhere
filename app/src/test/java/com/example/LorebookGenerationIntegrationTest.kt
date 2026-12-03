@@ -79,6 +79,11 @@ class LorebookGenerationIntegrationTest {
     fun soloNormalRetryRegenerateAndContinueAllUseSanitizedActiveLore() = runBlocking {
         val provider = RecordingLoreProvider(listOf("", "First reply", "Regenerated reply", " continued"))
         val harness = createHarness(provider)
+        suspend fun waitForSettledReply(messageId: String) = withTimeout(30_000) {
+            harness.viewModel.uiState.first { state ->
+                state is ChatUiState.Success && !state.isGenerating && state.messages.any { it.messageId == messageId }
+            }
+        }
 
         harness.viewModel.onDraftChanged("Begin.")
         harness.viewModel.sendMessage()
@@ -89,16 +94,13 @@ class LorebookGenerationIntegrationTest {
         val firstReply = withTimeout(30_000) {
             harness.messageRepository.getMessagesForChat(harness.chatId).first { it.any { message -> message.content == "First reply" } }
         }.single { it.content == "First reply" }
+        waitForSettledReply(firstReply.messageId)
 
         harness.viewModel.regenerateMessage(firstReply.messageId)
         val regenerated = withTimeout(30_000) {
             harness.messageRepository.getMessagesForChat(harness.chatId).first { it.any { message -> message.isPrimaryVariant && message.content == "Regenerated reply" } }
         }.single { it.isPrimaryVariant && it.content == "Regenerated reply" }
-        withTimeout(30_000) {
-            harness.viewModel.uiState.first { state ->
-                state is ChatUiState.Success && !state.isGenerating && state.messages.any { it.messageId == regenerated.messageId }
-            }
-        }
+        waitForSettledReply(regenerated.messageId)
 
         harness.viewModel.continueMessage(regenerated.messageId)
         withTimeout(30_000) {
@@ -153,9 +155,7 @@ class LorebookGenerationIntegrationTest {
             assertTrue(request.last().content.startsWith("[DIRECTOR TURN CONTROL"))
             assertTrue(request.first().content.contains("Respond only as Character"))
         }
-        assertTrue(provider.requests.last().any {
-            it.role == Role.SYSTEM && it.content.contains("Continue the previous message")
-        })
+        assertTrue(provider.requests.last().last().content.contains("Continue the previous message"))
     }
 
     private fun assertSanitizedLore(request: List<RoleplayMessage>) {
