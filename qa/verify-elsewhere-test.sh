@@ -11,6 +11,7 @@ fi
 "$@" :phone-core:testDebugUnitTest :app:testPhoneIntegrationUnitTest \
   --tests 'com.example.redesign.*' \
   --tests 'com.example.phone.*' \
+  --tests 'com.example.AppNavigationTest' \
   --tests 'com.example.ProfileImageRepositoryTest' \
   --tests 'com.example.ProfileFieldUpdateTest' \
   --tests 'com.example.ProfileJsonImportWorkflowTest' \

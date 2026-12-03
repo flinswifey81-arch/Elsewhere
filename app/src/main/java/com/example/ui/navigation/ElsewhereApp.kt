@@ -82,7 +82,10 @@ fun ElsewhereApp(
         val createChild = currentRoute in listOf(
             Screen.Scenarios.route, "create_solo_chat", "create_group_chat"
         )
-        if ((screen == Screen.Library && libraryChild) ||
+        val homeSettings = currentRoute == Screen.Settings.route &&
+            navController.previousBackStackEntry?.destination?.route == Screen.Home.route
+        if ((screen == Screen.Home && homeSettings) ||
+            (screen == Screen.Library && libraryChild) ||
             (screen == Screen.Create && createChild)
         ) {
             if (navController.popBackStack(screen.route, inclusive = false)) return
