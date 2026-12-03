@@ -83,6 +83,10 @@ class PulseImportTest {
     rejects("string version") { parse(sample.replace("\"version\": 1", "\"version\": \"1\"")) }
     rejects("wrong version") { parse(sample.replace("\"version\": 1", "\"version\": 2")) }
     rejects("private notes") { parse(sample.replaceFirst("{", "{\"privateNotes\":[], ")) }
+    val branded = sample.replace("\"style\": \"timeline\"", "\"style\": \"timeline\", \"icon\": \"music\", \"accentColor\": \"#224466\"")
+    check("\"icon\":\"music\"" in parse(branded).templateJson)
+    rejects("unknown platform icon") { parse(branded.replace("\"music\"", "\"unsupported\"")) }
+    rejects("invalid platform accent") { parse(branded.replace("#224466", "#22446680")) }
     rejects("duplicate key") { parse(sample.replaceFirst("{", "{\"name\":\"first\", ")) }
     rejects("dangling public event") { parse(sample.replace("\"eventId\": \"teaser\"", "\"eventId\": \"not-found\"")) }
     rejects("dangling reply owner") { parse(sample.replace("\"accountId\": \"glow_subs\"", "\"accountId\": \"not-found\"")) }

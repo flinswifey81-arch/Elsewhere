@@ -495,7 +495,9 @@ class StoryPhoneActions(
         val publicEvents: List<PulseRefreshPlanner.PublicEvent> = emptyList(),
         val canGenerate: Boolean = false,
         val style: String = "timeline",
-        val accounts: List<FeedAccount> = emptyList()
+        val accounts: List<FeedAccount> = emptyList(),
+        val icon: String? = null,
+        val accentColor: Long? = null,
     )
     data class FeedPack(
         val id: String, val name: String, val channels: List<FeedChannel>,
@@ -652,7 +654,10 @@ class StoryPhoneActions(
                     FeedAccount(accountId, byline(it), accountId in following)
                 }
                 FeedChannel(platformId, platform.getString("name"), personaPosts + generated + starterPosts,
-                    events + shared, platformAccounts.isNotEmpty(), platform.getString("style"), platformAccounts)
+                    events + shared, platformAccounts.isNotEmpty(), platform.getString("style"), platformAccounts,
+                    icon = platform.optString("icon").ifBlank { null },
+                    accentColor = platform.optString("accentColor").removePrefix("#").toLongOrNull(16)
+                        ?.takeIf { it in 0..0xFFFFFF }?.let { 0xFF000000 or it })
             }
             FeedPack(id, config.getString("name"), channels, events)
         }

@@ -25,6 +25,7 @@ class PulseFeedPack private constructor(
     companion object {
         const val MAX_BYTES = 1_048_576
         private val ID = Regex("[a-z0-9][a-z0-9_-]{0,63}")
+        private val ACCENT_COLOR = Regex("#[0-9a-fA-F]{6}")
         private const val FORMAT = "elsewhere.world-pulse.feed-pack"
 
         fun parse(bytes: ByteArray): PulseFeedPack {
@@ -44,11 +45,18 @@ class PulseFeedPack private constructor(
             val platformIds = hashSetOf<String>()
             platforms.forEachIndexed { i, v ->
                 val path = "$.platforms[$i]"
-                val entry = obj(v, path, "id name style", "culture")
+                val entry = obj(v, path, "id name style", "culture icon accentColor")
                 unique(platformIds, id(entry, "id", path), path)
                 text(entry, "name", 80, path)
                 oneOf(entry, "style", path, "timeline", "photo_feed", "bulletin", "forum")
                 optional(entry, "culture", 1600, path)
+                if (entry.containsKey("icon")) {
+                    oneOf(entry, "icon", path, "globe", "camera", "newspaper", "forum", "music")
+                }
+                if (entry.containsKey("accentColor") &&
+                    !ACCENT_COLOR.matches(text(entry, "accentColor", 7, path))) {
+                    bad("$path.accentColor", "Expected a color in #RRGGBB format.")
+                }
             }
 
             val accounts = array(root["accounts"], "$.accounts", 0, 200)

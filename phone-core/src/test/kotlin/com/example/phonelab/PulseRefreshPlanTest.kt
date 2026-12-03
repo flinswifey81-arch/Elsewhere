@@ -13,7 +13,15 @@ class PulseRefreshPlanTest {
                 override fun campaignBelongsToWorld(worldId: String, campaignId: String) =
                     worldId == "world" && campaignId in listOf("a", "b")
             })
-            val bytes = checkNotNull(javaClass.getResourceAsStream("/PulseAfterglow.feed-pack.json")).use { it.readBytes() }
+            val source = checkNotNull(javaClass.getResourceAsStream("/PulseAfterglow.feed-pack.json"))
+                .bufferedReader().use { it.readText() }
+            val bytes = source.replace(
+                "\"platforms\": [",
+                """ "platforms": [{"id":"backstage","name":"Backstage","style":"forum"},"""
+            ).replace(
+                "\"accounts\": [",
+                """ "accounts": [{"id":"crew","platformId":"backstage","handle":"crew","displayName":"Crew","role":"tech","voice":"Backstage-only voice"},"""
+            ).toByteArray()
             val receipt = store.apply(store.preview(bytes, "world", "a"), reviewedUseStarter = true)
             val id = checkNotNull(receipt.starterId)
             val plan = PulseRefreshPlanner(store)
@@ -21,6 +29,10 @@ class PulseRefreshPlanTest {
             assertEquals("Encore", preview.platformName)
             assertEquals(4, preview.maxPosts)
             assertTrue(preview.events.single().summary.contains("released a public teaser"))
+            val meridian = preview.accounts.first { it.id == "meridian" }
+            assertEquals("Independent label and home of Afterglow.", meridian.publicBio)
+            assertEquals("Polished, short official announcements.", meridian.voice)
+            assertFalse(preview.accounts.any { it.id == "crew" })
             assertFalse(preview.toString().contains("Purely a guess"))
             assertThrows(IllegalArgumentException::class.java) {
                 plan.prepareManualRefresh("world","b",id,"encore",listOf("teaser"))

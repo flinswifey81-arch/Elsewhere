@@ -69,6 +69,8 @@ class PulseViewsUiTest {
         }
         compose.onNodeWithText("Done").performClick()
         val channel = runBlocking { phone.feed(target).single().channels.single() }
+        assertEquals("music", channel.icon)
+        assertEquals(0xFF224466, channel.accentColor)
         val followed = channel.postsFor(PulseFeedView.FOLLOWING)
         assertEquals(listOf("Older generated reaction.", "Board archive post."), followed.map { it.text })
         assertTrue(runBlocking { phone.feed(other).single().channels.single().postsFor(PulseFeedView.FOLLOWING).isEmpty() })
@@ -113,6 +115,6 @@ class PulseViewsUiTest {
     }
 
     private companion object {
-        const val PACK = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Neighborhood Pack","platforms":[{"id":"local","name":"Neighborhood","style":"forum"}],"accounts":[{"id":"board","platformId":"local","handle":"board","displayName":"Board","role":"Bulletin"},{"id":"shop","platformId":"local","handle":"shop","displayName":"Shop","role":"Local business"}],"starterState":{"publicEvents":[{"id":"fair","visibility":"public","summary":"A local fair is planned."}],"posts":[{"id":"older","accountId":"board","kind":"ambient","text":"Board archive post.","replies":[{"id":"older-reply","accountId":"shop","kind":"reaction","text":"The shop remembers."}]},{"id":"shop-post","accountId":"shop","kind":"ambient","text":"Shop post."}]}}"""
+        const val PACK = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Neighborhood Pack","platforms":[{"id":"local","name":"Neighborhood","style":"forum","icon":"music","accentColor":"#224466"}],"accounts":[{"id":"board","platformId":"local","handle":"board","displayName":"Board","role":"Bulletin"},{"id":"shop","platformId":"local","handle":"shop","displayName":"Shop","role":"Local business"}],"starterState":{"publicEvents":[{"id":"fair","visibility":"public","summary":"A local fair is planned."}],"posts":[{"id":"older","accountId":"board","kind":"ambient","text":"Board archive post.","replies":[{"id":"older-reply","accountId":"shop","kind":"reaction","text":"The shop remembers."}]},{"id":"shop-post","accountId":"shop","kind":"ambient","text":"Shop post."}]}}"""
     }
 }
