@@ -131,8 +131,15 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     val unreadCount = inbox?.contacts.orEmpty().count(::unread)
     fun updateContact(id: String, change: (PhoneContactPreferences) -> PhoneContactPreferences) {
         val owner = target ?: return
-        contactStore.update(owner, id, change)
-        preferencesRevision++
+        val revision = contactStore.captureRevision()
+        appearanceScope.launch {
+            attemptPhone { contactStore.update(owner, id, revision, change) }
+                .onSuccess { preferencesRevision++ }
+                .onFailure {
+                    android.widget.Toast.makeText(context, it.message ?: "Could not save contact preferences.",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                }
+        }
     }
     val musicStore = remember(context.applicationContext) { PhoneMusicStore(context.applicationContext) }
     val musicWorldId = inbox?.worldId

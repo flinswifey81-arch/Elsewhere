@@ -632,7 +632,10 @@ private fun BackupRestoreSettingsCard(repository: BackupRepository) {
                             "${preview.profileImages} avatars passed validation."
                     )
                     if (preview.includesPhone) {
-                        Text("This also replaces Persona Phone texts, Pulse feeds, wallpapers, and settings.")
+                        Text("This also restores the Persona Phone data included in the backup.")
+                    }
+                    if (BuildConfig.BUILD_TYPE == "phoneIntegration") {
+                        Text("Automatic phone check-ins are turned off when data replacement starts. Enable them again from a conversation after restore.")
                     }
                     if (preview.includesCoopHistory) {
                         Text("Co-op history will be retained offline, but rooms cannot resume without new pairing.")
@@ -692,7 +695,14 @@ private fun BackupRestoreSettingsCard(repository: BackupRepository) {
         AlertDialog(
             onDismissRequest = { showRecoveryConfirmation = false },
             title = { Text("Recover the pre-restore copy?") },
-            text = { Text("This replaces current local data with the private safety copy made immediately before the last restore.") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("This replaces current local data with the private safety copy made immediately before the last restore.")
+                    if (BuildConfig.BUILD_TYPE == "phoneIntegration") {
+                        Text("Automatic phone check-ins are turned off when data replacement starts.")
+                    }
+                }
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showRecoveryConfirmation = false

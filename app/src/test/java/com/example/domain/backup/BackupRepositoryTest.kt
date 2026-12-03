@@ -1312,6 +1312,8 @@ class BackupRepositoryTest {
         val contact = "character:$CHARACTER_ID"
         val store = com.example.phone.PhoneAppearanceStore(context)
         val model = com.example.phone.PulseModelSettings(context)
+        val contacts = com.example.phone.PhoneContactPreferencesStore(context)
+        val checkIns = com.example.phone.ProactivePhoneSettings(context)
         val fixtureJpeg = File.createTempFile("phone-test-wallpaper", ".jpg", context.cacheDir)
         try {
             Bitmap.createBitmap(12, 10, Bitmap.Config.ARGB_8888).also { bitmap ->
@@ -1326,12 +1328,14 @@ class BackupRepositoryTest {
             ))
             model.saveModel("test/pulse")
             val pack = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Backup Feed","platforms":[{"id":"board","name":"The Board","style":"forum"}],"accounts":[{"id":"member","platformId":"board","handle":"member","displayName":"Member","role":"Reporter"}],"starterState":{"publicEvents":[],"posts":[{"id":"news","accountId":"member","kind":"ambient","text":"Archive story bulletin."}]}}"""
-            com.example.phone.StoryPhoneActions(source.database, context).use { phone ->
+            val archivedContact = com.example.phone.StoryPhoneActions(source.database, context).use { phone ->
                 val pending = phone.prepareText(target, contact, "fixture-out", "Secret fixture phone text.", 100)
                 phone.storeContactReply(pending, "fixture-in", "Synthetic reply.", 101,
                     com.example.phonelab.systems.PhoneGenerationDetails(requestedModel = "test/story", promptTokens = 16))
                 phone.addTextToStory(target, contact, "fixture-in", "An explicitly reviewed memory.")
                 phone.importReviewedPack(phone.previewFeedPack(target, pack.toByteArray()), true)
+                val position = checkNotNull(phone.messagePosition(target, contact, "fixture-in"))
+                contacts.update(target, contact) { it.copy(alias = "Workshop friend", pinned = true).markRead(position) }
             }
             // An older thread can be dormant after cast changes. It is still transported with its exact key.
             val dormant = com.example.phonelab.systems.ThreadKey(
@@ -1343,8 +1347,10 @@ class BackupRepositoryTest {
                 phone.savePersonaText(dormant, "prior", 1, "Dormant history", 102)
             }
             val encrypted = ByteArrayOutputStream()
+            checkIns.configure(target, contact, enabled = true)
             val preview = source.repository.exportEncrypted(encrypted, PASSPHRASE.toCharArray())
             assertTrue(preview.includesPhone)
+            assertTrue(checkIns.enabled().isNotEmpty())
             val bytes = encrypted.toByteArray()
             val before = environment(phoneBackup = true, faultInjector = {
                 if (it == RestoreStage.AFTER_PROFILE_IMAGES_REPLACED) error("Injected failure after Phone changed")
@@ -1353,6 +1359,9 @@ class BackupRepositoryTest {
             val oldLook = store.read(PERSONA_ID).copy(photoRevision = null, mode = com.example.phone.PhoneMode.DARK)
             store.save(PERSONA_ID, oldLook)
             model.saveModel("test/prior-pulse")
+            val priorContact = contacts.update(target, contact) {
+                it.copy(alias = "Prior nickname", pinned = false, readThrough = null)
+            }
             com.example.phone.StoryPhoneActions(before.database, context).use { phone ->
                 phone.prepareText(target, contact, "before-restore", "Kept on rollback.", 200)
                 val failure = runCatching {
@@ -1362,16 +1371,25 @@ class BackupRepositoryTest {
                 assertEquals("Kept on rollback.", phone.messages(target, contact).last().text)
                 assertEquals(oldLook, store.read(PERSONA_ID))
                 assertEquals("test/prior-pulse", model.getModel())
+                assertEquals(priorContact, contacts.read(target, contact))
+                assertTrue(checkIns.enabled().isEmpty())
 
                 val stale = phone.retryText(target, contact, "before-restore")
                 val fresh = environment(phoneBackup = true)
+                checkIns.configure(target, contact, enabled = true)
                 fresh.repository.restoreEncrypted(ByteArrayInputStream(bytes), PASSPHRASE.toCharArray())
+                assertTrue(checkIns.enabled().isEmpty())
                 com.example.phone.StoryPhoneActions(fresh.database, context).use { restored ->
                     assertEquals(listOf("Secret fixture phone text.", "Synthetic reply."), restored.messages(target, contact).map { it.text })
                     assertEquals(listOf("An explicitly reviewed memory."), restored.sceneContext(target, contact).participantMemory)
                     assertEquals(16, restored.textGenerationDetails(target, contact, "fixture-in")?.promptTokens)
                     assertEquals("Archive story bulletin.", restored.feed(target).single().channels.single().posts.single().text)
                     assertEquals("test/pulse", model.getModel())
+                    val restoredContact = contacts.read(target, contact)
+                    assertEquals(archivedContact, restoredContact)
+                    assertEquals(restored.messagePosition(target, contact, "fixture-in"), restoredContact.readThrough)
+                    assertFalse(restoredContact.unread(restored.inbox(target).contacts.first { it.id == contact }))
+                    assertEquals("", contacts.read(target.copy(chatId = "separate-story"), contact).alias)
                     assertEquals(revision, store.read(PERSONA_ID).photoRevision)
                     assertEquals(com.example.phone.PhoneMode.LIGHT, store.read(PERSONA_ID).mode)
                     assertFalse(store.read(PERSONA_ID).pulseEnabled)
@@ -1385,6 +1403,45 @@ class BackupRepositoryTest {
                 assertEquals("Dormant history", phone.history(dormant, 1, 10).single().text)
             }
         } finally { fixtureJpeg.delete() }
+    }
+
+    @Test
+    fun versionOnePhoneStateKeepsLocalContactPreferences() = runBlocking<Unit> {
+        val payload = completePayload().copy(messageAttachments = emptyList())
+        val target = com.example.phone.StoryPhoneActions.Target(CHAT_ID, PERSONA_ID)
+        val contact = "character:$CHARACTER_ID"
+        val contacts = com.example.phone.PhoneContactPreferencesStore(context)
+        val saved = contacts.update(target, contact) { it.copy(alias = "Local nickname", pinned = true) }
+        val workspace = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "phone-v1").toFile()
+        try {
+            val section = PhoneBackupSection(context)
+            val source = section.snapshot(payload, workspace).single()
+            val legacy = org.json.JSONObject(source.file.readText()).apply {
+                put("version", 1)
+                remove("contactPreferences")
+            }
+            source.file.writeText(legacy.toString())
+            val state = source.manifest.copy(byteSize = source.file.length(), sha256 = BackupArchiveIO.sha256(source.file))
+            val manifest = BackupManifest(
+                formatVersion = BackupArchiveIO.FORMAT_VERSION,
+                applicationId = BuildConfig.APPLICATION_ID,
+                appVersionCode = 1,
+                appVersionName = "legacy",
+                databaseVersion = APP_DATABASE_VERSION,
+                createdAt = 1,
+                payloadSha256 = "",
+                files = listOf(state),
+                excludedCategories = emptyList(),
+                coopRestoreMode = "OFFLINE_NON_RESUMABLE_HISTORY",
+            )
+            val validated = ValidatedBackup(manifest, payload, mapOf(state.entryName to source.file), workspace)
+            section.validateManifest(payload, manifest)
+            section.validateFiles(validated)
+            section.apply(validated)
+            assertEquals(saved, contacts.read(target, contact))
+        } finally {
+            workspace.deleteRecursively()
+        }
     }
 
     private fun environment(
@@ -1821,7 +1878,7 @@ class BackupRepositoryTest {
     private fun cleanPrivateBackupFiles() {
         context.deleteDatabase("elsewhere-phone-lab-private.db")
         listOf("phone-pulse", "phone-wallpapers").forEach { File(context.noBackupFilesDir, it).deleteRecursively() }
-        listOf("persona_phone_appearance", "world_pulse_model").forEach {
+        listOf("persona_phone_appearance", "world_pulse_model", "persona_phone_contact_preferences_v1", "phone_proactive_opt_in").forEach {
             context.getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit()
         }
         listOf("restore_safety", "message_attachments", "profile_images").forEach {

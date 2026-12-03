@@ -40,6 +40,13 @@ internal class ProactivePhoneSettings(context: Context) {
         preferences.all.values.mapNotNull { (it as? String)?.let(::decode) }.sortedBy { it.lastAttempt }
     }
 
+    fun disableForDataRestore() = synchronized(lock) {
+        if (preferences.all.isNotEmpty()) {
+            check(preferences.edit().clear().commit()) { "Could not turn off automatic phone check-ins for restore." }
+        }
+        ProactivePhoneJob.sync(app)
+    }
+
     fun configure(target: StoryPhoneActions.Target, contactId: String, enabled: Boolean, now: Long = System.currentTimeMillis()) {
         synchronized(lock) {
             val prior = get(target.chatId)

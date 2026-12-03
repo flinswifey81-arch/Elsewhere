@@ -16,6 +16,7 @@ import com.example.domain.repository.ProfileImageKind
 import com.example.domain.repository.ProfileImageRepository
 import com.example.domain.repository.ThemeMode
 import com.example.domain.coop.CoopCodec
+import com.example.phone.ProactivePhoneSettings
 import com.squareup.moshi.Moshi
 import java.io.File
 import java.io.FileInputStream
@@ -127,6 +128,7 @@ class BackupRepository internal constructor(
                         restoreMarkerFile.writeText("restore_started_at=${System.currentTimeMillis()}\n")
                         faultInjector(RestoreStage.AFTER_SAFETY_BACKUP)
                         try {
+                            if (includePhoneInSnapshot) ProactivePhoneSettings(context).disableForDataRestore()
                             val result = applyValidatedBackup(
                                 validated,
                                 injectFaults = true,
@@ -158,6 +160,7 @@ class BackupRepository internal constructor(
             if (!safetyBackupFile.isFile) throw BackupValidationException("No pre-restore safety copy is available.")
             dataCoordinator.withDataReplacement {
                 beforeDataReplacement()
+                if (includePhoneInSnapshot) ProactivePhoneSettings(context).disableForDataRestore()
                 val result = applySafetyBackupInternal()
                 restoreMarkerFile.delete()
                 result.copy(safetyBackupAvailable = true)

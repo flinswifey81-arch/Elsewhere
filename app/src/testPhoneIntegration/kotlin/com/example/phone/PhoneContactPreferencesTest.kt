@@ -6,6 +6,7 @@ import com.example.phonelab.systems.ContactRole
 import com.example.phonelab.systems.PhoneMessage
 import com.example.phonelab.systems.PhoneStore
 import com.example.phonelab.systems.Speaker
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -15,7 +16,7 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = android.app.Application::class, sdk = [34])
 class PhoneContactPreferencesTest {
-    @Test fun aliasesAndPinsStayLocalToTheExactStoryPersonaAndContact() {
+    @Test fun aliasesAndPinsStayLocalToTheExactStoryPersonaAndContact() = runBlocking<Unit> {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val owner = StoryPhoneActions.Target("story-a", "persona-a")
         val store = PhoneContactPreferencesStore(context)
