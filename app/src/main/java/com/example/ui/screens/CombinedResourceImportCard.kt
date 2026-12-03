@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.example.domain.imports.CombinedResourceImport
+import com.example.phone.PulsePackSourceReview
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -174,6 +175,7 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
         val collisions = remember(pending) { pending.collisions }
         var approved by remember(pending) { mutableStateOf(emptySet<CombinedResourceImport.Target>()) }
         var useStarter by remember(pending) { mutableStateOf(false) }
+        var openPack by remember(pending) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { preview = null },
             title = { Text("Review resource import") },
@@ -192,6 +194,14 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
                             Text("${pack.name} · ${pack.platforms} platforms · ${pack.accounts} accounts · " +
                                 "${pack.publicEvents} public events · ${pack.posts} posts · ${pack.replies} replies",
                                 style = MaterialTheme.typography.bodySmall)
+                            val showSource = openPack == pack.templateId
+                            TextButton(onClick = { openPack = if (showSource) null else pack.templateId }) {
+                                Text(if (showSource) "Hide public JSON" else "Review ${pack.name} public JSON")
+                            }
+                            if (showSource) {
+                                val publicJson = remember(pack) { pack.definitionJson() }
+                                PulsePackSourceReview(publicJson)
+                            }
                         }
                         if (destination.campaignId != null && pending.feedPacks.any { it.starterId != null }) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -251,15 +261,22 @@ internal fun CombinedResourceImportCard(importer: CombinedResourceImport) {
                         scope.launch {
                             try {
                                 val results = importer.apply(pending, confirmed, useStarter)
-                                val count = results.size
+                                val unchanged = results.count { it.alreadyPresent }
+                                val count = results.size - unchanged
                                 val replaced = results.count { it.replaced }
                                 val message = when {
+                                    count == 0 -> if (unchanged == 1) "This Feed Pack is already present."
+                                        else "All $unchanged Feed Packs are already present."
                                     replaced == 0 && count == 1 -> "Imported 1 resource."
                                     replaced == 0 -> "Imported $count resources together."
                                     replaced == 1 -> "Imported $count resources, replacing 1 existing resource."
                                     else -> "Imported $count resources, replacing $replaced existing resources."
                                 }
-                                status = true to message
+                                val skipped = if (count > 0 && unchanged > 0) {
+                                    if (unchanged == 1) " One Feed Pack was already present."
+                                    else " $unchanged Feed Packs were already present."
+                                } else ""
+                                status = true to (message + skipped)
                             } catch (c: CancellationException) { throw c }
                             catch (e: Exception) { status = false to (e.message ?: "The import did not finish. Review the batch again.") }
                             finally { busy = false }

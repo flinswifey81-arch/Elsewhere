@@ -37,6 +37,7 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
         fun templateForReview(): String = pack.templateJson
         /** Local review only. Confirm that this material is public in-world before importing it. */
         fun starterForReview(): String? = pack.starterJson
+        fun definitionForReview(): String = pack.definitionJson()
     }
 
     data class Receipt(val addedTemplate: Boolean, val addedStarter: Boolean, val templateId: String, val starterId: String?)

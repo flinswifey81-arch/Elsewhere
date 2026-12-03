@@ -7,9 +7,12 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.AppDatabase
+import com.example.data.model.CampaignEntity
+import com.example.data.model.WorldEntity
 import com.example.domain.imports.CombinedResourceImport
 import com.example.domain.repository.*
 import com.example.ui.screens.CombinedResourceImportCard
+import com.example.phonelab.PulseImportStore
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.runBlocking
@@ -124,4 +127,56 @@ class CombinedResourceImportUiTest {
         } finally { db.close() }
     }
 
+    @Test fun feedPackReviewShowsExactCampaignAndLetsOwnerReadStarterBeforeApproval() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
+        val pulseDirectory = java.io.File(context.noBackupFilesDir, "phone-pulse").toPath()
+        try {
+            val coordinator = AppDataMaintenanceCoordinator()
+            val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
+            val importer = CombinedResourceImport(
+                db, coordinator,
+                CharacterRepository(db.characterDao(), moshi, dataCoordinator = coordinator),
+                PersonaRepository(db.personaDao(), moshi, dataCoordinator = coordinator),
+                LorebookRepository(db.lorebookDao(), moshi, coordinator),
+                ScenarioRepository(db, coordinator), NpcRepository(db, moshi, coordinator),
+                WorldRepository(db, coordinator), moshi, context
+            )
+            runBlocking {
+                db.worldDao().insertWorld(WorldEntity(worldId = "ui-pulse-world", title = "Town", settingSummary = "A town."))
+                db.campaignDao().insertCampaign(CampaignEntity("ui-pulse-campaign", "ui-pulse-world", "Second chapter"))
+            }
+            val store = PulseImportStore(pulseDirectory, object : PulseImportStore.Membership {
+                override fun worldExists(worldId: String) = worldId == "ui-pulse-world"
+                override fun campaignBelongsToWorld(worldId: String, campaignId: String) =
+                    worldExists(worldId) && campaignId == "ui-pulse-campaign"
+            })
+            ui.setContent { MaterialTheme { CombinedResourceImportCard(importer) } }
+            ui.onNodeWithTag("combined_import_paste_json").performClick()
+            ui.onNodeWithTag("combined_import_json_text").performTextInput("""
+                {"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Bulletin",
+                "platforms":[{"id":"board","name":"Board","style":"forum"}],"accounts":[],
+                "starterState":{"publicEvents":[{"id":"fair","visibility":"public","summary":"The fair opened."}],"posts":[]}}
+            """.trimIndent())
+            ui.onNodeWithText("Review").performClick()
+            ui.waitUntil(15_000) { ui.onAllNodesWithText("ui-pulse-campaign").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("ui-pulse-campaign").performScrollTo().performClick()
+            ui.waitUntil(15_000) { ui.onAllNodesWithTag("combined_import_confirm").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("World Pulse destination: Town · Second chapter").assertExists()
+            val toggle = ui.onNodeWithContentDescription("Approve public Campaign starter content")
+            toggle.assertIsOff()
+            ui.onNodeWithText("Review Bulletin public JSON").performScrollTo().performClick()
+            ui.onNodeWithText("Hide public JSON").assertExists()
+            assertTrue(store.templates("ui-pulse-world").isEmpty())
+            ui.onNodeWithText("Hide public JSON").performScrollTo().performClick()
+            toggle.performScrollTo().performClick().assertIsOn()
+            ui.onNodeWithTag("combined_import_confirm").performClick()
+            ui.waitUntil(15_000) { ui.onAllNodesWithText("Imported 1 resource.").fetchSemanticsNodes().isNotEmpty() }
+            assertTrue(store.campaignStarters("ui-pulse-world", "ui-pulse-campaign").values.single()
+                .stateJson.contains("The fair opened."))
+        } finally {
+            java.nio.file.Files.deleteIfExists(pulseDirectory.resolve(PulseImportStore.snapshotFilename("ui-pulse-world")))
+            db.close()
+        }
+    }
 }

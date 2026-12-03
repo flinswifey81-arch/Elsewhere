@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import com.example.di.AppContainer
+import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.ProfileImageKind
 import java.io.File
 import java.util.Date
@@ -68,7 +69,9 @@ import com.example.ui.components.ResourceTextField
 import com.example.ui.screens.MessageMenu
 import com.example.ui.components.elsewhereCardBorder
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
@@ -143,14 +146,23 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val musicStore = remember(context.applicationContext) { PhoneMusicStore(context.applicationContext) }
     val musicWorldId = inbox?.worldId
-    var musicConfig by remember(musicWorldId) {
+    val maintenance by AppDataMaintenanceCoordinator.Global.state.collectAsState()
+    var musicConfig by remember(musicWorldId, maintenance.revision) {
         mutableStateOf(musicWorldId?.let(musicStore::read) ?: PhoneMusicConfig(visible = false))
     }
     fun updateMusic(config: PhoneMusicConfig) {
         val worldId = musicWorldId ?: return
-        musicStore.write(worldId, config)
+        if (maintenance.isReplacingData) return
+        val revision = maintenance.revision
         musicConfig = config
         if (!config.visible && section == "music") section = "home"
+        appearanceScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            attemptPhone { withContext(NonCancellable) { musicStore.write(worldId, config, revision) } }.onFailure { error ->
+                if (maintenance.revision == revision && musicConfig == config) musicConfig = musicStore.read(worldId)
+                android.widget.Toast.makeText(context, error.message ?: "Could not save Music.",
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
     }
     val musicActive = musicConfig.visible && musicWorldId != null &&
         contact == null && section in listOf("home", "music")
@@ -1610,8 +1622,7 @@ internal fun PhonePulse(
                     Text(if (showPublicSource) "Hide public JSON" else "Review public JSON")
                 }
                 if (showPublicSource) {
-                    Text(counts.templateForReview(), style = MaterialTheme.typography.bodySmall)
-                    counts.starterForReview()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                    PulsePackSourceReview(counts.definitionForReview())
                 }
                 if (counts.starterForReview() != null) Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = includePosts, enabled = !busy, onCheckedChange = { includePosts = it })

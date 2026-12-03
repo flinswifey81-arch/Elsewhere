@@ -53,7 +53,7 @@ class CombinedResourceImport(
 
     data class Source(val filename: String, val json: String)
     data class Entry(val source: String, val kind: Kind, val label: String)
-    data class Imported(val entry: Entry, val id: String, val replaced: Boolean = false)
+    data class Imported(val entry: Entry, val id: String, val replaced: Boolean = false, val alreadyPresent: Boolean = false)
     data class Target(val kind: Kind, val id: String)
     data class Collision(val target: Target, val entry: Entry, val existingLabel: String)
     data class PulseDestination(val worldId: String, val worldTitle: String, val campaignId: String? = null,
@@ -198,7 +198,7 @@ class CombinedResourceImport(
             for (resource in preview.resources.filter { it.feedPack != null }) entryError(resource.entry.source) {
                 val feed = store.preview(resource.json.toByteArray(Charsets.UTF_8), destination.worldId, destination.campaignId)
                 val receipt = store.apply(feed, useStarter && resource.feedPack?.starterId != null)
-                results += Imported(resource.entry, receipt.templateId)
+                results += Imported(resource.entry, receipt.templateId, alreadyPresent = !receipt.addedTemplate && !receipt.addedStarter)
             }
         }
         if (record != null) {

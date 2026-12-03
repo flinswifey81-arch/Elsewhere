@@ -5,6 +5,8 @@ import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import com.example.domain.repository.AppDataMaintenanceCoordinator
+import com.example.domain.repository.AppDataRevision
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -102,7 +104,10 @@ internal fun hasLocalMusicGrant(context: Context, uri: Uri): Boolean =
     }.getOrDefault(false)
 
 /** Local, world-scoped music catalog. Original audio files are never copied, edited or deleted. */
-internal class PhoneMusicStore(context: Context) {
+internal class PhoneMusicStore(
+    context: Context,
+    private val coordinator: AppDataMaintenanceCoordinator = AppDataMaintenanceCoordinator.Global
+) {
     private val prefs = context.applicationContext.getSharedPreferences("phone_music_files_v1", Context.MODE_PRIVATE)
     private fun key(worldId: String): String {
         require(worldId.isNotBlank())
@@ -139,8 +144,14 @@ internal class PhoneMusicStore(context: Context) {
         return PhoneMusicConfig(root.optBoolean("visible", true), tracks, playlists)
     }
 
-    fun write(worldId: String, config: PhoneMusicConfig) {
-        prefs.edit().putString(key(worldId), encode(config, includeSources = true).toString()).apply()
+    suspend fun write(worldId: String, config: PhoneMusicConfig, revision: AppDataRevision = coordinator.captureRevision()) {
+        coordinator.withMutation(revision) {
+            withContext(Dispatchers.IO) {
+                check(prefs.edit().putString(key(worldId), encode(config, includeSources = true).toString()).commit()) {
+                    "Could not save the music library."
+                }
+            }
+        }
     }
 
     private fun encode(config: PhoneMusicConfig, includeSources: Boolean): JSONObject {
