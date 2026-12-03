@@ -206,7 +206,7 @@ class LocalGroupGenerationTest {
     }
 
     @Test
-    fun groupCharactersAndRegenerationReuseOriginImageButContinueDoesNot() = runBlocking {
+    fun groupCharactersRegenerateAndContinueReuseOriginImage() = runBlocking {
         val provider = SequentialGroupProvider(listOf("A reply", "B reply", "B regenerated", " continued"))
         val harness = createHarness(provider)
         val source = java.io.File(context.cacheDir, "group-origin-image.png")
@@ -244,11 +244,11 @@ class LocalGroupGenerationTest {
             }
         }
 
+        assertEquals(4, provider.requests.size)
         val hash = provider.requests.first().single { it.images.isNotEmpty() }.images.single().sha256
-        provider.requests.take(3).forEach { request ->
+        provider.requests.forEach { request ->
             assertEquals(hash, request.single { it.images.isNotEmpty() }.images.single().sha256)
         }
-        assertTrue(provider.requests.last().all { it.images.isEmpty() })
         source.delete()
         Unit
     }
