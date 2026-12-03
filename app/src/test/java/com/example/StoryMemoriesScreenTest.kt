@@ -358,10 +358,10 @@ class StoryMemoriesScreenTest {
             }
         }
         composeRule.waitUntil(15_000) {
-            composeRule.onAllNodesWithTag("record_story_promise")
+            composeRule.onAllNodes(hasTestTag("record_story_promise") and isEnabled())
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag("record_story_promise").performClick()
+        composeRule.onNodeWithTag("record_story_promise").assertIsEnabled().performClick()
         composeRule.onNodeWithText("From: Mara (Persona)").assertExists()
         composeRule.onNodeWithText("To: Rowan (Character)").assertExists()
         composeRule.replaceResourceText("What was promised?", "Mara promises Rowan the silver key.")

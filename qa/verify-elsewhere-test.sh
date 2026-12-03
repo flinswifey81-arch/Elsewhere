@@ -26,6 +26,7 @@ fi
   --tests 'com.example.LorebookUiTest.scenarioInspectorShowsSavedDraftAndEstimatedInputWithoutSending' \
   --tests 'com.example.ChatLorebooksScreenTest' \
   --tests 'com.example.LocalGroupGenerationTest.groupCharactersRegenerateAndContinueReuseOriginImage' \
+  --tests 'com.example.StoryMemoriesScreenTest.playerRecordsAndClosesSpecificPromiseFromStoryMemoriesScreen' \
   --tests 'com.example.WorldDefinitionBundleTransferTest' \
   --tests 'com.example.WorldArchive*Test' \
   --tests 'com.example.MessageAttachmentRepositoryTest' \
