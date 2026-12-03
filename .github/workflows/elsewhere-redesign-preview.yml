@@ -2,7 +2,7 @@ name: Elsewhere Native Redesign Preview
 
 on:
   push:
-    branches: [work/elsewhere-redesign-2026-11-27, work/unified-test-stabilization-2026-12-02]
+    branches: [work/unified-test-stabilization-2026-12-02]
 
 permissions:
   contents: read
@@ -14,7 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check the Elsewhere Test version reservation
+        id: test-version
+        env:
+          PREVIOUS_REF: ${{ github.event.before }}
+        run: |
+          bash qa/test-elsewhere-test-version.sh
+          version_code="$(bash qa/check-elsewhere-test-version.sh "$PREVIOUS_REF")"
+          printf 'code=%s\n' "$version_code" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -41,37 +50,64 @@ jobs:
       # The long-lived test signer lives outside CI. Do not look up a production
       # signer, and never ship an APK signed by the ephemeral runner debug key.
       - name: Prepare an unsigned input for the isolated Elsewhere Test signer
+        if: steps.test-version.outputs.code != ''
         env:
+          TEST_VERSION_CODE: ${{ steps.test-version.outputs.code }}
           ELSEWHERE_LAB_UNSIGNED: "1"
           ELSEWHERE_PHONE_IMMERSION: "0"
         run: |
           set -euo pipefail
-          export ELSEWHERE_LAB_VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
           bash ./gradlew :app:assemblePhoneIntegration --no-daemon --no-configuration-cache
-          apk="$(find app/build/outputs/apk/phoneIntegration -maxdepth 1 -name '*-unsigned.apk' | head -1)"
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/phoneIntegration/*-unsigned.apk)
+          test "${#apks[@]}" -eq 1
+          apk="${apks[0]}"
           test -s "$apk"
           bt="$ANDROID_HOME/build-tools/36.0.0"
           "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/redesign-badging"
-          grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab' versionCode='$ELSEWHERE_LAB_VERSION_CODE'" "$RUNNER_TEMP/redesign-badging"
-          grep -F 'application-debuggable' "$RUNNER_TEMP/redesign-badging"
-          if "$bt/apksigner" verify "$apk" >/dev/null 2>&1; then
-            echo "::error::This signing input unexpectedly already contains a signature."
+          package_line="$(grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab' versionCode='$TEST_VERSION_CODE'" "$RUNNER_TEMP/redesign-badging")"
+          grep -Fx 'application-debuggable' "$RUNNER_TEMP/redesign-badging"
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          if "$bt/apksigner" verify "$apk" > "$RUNNER_TEMP/test-signature" 2>&1; then
+            echo '::error::Expected an unsigned Test APK.'
             exit 1
           fi
+          grep -Fx 'ERROR: Missing META-INF/MANIFEST.MF' "$RUNNER_TEMP/test-signature"
           cp "$apk" Elsewhere-Test-UNSIGNED.apk
           printf '%s\n' "$GITHUB_SHA" > SOURCE-COMMIT
-          printf '%s\n' "$ELSEWHERE_LAB_VERSION_CODE" > VERSION-CODE
+          printf '%s\n' "$TEST_VERSION_CODE" > VERSION-CODE
+          printf '%s\n' "$package_line" > APK-IDENTITY.txt
           sha256sum Elsewhere-Test-UNSIGNED.apk > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+          sha256sum -c SHA256SUMS
+          cat APK-IDENTITY.txt SHA256SUMS
+      - name: Upload the unsigned Test signing input
+        if: steps.test-version.outputs.code != ''
+        id: signing-input
+        uses: actions/upload-artifact@v4
         with:
-          name: Elsewhere-Test-Signing-Input-Not-Installable
+          name: Elsewhere-Test-${{ steps.test-version.outputs.code }}-Signing-Input-Not-Installable
           path: |
             Elsewhere-Test-UNSIGNED.apk
             SOURCE-COMMIT
             VERSION-CODE
+            APK-IDENTITY.txt
             SHA256SUMS
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
+      - name: Record the Test signing handoff
+        if: steps.test-version.outputs.code != ''
+        env:
+          ARTIFACT_URL: ${{ steps.signing-input.outputs.artifact-url }}
+          ARCHIVE_SHA256: ${{ steps.signing-input.outputs.artifact-digest }}
+        run: |
+          {
+            echo '## Elsewhere Test signing input'
+            printf '\n- Source commit `%s`\n' "$(cat SOURCE-COMMIT)"
+            printf -- '- `%s`\n' "$(cat APK-IDENTITY.txt)"
+            printf -- '- APK SHA-256 `%s`\n' "$(cut -d ' ' -f 1 SHA256SUMS)"
+            printf -- '- ZIP SHA-256 `%s`\n' "$ARCHIVE_SHA256"
+            printf -- '- [Download the unsigned signing input](%s)\n' "$ARTIFACT_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

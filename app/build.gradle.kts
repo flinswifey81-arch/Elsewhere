@@ -135,7 +135,12 @@ androidComponents {
     (variantBuilder as com.android.build.api.variant.HasUnitTestBuilder).enableUnitTest = true
   }
   onVariants(selector().withBuildType("phoneIntegration")) { variant ->
-    val testVersion = providers.environmentVariable("ELSEWHERE_LAB_VERSION_CODE").orNull?.toIntOrNull()
+    val testVersion = if (phoneImmersionPreview) {
+      providers.environmentVariable("ELSEWHERE_LAB_VERSION_CODE").orNull?.toIntOrNull()
+    } else {
+      providers.fileContents(rootProject.layout.projectDirectory.file("qa/elsewhere-test-version-code"))
+        .asText.get().trim().toInt()
+    }
     if (testVersion != null) variant.outputs.forEach { it.versionCode.set(testVersion) }
   }
   onVariants(selector().withBuildType("sandbox")) { variant ->
