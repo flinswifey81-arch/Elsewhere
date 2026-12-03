@@ -2,7 +2,7 @@ name: Elsewhere Native Redesign Preview
 
 on:
   push:
-    branches: [work/elsewhere-redesign-2026-11-27]
+    branches: [work/elsewhere-redesign-2026-11-27, work/unified-test-stabilization-2026-12-02]
 
 permissions:
   contents: read
@@ -43,6 +43,7 @@ jobs:
       - name: Prepare an unsigned input for the isolated Elsewhere Test signer
         env:
           ELSEWHERE_LAB_UNSIGNED: "1"
+          ELSEWHERE_PHONE_IMMERSION: "0"
         run: |
           set -euo pipefail
           export ELSEWHERE_LAB_VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
