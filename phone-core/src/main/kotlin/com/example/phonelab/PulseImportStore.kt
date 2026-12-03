@@ -72,6 +72,16 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
         }
     }
 
+    /** Export authored public material only, with the exact selected starter when present. */
+    fun exportDefinition(worldId: String, campaignId: String, feedId: String): String =
+        access(worldId, campaignId) { _, contents ->
+            val row = starterRow(contents, campaignId, feedId)
+            val templateId = row["templateId"] as? String ?: feedId
+            val template = section(contents, "templates")[templateId] as? String
+                ?: throw IllegalArgumentException("The selected Feed Pack is no longer available.")
+            PulseFeedPack.fromStored(template, row["stateJson"] as? String).definitionJson()
+        }
+
     /** Returns only campaign-local approved starter data; this class has no read path to private texts. */
     fun campaignStarters(worldId: String, campaignId: String): Map<String, Starter> =
         access(worldId, campaignId) { _, contents ->
@@ -381,5 +391,27 @@ class PulseImportStore(private val directory: Path, private val membership: Memb
         private val IN_PROCESS = Any()
         const val MAX_WORLD_BYTES = 16 * 1024 * 1024
         fun snapshotFilename(worldId: String): String = "${pulseDigest(worldId)}.json"
+
+        /** Backups and World imports use the same public authored schema as a new pack. */
+        fun validateArchivedDefinitions(raw: String) {
+            val root = PulseJson.parse(raw) as? Map<*, *> ?: error("Invalid saved Pulse state.")
+            fun rows(value: Any?): Map<*, *> = if (value == null) emptyMap<Any, Any>()
+                else value as? Map<*, *> ?: error("Invalid saved Pulse section.")
+            val templates = rows(root["templates"])
+            templates.forEach { (id, value) ->
+                val template = PulseFeedPack.fromStored(value as? String ?: error("Invalid saved Pulse template."), null)
+                require(template.templateId == id) { "Pulse template identity does not match its definition." }
+            }
+            rows(root["campaigns"]).values.forEach { campaign ->
+                rows(campaign).forEach { (id, value) ->
+                    val row = rows(value)
+                    val template = templates[row["templateId"]] as? String
+                        ?: error("A saved Pulse starter has no World template.")
+                    val state = row["stateJson"] as? String ?: error("Invalid saved Pulse starter.")
+                    val pack = PulseFeedPack.fromStored(template, state)
+                    require(pack.starterId == id) { "Pulse starter identity does not match its public content." }
+                }
+            }
+        }
     }
 }

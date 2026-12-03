@@ -344,8 +344,9 @@ internal fun PhoneMusicPage(
             if (queue.isEmpty()) item("empty") { Text("No tracks here yet. Choose audio files to build your soundtrack.") }
             items(queue, key = { it.id }) { song ->
                 val index = queue.indexOfFirst { it.id == song.id }
+                val missingSource = song.uri.isEmpty()
                 Column {
-                    Row(Modifier.fillMaxWidth().clickable(enabled = state.connected && !busy && !manage) { play(song.id, false) }
+                    Row(Modifier.fillMaxWidth().clickable(enabled = state.connected && !busy && !manage && !missingSource) { play(song.id, false) }
                         .padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Icon(if (state.activeHere && state.mediaId?.substringAfter(':') == song.id)
@@ -353,17 +354,19 @@ internal fun PhoneMusicPage(
                             tint = MaterialTheme.colorScheme.primary)
                         Column(Modifier.weight(1f)) {
                             Text(song.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                            Text(song.artist.ifBlank { "Local audio" }, style = MaterialTheme.typography.bodySmall,
+                            Text(if (missingSource) "Audio source needs relinking" else song.artist.ifBlank { "Local audio" },
+                                style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         if (song.durationMs > 0) Text(musicTime(song.durationMs), style = MaterialTheme.typography.labelSmall)
                     }
-                    if (manage) {
+                    if (manage || missingSource) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
                             TextButton(enabled = !busy, onClick = {
                                 relinkTarget = song.id
                                 relinkPicker.launch(arrayOf("audio/*"))
                             }) { Text("Relink file") }
+                            if (!manage) return@Row
                             IconButton(enabled = !busy && index > 0, onClick = { onChange(config.move(selected?.id, song.id, -1)) }) {
                                 Icon(Icons.Default.KeyboardArrowUp, "Move ${song.title} up")
                             }

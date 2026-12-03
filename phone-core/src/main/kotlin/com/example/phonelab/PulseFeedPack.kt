@@ -22,11 +22,26 @@ class PulseFeedPack private constructor(
     val templateId = pulseDigest(templateJson)
     val starterId = starterJson?.let { pulseDigest("$templateId:$it") }
 
+    fun definitionJson(): String = if (starterJson == null) templateJson else
+        PulseJson.canonical(fields(templateJson) + ("starterState" to PulseJson.parse(starterJson)))
+
     companion object {
         const val MAX_BYTES = 1_048_576
         private val ID = Regex("[a-z0-9][a-z0-9_-]{0,63}")
         private val ACCENT_COLOR = Regex("#[0-9a-fA-F]{6}")
         private const val FORMAT = "elsewhere.world-pulse.feed-pack"
+
+        @Suppress("UNCHECKED_CAST")
+        private fun fields(raw: String): Map<String, Any?> = PulseJson.parse(raw) as? Map<String, Any?>
+            ?: bad("$", "Expected a saved Feed Pack object.")
+
+        internal fun fromStored(template: String, starter: String?): PulseFeedPack {
+            val definition = fields(template)
+            require("starterState" !in definition) { "A saved Pulse template contains playthrough data." }
+            val json = if (starter == null) template else
+                PulseJson.canonical(definition + ("starterState" to PulseJson.parse(starter)))
+            return parse(json.toByteArray(Charsets.UTF_8))
+        }
 
         fun parse(bytes: ByteArray): PulseFeedPack {
             if (bytes.isEmpty() || bytes.size > MAX_BYTES) bad("$", "Choose a UTF-8 JSON file no larger than 1 MiB.")

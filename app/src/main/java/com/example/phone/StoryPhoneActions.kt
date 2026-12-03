@@ -469,6 +469,11 @@ class StoryPhoneActions(
         preview.store.apply(preview.content,useStarter)
     }
 
+    suspend fun exportFeedPack(target: Target, feedId: String): String = local {
+        val scope = pulseScope(resolve(target))
+        storeFor(scope).exportDefinition(scope.worldId, scope.campaignId, feedId)
+    }
+
     suspend fun manualFeedPreview(target: Target, starter: String, platform: String, events: List<String>) = local {
         val state=resolve(target)
         val scope = pulseScope(state)
@@ -530,9 +535,8 @@ class StoryPhoneActions(
         val state = resolve(target)
         val scope = pulseScope(state)
         val store = storeFor(scope)
-        val config = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Story Feed","platforms":[{"id":"timeline","name":"Timeline","style":"timeline"}],"accounts":[{"id":"local_regular","platformId":"timeline","handle":"localregular","displayName":"Local Regular","role":"Public commenter"}]}"""
         // Do not put a newly created feed into the whole linked World: keep its participation in this playthrough.
-        store.apply(store.preview(config.toByteArray(), scope.worldId, scope.campaignId)).templateId
+        store.apply(store.preview(customFeedExample.toByteArray(), scope.worldId, scope.campaignId)).templateId
     }
 
     suspend fun postAsPersona(target: Target, pack: String, channel: String, text: String, sharePublicEvent: Boolean) = local {
@@ -758,7 +762,13 @@ class StoryPhoneActions(
             scope.worldId == worldId && scope.campaignId == campaignId
     })
 
-    private companion object {
+    companion object {
+        internal val customFeedExample = """
+            {"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Story Feed",
+             "platforms":[{"id":"timeline","name":"Timeline","style":"timeline"}],
+             "accounts":[{"id":"local_regular","platformId":"timeline","handle":"localregular",
+                          "displayName":"Local Regular","role":"Public commenter"}]}
+        """.trimIndent()
         const val CAMPAIGN_REQUIRED = "Link this Story to a Campaign to save texts to Campaign lore or World Canon."
     }
 

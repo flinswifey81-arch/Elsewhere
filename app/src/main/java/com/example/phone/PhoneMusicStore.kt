@@ -31,16 +31,17 @@ internal data class PhoneMusicConfig(
     }
 
     fun importTracks(playlistId: String?, additions: List<LocalAudioTrack>): PhoneMusicConfig {
-        val byUri = tracks.associateByTo(linkedMapOf()) { it.uri }
-        val ids = tracks.mapTo(mutableSetOf()) { it.id }
+        val byId = tracks.associateByTo(linkedMapOf()) { it.id }
+        val byUri = tracks.filter { it.uri.isNotEmpty() }.associateByTo(linkedMapOf()) { it.uri }
         val resolved = additions.map { track ->
+            if (track.uri.isEmpty()) return@map byId.getValue(track.id)
             byUri.getOrPut(track.uri) {
-                if (ids.add(track.id)) track else track.copy(
-                    id = phoneMusicHash(UUID.randomUUID().toString()).also { ids.add(it) }
-                )
+                val added = if (track.id !in byId) track else track.copy(id = phoneMusicHash(UUID.randomUUID().toString()))
+                byId[added.id] = added
+                added
             }
         }
-        val all = byUri.values.take(PhoneMusicStore.MAX_TRACKS)
+        val all = byId.values.take(PhoneMusicStore.MAX_TRACKS)
         val allowed = all.mapTo(hashSetOf()) { it.id }
         return copy(tracks = all, playlists = playlists.map { list ->
             if (list.id != playlistId) list else list.copy(
@@ -109,13 +110,17 @@ internal class PhoneMusicStore(context: Context) {
     }
 
     fun read(worldId: String): PhoneMusicConfig = runCatching {
-        val root = JSONObject(prefs.getString(key(worldId), "{}") ?: "{}")
+        decode(JSONObject(prefs.getString(key(worldId), "{}") ?: "{}"))
+    }.getOrDefault(PhoneMusicConfig())
+
+    private fun decode(root: JSONObject): PhoneMusicConfig {
         val songs = root.optJSONArray("tracks") ?: JSONArray()
         val tracks = (0 until minOf(songs.length(), MAX_TRACKS)).mapNotNull { i ->
             val item = songs.optJSONObject(i) ?: return@mapNotNull null
             val uri = item.optString("uri")
-            if (!isLocalMusicUri(Uri.parse(uri))) return@mapNotNull null
-            val id = item.optString("id").takeIf(TRACK_ID::matches) ?: phoneMusicHash(uri)
+            val savedId = item.optString("id").takeIf(TRACK_ID::matches)
+            if (uri.isEmpty() && savedId == null || uri.isNotEmpty() && !isLocalMusicUri(Uri.parse(uri))) return@mapNotNull null
+            val id = savedId ?: phoneMusicHash(uri)
             LocalAudioTrack(id, uri, item.optString("title").take(250).ifBlank { "Audio track" },
                 item.optString("artist").take(250), item.optString("album").take(250),
                 item.optLong("durationMs", 0).coerceAtLeast(0))
@@ -131,15 +136,19 @@ internal class PhoneMusicStore(context: Context) {
             LocalMusicPlaylist(id, name, (0 until minOf(ids.length(), MAX_TRACKS))
                 .map { ids.optString(it) }.distinct().filter { it in allowed })
         }.distinctBy { it.id }
-        PhoneMusicConfig(root.optBoolean("visible", true), tracks, playlists)
-    }.getOrDefault(PhoneMusicConfig())
+        return PhoneMusicConfig(root.optBoolean("visible", true), tracks, playlists)
+    }
 
     fun write(worldId: String, config: PhoneMusicConfig) {
+        prefs.edit().putString(key(worldId), encode(config, includeSources = true).toString()).apply()
+    }
+
+    private fun encode(config: PhoneMusicConfig, includeSources: Boolean): JSONObject {
         require(config.tracks.size <= MAX_TRACKS && config.playlists.size <= MAX_PLAYLISTS)
         val tracks = JSONArray()
         config.tracks.forEach { t ->
-            require(isLocalMusicUri(Uri.parse(t.uri)) && TRACK_ID.matches(t.id))
-            tracks.put(JSONObject().put("id", t.id).put("uri", t.uri).put("title", t.title).put("artist", t.artist)
+            require((t.uri.isEmpty() || isLocalMusicUri(Uri.parse(t.uri))) && TRACK_ID.matches(t.id))
+            tracks.put(JSONObject().put("id", t.id).put("uri", if (includeSources) t.uri else "").put("title", t.title).put("artist", t.artist)
                 .put("album", t.album).put("durationMs", t.durationMs))
         }
         val lists = JSONArray()
@@ -147,8 +156,57 @@ internal class PhoneMusicStore(context: Context) {
             lists.put(JSONObject().put("id", list.id).put("name", list.name)
                 .put("tracks", JSONArray(list.trackIds)))
         }
-        prefs.edit().putString(key(worldId), JSONObject().put("visible", config.visible)
-            .put("tracks", tracks).put("playlists", lists).toString()).apply()
+        return JSONObject().put("visible", config.visible).put("tracks", tracks).put("playlists", lists)
+    }
+
+    fun backupSnapshot(includeDeviceSources: Boolean): JSONObject = JSONObject().apply {
+        prefs.all.toSortedMap().forEach { (scope, serialized) ->
+            require(TRACK_ID.matches(scope) && serialized is String) { "Invalid saved music library identity." }
+            put(scope, encode(decode(JSONObject(serialized)), includeDeviceSources))
+        }
+    }
+
+    fun validateBackup(state: JSONObject, allowDeviceSources: Boolean): Map<String, PhoneMusicConfig> =
+        state.keys().asSequence().associateWith { scope ->
+            require(TRACK_ID.matches(scope)) { "Invalid archived music library identity." }
+            val root = state.getJSONObject(scope)
+            require(root.keys().asSequence().toSet() == setOf("visible", "tracks", "playlists") && root.get("visible") is Boolean)
+            val tracks = root.getJSONArray("tracks")
+            val playlists = root.getJSONArray("playlists")
+            require(tracks.length() <= MAX_TRACKS && playlists.length() <= MAX_PLAYLISTS)
+            val trackIds = linkedSetOf<String>()
+            repeat(tracks.length()) { index ->
+                val row = tracks.getJSONObject(index)
+                require(row.keys().asSequence().toSet() == setOf("id", "uri", "title", "artist", "album", "durationMs"))
+                val id = row.get("id") as String
+                val uri = row.get("uri") as String
+                require(TRACK_ID.matches(id) && trackIds.add(id) && (uri.isEmpty() ||
+                    (allowDeviceSources && isLocalMusicUri(Uri.parse(uri))))) { "Invalid archived track or device-local audio reference." }
+                require(listOf("title", "artist", "album").all { (row.get(it) as String).length <= 250 } &&
+                    row.getString("title").isNotBlank() && row.get("durationMs") is Number && row.getLong("durationMs") >= 0)
+            }
+            val listIds = linkedSetOf<String>()
+            repeat(playlists.length()) { index ->
+                val row = playlists.getJSONObject(index)
+                require(row.keys().asSequence().toSet() == setOf("id", "name", "tracks"))
+                val id = row.get("id") as String
+                val name = row.get("name") as String
+                require(id.isNotBlank() && id.length <= 200 && listIds.add(id) && name.length in 1..100 && name == name.trim())
+                val members = row.getJSONArray("tracks")
+                require(members.length() <= MAX_TRACKS)
+                val seen = mutableSetOf<String>()
+                repeat(members.length()) { member ->
+                    val trackId = members.get(member) as String
+                    require(trackId in trackIds && seen.add(trackId)) { "A playlist has a missing or duplicate track." }
+                }
+            }
+            decode(root)
+        }
+
+    fun replaceBackup(libraries: Map<String, PhoneMusicConfig>) {
+        val editor = prefs.edit().clear()
+        libraries.forEach { (scope, config) -> editor.putString(scope, encode(config, includeSources = true).toString()) }
+        check(editor.commit()) { "Could not restore the music libraries." }
     }
 
     companion object {

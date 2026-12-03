@@ -4,7 +4,9 @@ import android.net.Uri
 import com.example.BuildConfig
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -458,7 +460,9 @@ private fun BackupRestoreSettingsCard(repository: BackupRepository) {
         Column(modifier = Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Encrypted device backup", style = MaterialTheme.typography.titleMedium)
             Text(
-                "Includes profiles, chats, variants, settings, drafts, memories, Lorebooks, NPC Bank data, images, avatars, and offline co-op history. API keys and device/transport credentials are never included. Android system backup is disabled for app data; this encrypted file is the supported transfer path.",
+                "Transfers profiles, chats and variants, drafts, memories, settings, images, and supported Persona Phone data. " +
+                    "Phone backups include Gallery, Character Photo Banks, playlists and track details. Audio files and Android file access stay on this device. " +
+                    "Use a World archive to copy one World or a JSON export for a definition. API keys and device credentials stay local.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -624,7 +628,7 @@ private fun BackupRestoreSettingsCard(repository: BackupRepository) {
             },
             title = { Text("Replace local Elsewhere data?") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
                         "${preview.characters} Characters, ${preview.personas} Personas, ${preview.scenarios} Scenarios, ${preview.chats} chats, " +
                             "${preview.messages} messages, ${preview.memories} memories, ${preview.lorebooks} Lorebooks, " +
@@ -632,7 +636,10 @@ private fun BackupRestoreSettingsCard(repository: BackupRepository) {
                             "${preview.profileImages} avatars passed validation."
                     )
                     if (preview.includesPhone) {
-                        Text("This also restores the Persona Phone data included in the backup.")
+                        Text("This replaces the Persona Phone data in the backup. Relink restored tracks in Music to play their original files.")
+                        if (preview.galleryPhotos + preview.characterPhotoBankImages > 0) {
+                            Text("${preview.galleryPhotos} Gallery photos and ${preview.characterPhotoBankImages} Character Photo Bank images passed validation.")
+                        }
                     }
                     if (BuildConfig.BUILD_TYPE == "phoneIntegration") {
                         Text("Automatic phone check-ins are turned off when data replacement starts. Enable them again from a conversation after restore.")

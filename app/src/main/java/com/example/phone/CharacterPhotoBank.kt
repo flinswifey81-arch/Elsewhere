@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 /** Private, Character-owned, user-uploaded artwork. No gallery indexing or network access. */
 internal class CharacterPhotoBank(context: Context) {
     data class Entry(val id: String, val label: String)
+    data class ArchivedPhoto(val characterId: String, val entry: Entry, val timestamp: Long)
 
     private val app = context.applicationContext
     private val root = File(app.noBackupFilesDir, "character-photo-bank")
@@ -86,6 +87,36 @@ internal class CharacterPhotoBank(context: Context) {
             if (!file.exists()) return@onDisk false
             check(file.delete()) { "Could not remove this photo." }
             true
+        }
+    }
+
+    suspend fun archive(characterIds: Set<String>, saveImage: (ArchivedPhoto, ByteArray) -> Unit): List<ArchivedPhoto> = onDisk {
+        characterIds.sorted().flatMap { id ->
+            files(owner(id)).map { file ->
+                val record = requireNotNull(readRecord(file, includeImage = true)) { "A saved Character Photo Bank image is unreadable." }
+                ArchivedPhoto(id, record.entry, file.lastModified()).also { saveImage(it, checkNotNull(record.data)) }
+            }
+        }
+    }
+
+    /** Only managed files belonging to the archived Character identities are replaced. */
+    suspend fun replaceArchive(
+        characters: Set<String>, photos: List<ArchivedPhoto>, image: (ArchivedPhoto) -> ByteArray
+    ) = onDisk {
+        val byCharacter = photos.groupBy { it.characterId }
+        for (characterId in characters) {
+            val directory = owner(characterId)
+            val rows = byCharacter[characterId].orEmpty()
+            if (rows.isNotEmpty()) require(directory.isDirectory || directory.mkdirs()) { "Could not restore a Character Photo Bank." }
+            rows.forEach { record ->
+                val file = requireNotNull(locate(characterId, record.entry.id))
+                writeRecord(file, record.entry.label, image(record))
+                if (record.timestamp > 0) check(file.setLastModified(record.timestamp)) { "Could not restore a Photo Bank timestamp." }
+            }
+            val expected = rows.mapTo(hashSetOf()) { it.entry.id }
+            files(directory).filter { it.nameWithoutExtension !in expected }.forEach {
+                check(it.delete()) { "Could not remove a replaced Photo Bank entry." }
+            }
         }
     }
 

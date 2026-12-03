@@ -39,7 +39,9 @@ enum class BackupFileKind {
     CAMPAIGN_COVER,
     PHONE_STATE,
     PHONE_PULSE,
-    PHONE_WALLPAPER
+    PHONE_WALLPAPER,
+    PHONE_GALLERY_PHOTO,
+    CHARACTER_PHOTO_BANK
 }
 
 @JsonClass(generateAdapter = true)
@@ -129,7 +131,9 @@ data class BackupPreview(
     val campaignJournalEntries: Int = 0,
     val campaignContinuityItems: Int = 0,
     val campaignMemoryShares: Int = 0,
-    val includesPhone: Boolean = false
+    val includesPhone: Boolean = false,
+    val galleryPhotos: Int = 0,
+    val characterPhotoBankImages: Int = 0
 )
 
 data class BackupInspection(

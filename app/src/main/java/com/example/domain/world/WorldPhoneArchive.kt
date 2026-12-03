@@ -3,6 +3,7 @@ package com.example.domain.world
 import android.content.Context
 import com.example.data.model.ScenarioCodec
 import com.example.phonelab.PulseJson
+import com.example.phonelab.PulseImportStore
 import com.example.phonelab.systems.PhoneScope
 import com.example.phonelab.systems.PhoneStore
 import com.example.phonelab.systems.ThreadKey
@@ -198,6 +199,7 @@ internal object WorldPhoneArchive {
     /** Template/account and public event IDs are local to the copied feed, not Room identities. */
     private fun projectPulse(raw: String, campaigns: Map<String, String>, personas: Map<String, String>,
                              strictScope: Boolean): String {
+        PulseImportStore.validateArchivedDefinitions(raw)
         val root = PulseJson.parse(raw) as? Map<*, *> ?: error("Invalid archived Pulse state.")
         require(root.keys.all { it in setOf("templates", "campaigns", "social") }) { "Unknown Pulse archive section." }
         fun fields(value: Any?): Map<String, Any?> = (value as? Map<*, *>)?.entries?.associate { (k, v) ->

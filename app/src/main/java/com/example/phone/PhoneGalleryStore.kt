@@ -18,6 +18,9 @@ internal class PhoneGalleryStore(context: Context) {
     data class Photo(val id: String, val title: String, val timestamp: Long, val favorite: Boolean, val albums: Set<String>)
     data class Album(val id: String, val name: String)
     data class Snapshot(val photos: List<Photo> = emptyList(), val albums: List<Album> = emptyList())
+    data class ArchivedAlbum(val owner: String, val album: Album)
+    data class ArchivedPhoto(val owner: String, val photo: Photo)
+    data class Archive(val albums: List<ArchivedAlbum>, val photos: List<ArchivedPhoto>)
 
     private val app = context.applicationContext
     private val coordinator = AppDataMaintenanceCoordinator.Global
@@ -182,6 +185,52 @@ internal class PhoneGalleryStore(context: Context) {
                 put("owner", key); put("photo", photo); put("album", album)
             }, SQLiteDatabase.CONFLICT_IGNORE)
             else db.delete("membership", "owner=? AND photo=? AND album=?", arrayOf(key,photo,album))
+            Unit
+        }
+    }
+
+    /** Opaque owner keys are the existing exact Story-and-Persona namespace, including dormant phones. */
+    suspend fun archive(saveImage: (ArchivedPhoto, ByteArray) -> Unit): Archive = disk { db ->
+        val albums = db.rawQuery("SELECT owner,id,name FROM album ORDER BY owner,id", null).use { rows ->
+            buildList { while (rows.moveToNext()) add(ArchivedAlbum(rows.getString(0), Album(rows.getString(1), rows.getString(2)))) }
+        }
+        val memberships = mutableMapOf<Pair<String, String>, MutableSet<String>>()
+        db.rawQuery("SELECT owner,photo,album FROM membership ORDER BY owner,photo,album", null).use { rows ->
+            while (rows.moveToNext()) memberships.getOrPut(rows.getString(0) to rows.getString(1)) { linkedSetOf() }.add(rows.getString(2))
+        }
+        val photos = db.rawQuery("SELECT owner,id,title,stamp,favorite,jpeg FROM photo ORDER BY owner,id", null).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    val owner = rows.getString(0)
+                    val id = rows.getString(1)
+                    val photo = ArchivedPhoto(owner, Photo(id, rows.getString(2), rows.getLong(3),
+                        rows.getInt(4) != 0, memberships[owner to id].orEmpty()))
+                    saveImage(photo, rows.getBlob(5))
+                    add(photo)
+                }
+            }
+        }
+        Archive(albums, photos)
+    }
+
+    suspend fun replaceArchive(archive: Archive, image: (ArchivedPhoto) -> ByteArray) = disk { db ->
+        db.atomic {
+            db.delete("photo", null, null)
+            db.delete("album", null, null)
+            for ((owner, album) in archive.albums) db.insertOrThrow("album", null, ContentValues().apply {
+                put("owner", owner); put("id", album.id); put("name", album.name)
+            })
+            for (record in archive.photos) {
+                val (owner, photo) = record
+                val jpeg = image(record)
+                db.insertOrThrow("photo", null, ContentValues().apply {
+                    put("owner", owner); put("id", photo.id); put("digest", hash(jpeg)); put("title", photo.title)
+                    put("stamp", photo.timestamp); put("favorite", if (photo.favorite) 1 else 0); put("jpeg", jpeg)
+                })
+                for (album in photo.albums) db.insertOrThrow("membership", null, ContentValues().apply {
+                    put("owner", owner); put("photo", photo.id); put("album", album)
+                })
+            }
             Unit
         }
     }

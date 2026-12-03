@@ -123,6 +123,17 @@ class PulseImportTest {
         check(reopen.campaignStarters("a", "one").size == 1)
         val row = reopen.campaignStarters("a", "one").getValue(requireNotNull(starter.starterId))
         check(row.templateId == pack.templateId && row.stateJson == pack.starterJson && row.templateId in reopen.templates("a"))
+        val authored = reopen.exportDefinition("a", "one", starter.starterId)
+        check(parse(authored).starterId == starter.starterId)
+        check(parse(reopen.exportDefinition("a", "one", template.templateId)).starterId == null)
+        rejects("exporting another playthrough's starter") { reopen.exportDefinition("a", "two", starter.starterId) }
+        reopen.publishAsPersona("a", "one", starter.starterId, "encore", "player", "Player", "Synthetic runtime activity.", true)
+        check(authored == reopen.exportDefinition("a", "one", starter.starterId))
+        val snapshot = Files.readString(path.resolve(PulseImportStore.snapshotFilename("a")))
+        PulseImportStore.validateArchivedDefinitions(snapshot)
+        rejects("archive with a private starter event") {
+            PulseImportStore.validateArchivedDefinitions(snapshot.replace("\\\"public\\\"", "\\\"private\\\""))
+        }
         check(reopen.campaignStarters("a", "two").isEmpty() && reopen.campaignStarters("b", "three").isEmpty() && reopen.templates("b").isEmpty())
         val other = store.preview(sample.toByteArray(), "a", "two")
         check(store.apply(other, true).addedStarter)

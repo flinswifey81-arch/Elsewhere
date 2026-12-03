@@ -1265,6 +1265,7 @@ internal fun PhonePulse(
     var channelId by rememberSaveable { mutableStateOf<String?>(null) }
     var feedView by rememberSaveable { mutableStateOf(PulseFeedView.FOR_YOU) }
     var manageFollowing by remember { mutableStateOf(false) }
+    var exportJson by remember { mutableStateOf<String?>(null) }
     val pack = feed.firstOrNull { it.id == packId } ?: feed.firstOrNull()
     val channel = pack?.channels?.firstOrNull { it.id == channelId } ?: pack?.channels?.firstOrNull()
     LaunchedEffect(target, revision) {
@@ -1296,6 +1297,35 @@ internal fun PhonePulse(
             }.onSuccess { previewFile(it) }.onFailure { notice = it.message ?: "Could not read the selected file." }
         }
     }
+    val exportDocument = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val json = exportJson
+        exportJson = null
+        if (uri != null && json != null) scope.launch {
+            attemptPhone {
+                withContext(Dispatchers.IO) {
+                    val output = context.contentResolver.openOutputStream(uri, "wt")
+                        ?: error("Could not open the selected export location.")
+                    output.bufferedWriter(Charsets.UTF_8).use { it.write(json) }
+                }
+            }.onSuccess {
+                showImport = false
+                notice = "Feed Pack definition exported."
+            }.onFailure { notice = it.message ?: "The Feed Pack could not be exported." }
+        }
+    }
+    fun loadDefinition(selected: StoryPhoneActions.FeedPack, use: (String) -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                attemptPhone { phone.exportFeedPack(target, selected.id) }
+                    .onSuccess { notice = null; use(it) }
+                    .onFailure { notice = it.message ?: "The Feed Pack could not be opened." }
+            } finally {
+                busy = false
+            }
+        }
+    }
     LazyColumn(Modifier.fillMaxSize().testTag("phone_pulse_feeds"),
         contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1314,7 +1344,7 @@ internal fun PhonePulse(
                     if (pack == null) FilledTonalButton(enabled = !busy, onClick = {
                         writePulse { packId = phone.createDefaultFeed(target); channelId = null }
                     }, modifier = Modifier.testTag("pulse_create_feed")) { Text("Start a feed") }
-                    TextButton(onClick = { notice = null; showImport = true }) { Text("Import Feed Pack") }
+                    TextButton(onClick = { notice = null; showImport = true }) { Text("Feed Packs") }
                     if (model != null && channel?.publicEvents?.isNotEmpty() == true && channel.canGenerate) {
                         TextButton(onClick = { selectedEvent = null; showRefresh = true }, modifier = Modifier.testTag("pulse_refresh")) {
                             Text("Generate feed preview")
@@ -1533,19 +1563,36 @@ internal fun PhonePulse(
     }
     if (showImport) AlertDialog(
         onDismissRequest = { showImport = false },
-        title = { Text("Open a World Pulse Feed Pack") },
+        title = { Text("World Pulse Feed Packs") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { documents.launch(arrayOf("application/json", "text/json", "text/plain")) }) {
                     Text("Choose JSON file")
                 }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(enabled = !busy, onClick = { pasted = StoryPhoneActions.customFeedExample }) {
+                        Text("Start from example")
+                    }
+                    if (pack != null) {
+                        TextButton(enabled = !busy, onClick = { loadDefinition(pack) { pasted = it } }) {
+                            Text("Edit a copy")
+                        }
+                        TextButton(enabled = !busy, onClick = {
+                            loadDefinition(pack) {
+                                exportJson = it
+                                exportDocument.launch("world-pulse.feed-pack.json")
+                            }
+                        }) { Text("Export selected definition") }
+                    }
+                }
+                Text("Edited definitions import as separate packs. Export includes authored public material.")
                 ResourceTextField(pasted, { pasted = it }, "Feed Pack JSON", maxLength = PulseFeedPack.MAX_BYTES)
                 notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
         confirmButton = {
             TextButton(enabled = pasted.isNotBlank() && pasted.length <= PulseFeedPack.MAX_BYTES,
-                onClick = { previewFile(pasted.toByteArray(Charsets.UTF_8)) }) { Text("Review pasted JSON") }
+                onClick = { previewFile(pasted.toByteArray(Charsets.UTF_8)) }) { Text("Review JSON") }
         },
         dismissButton = { TextButton(onClick = { showImport = false }) { Text("Cancel") } }
     )
@@ -1554,10 +1601,18 @@ internal fun PhonePulse(
         AlertDialog(
             onDismissRequest = { if (!busy) preview = null },
             title = { Text("Review ${counts.name}") },
-            text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("${counts.platforms} platforms · ${counts.accounts} accounts")
                 Text(if (campaignLinked) "Platform definitions go to this World. Starter posts go only to this playthrough."
                     else "Platform definitions and starter posts stay in this Story.")
+                var showPublicSource by remember(reviewed) { mutableStateOf(false) }
+                TextButton(onClick = { showPublicSource = !showPublicSource }) {
+                    Text(if (showPublicSource) "Hide public JSON" else "Review public JSON")
+                }
+                if (showPublicSource) {
+                    Text(counts.templateForReview(), style = MaterialTheme.typography.bodySmall)
+                    counts.starterForReview()?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
                 if (counts.starterForReview() != null) Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(checked = includePosts, enabled = !busy, onCheckedChange = { includePosts = it })
                     Text("Also import the starter feed (${counts.posts} posts, ${counts.replies} replies)")
