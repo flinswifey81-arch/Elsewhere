@@ -162,6 +162,7 @@ class PhoneStoreIntegrationTest {
             // Recreate the old installed schema, not an empty DB or destructive fallback.
             phone.writableDatabase.execSQL("DROP TABLE phone_photo")
             phone.writableDatabase.execSQL("DROP TABLE phone_generation")
+            phone.writableDatabase.removeV5FixtureColumns()
             phone.writableDatabase.version = 1
         }
         val details = PhoneGenerationDetails(
@@ -245,6 +246,7 @@ class PhoneStoreIntegrationTest {
             phone.savePersonaText(thread, "legacy", 1, "Existing V2 text", 1)
             phone.writableDatabase.execSQL("DROP TABLE phone_photo")
             phone.writableDatabase.makeLegacyGenerationSchema()
+            phone.writableDatabase.removeV5FixtureColumns()
             phone.writableDatabase.version = 2
         }
         PhoneStore(context).use { phone ->
@@ -272,7 +274,7 @@ class PhoneStoreIntegrationTest {
         }
     }
 
-    @Test fun committedReplyPairIsAtomicDistinctAndNotIndependentlyReplayable() {
+    @Test fun committedReplyPairIsAtomicAndReplaysEachBubbleWithoutChangingItsNeighbor() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val key = ThreadKey(PhoneScope("pair-world", "pair-campaign", "persona"), "lead")
         val photo = Base64.decode(PHOTO_A, Base64.DEFAULT)
@@ -316,18 +318,31 @@ class PhoneStoreIntegrationTest {
             assertNull(phone.readPhoto(key, 2, second.id))
             assertEquals(details, phone.generationDetails(key, 2, first.id))
             assertEquals(details, phone.generationDetails(key, 2, second.id))
-            assertFalse(phone.canRegenerate(key, 2, first.id))
-            assertFalse(phone.canRegenerate(key, 2, second.id))
+            val firstTicket = phone.prepareRegeneration(key, 2, first.id)
+            assertEquals("source", firstTicket.originalPersonaText?.id)
+            assertFalse(firstTicket.request.history.any { it.sourceMessageId == second.id })
+            val secondTicket = phone.prepareRegeneration(key, 2, second.id)
+            assertEquals("source", secondTicket.originalPersonaText?.id)
+            assertEquals(first.id, secondTicket.precedingBubble?.id)
+            assertEquals(first.id, secondTicket.request.history.dropLast(1).last().sourceMessageId)
+            assertTrue(secondTicket.request.history.last().text.contains("second bubble"))
+            phone.commitRegeneration(key, 2, secondTicket, "After dinner", details.copy(totalTokens = 9))
+            val edited = requireNotNull(phone.visibleMessage(key, 2, second.id))
+            assertEquals("After dinner", edited.text)
+            assertEquals(first, phone.visibleMessage(key, 2, first.id))
+            assertEquals(details, phone.generationDetails(key, 2, first.id))
+            assertEquals(9, phone.generationDetails(key, 2, second.id)?.totalTokens)
             assertTrue(phone.canRegenerate(key, 2, "id-taken"))
-            assertThrows(IllegalArgumentException::class.java) { phone.prepareRegeneration(key, 2, second.id) }
-            phone.editMessage(key, 2, second, "Tomorrow")
+            phone.editMessage(key, 2, edited, "Tomorrow")
             phone.deleteMessage(key, 2, phone.history(key, 2, 1).single())
             assertEquals(first, phone.history(key, 2, 1).single())
-            assertFalse(phone.canRegenerate(key, 2, first.id))
-            assertThrows(IllegalArgumentException::class.java) { phone.prepareRegeneration(key, 2, first.id, true) }
+            assertTrue(phone.canRegenerate(key, 2, first.id))
+            assertFalse(phone.canRegenerate(key, 2, second.id))
+            assertTrue(phone.prepareRegeneration(key, 2, first.id, true).continuation)
             phone.replaceBackupRows(phone.exportBackupRows { it == key }) { it == key }
             assertEquals(first, phone.history(key, 2, 1).single())
-            assertFalse(phone.canRegenerate(key, 2, first.id))
+            assertTrue(phone.canRegenerate(key, 2, first.id))
+            assertFalse(phone.canRegenerate(key, 2, second.id))
         }
     }
 
@@ -344,8 +359,17 @@ class PhoneStoreIntegrationTest {
             }
             phone.commitInitiatedContact(key, null, "first", 1, "Hey there", 1, secondText = "You around?", secondReplyId = "second")
             assertEquals(listOf("first", "second"), phone.history(key, 1, 20).map { it.id })
-            assertFalse(phone.canRegenerate(key, 1, "first"))
-            assertFalse(phone.canRegenerate(key, 1, "second"))
+            val first = phone.prepareRegeneration(key, 1, "first")
+            assertTrue(first.initiated)
+            assertNull(first.originalPersonaText)
+            assertTrue(first.request.history.single().text.contains("not a Persona message"))
+            val second = phone.prepareRegeneration(key, 1, "second", continuation = true)
+            assertTrue(second.initiated)
+            assertNull(second.originalPersonaText)
+            assertEquals(listOf("first", "second"), second.request.history.mapNotNull { it.sourceMessageId })
+            phone.commitRegeneration(key, 1, second, "No pressure.")
+            assertEquals(listOf("Hey there", "You around?\nNo pressure."), phone.history(key, 1, 20).map { it.text })
+            assertTrue(phone.history(key, 1, 20).none { it.speaker == Speaker.PERSONA })
             val tip = phone.history(key, 1, 1).single()
             assertThrows(IllegalArgumentException::class.java) {
                 phone.commitInitiatedContact(key, tip, "collision-test", 2, "Not written", 2,
@@ -367,8 +391,54 @@ class PhoneStoreIntegrationTest {
             val matched = phone.history(key, 2, 1).single()
             phone.commitInitiatedContact(key, matched, "follow-up", 2, "One more thing", 4)
             assertTrue(phone.canRegenerate(key, 2, "ordinary"))
-            assertFalse(phone.canRegenerate(key, 2, "follow-up"))
+            val followUp = phone.prepareRegeneration(key, 2, "follow-up")
+            assertTrue(followUp.initiated)
+            assertNull(followUp.originalPersonaText)
+            assertTrue(followUp.request.history.none { it.text == "This belongs to a different contact." })
             assertEquals("This belongs to a different contact.", phone.history(sibling, 2, 1).single().text)
+        }
+    }
+
+    @Test fun v4MigratesShippedDoubleTextAndFailsClosedAfterOriginalDeletion() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val key = ThreadKey(PhoneScope("legacy-replay-world", "campaign", "persona"), "lead")
+        val meta = PhoneGenerationDetails(requestedModel = "mock/model", totalTokens = 8)
+        PhoneStore(context).use { phone ->
+            phone.registerContact(key, ContactRole.LEAD, "Lead")
+            phone.savePersonaText(key, "source", 1, "Original text", 1)
+            phone.commitContactReply(key, "source", "generated", 1, "First", 2, details = meta,
+                secondText = "Second", secondReplyId = "generated-2")
+            phone.commitInitiatedContact(key, phone.history(key, 1, 1).single(), "initiative", 1, "Check-in", 3, meta)
+            phone.writableDatabase.removeV5FixtureColumns()
+            phone.writableDatabase.version = 4
+        }
+        PhoneStore(context).use { phone ->
+            val ticket = phone.prepareRegeneration(key, 1, "generated-2")
+            assertEquals("source", ticket.originalPersonaText?.id)
+            assertFalse(ticket.request.history.any { it.sourceMessageId == "initiative" })
+            assertTrue(phone.prepareRegeneration(key, 1, "initiative").initiated)
+            assertEquals(meta, phone.generationDetails(key, 1, "initiative"))
+            phone.deleteMessage(key, 1, requireNotNull(phone.visibleMessage(key, 1, "source")))
+            assertFalse(phone.canRegenerate(key, 1, "generated"))
+            assertFalse(phone.canRegenerate(key, 1, "generated-2"))
+            assertTrue(phone.canRegenerate(key, 1, "initiative"))
+        }
+    }
+
+    @Test fun corruptedReplayProvenanceCannotAttachAnUnrelatedSourceDuringRestore() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val key = ThreadKey(PhoneScope("replay-archive", "campaign", "persona"), "lead")
+        PhoneStore(context).use { phone ->
+            phone.registerContact(key, ContactRole.LEAD, "Lead")
+            phone.savePersonaText(key, "source", 1, "Original", 1)
+            phone.commitContactReply(key, "source", "reply", 1, "First", 2,
+                secondText = "Second", secondReplyId = "another-bubble")
+            val before = phone.history(key, 1, 5)
+            val corrupt = JSONObject(phone.exportBackupRows { it == key }.toString())
+            corrupt.getJSONArray("phone_text").getJSONObject(2).put("replay_previous", "missing")
+            assertThrows(IllegalArgumentException::class.java) { phone.replaceBackupRows(corrupt) { it == key } }
+            assertEquals(before, phone.history(key, 1, 5))
+            assertEquals("reply", phone.prepareRegeneration(key, 1, "another-bubble").precedingBubble?.id)
         }
     }
 
@@ -390,11 +460,12 @@ class PhoneStoreIntegrationTest {
                     "REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)")
                 execSQL("INSERT INTO phone_photo SELECT world,campaign,persona,contact,message,jpeg FROM photo_fixture_v4")
                 execSQL("DROP TABLE photo_fixture_v4")
+                removeV5FixtureColumns()
                 version = 3
             }
         }
         PhoneStore(context).use { phone ->
-            assertEquals(4, phone.writableDatabase.version)
+            assertEquals(5, phone.writableDatabase.version)
             assertEquals(emptyList<PhoneMessage>(), phone.history(thread, 1, 100))
             val messages = phone.history(thread, 2, 100)
             assertEquals(listOf("out", "in"), messages.map { it.id })
@@ -529,6 +600,29 @@ class PhoneStoreIntegrationTest {
             phone.deleteMessage(thread, 2, phone.visibleMessage(thread, 2, "newer")!!)
             assertEquals(expected.drop(3), phone.visiblePhotosPage(thread, 2, Speaker.PERSONA, 10,
                 first.older).photos.map(::label))
+        }
+    }
+
+    private fun SQLiteDatabase.removeV5FixtureColumns() {
+        listOf("phone_group_photo", "phone_group_delivery", "phone_group_text", "phone_group_member", "phone_group")
+            .forEach { execSQL("DROP TABLE IF EXISTS $it") }
+        // Robolectric's legacy SQLite does not support ALTER TABLE ... DROP COLUMN.
+        // Rebuild the old table with constraints temporarily disabled and retain exact row IDs.
+        setForeignKeyConstraintsEnabled(false)
+        try {
+            val fields = "seq,world,campaign,persona,contact,id,chapter,speaker,body,stamp"
+            execSQL("CREATE TEMP TABLE legacy_phone_text AS SELECT $fields FROM phone_text")
+            execSQL("DROP TABLE phone_text")
+            execSQL("CREATE TABLE phone_text (seq INTEGER PRIMARY KEY AUTOINCREMENT,world TEXT NOT NULL," +
+                "campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,id TEXT NOT NULL," +
+                "chapter INTEGER NOT NULL CHECK(chapter>=1),speaker TEXT NOT NULL CHECK(speaker IN ('PERSONA','CONTACT'))," +
+                "body TEXT NOT NULL,stamp INTEGER NOT NULL,UNIQUE(world,campaign,persona,contact,id)," +
+                "FOREIGN KEY(world,campaign,persona,contact) REFERENCES phone_contact(world,campaign,persona,contact) ON DELETE CASCADE)")
+            execSQL("CREATE INDEX phone_timeline ON phone_text(world,campaign,persona,contact,chapter,seq)")
+            execSQL("INSERT INTO phone_text($fields) SELECT $fields FROM legacy_phone_text")
+            execSQL("DROP TABLE legacy_phone_text")
+        } finally {
+            setForeignKeyConstraintsEnabled(true)
         }
     }
 

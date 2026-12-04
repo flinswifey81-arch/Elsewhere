@@ -4,6 +4,9 @@ import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
@@ -27,7 +30,13 @@ import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlin.random.Random
 
 /**
@@ -38,6 +47,43 @@ import kotlin.random.Random
 @OptIn(markerClass = [UnstableApi::class])
 class PhoneLocalPlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
+    private val handler = Handler(Looper.getMainLooper())
+    private val sourceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val journal by lazy { PhoneMusicPlaybackJournal(this) }
+    private val musicStore by lazy { PhoneMusicStore(this) }
+    private val positionTick = object : Runnable {
+        override fun run() {
+            val player = session?.player ?: return
+            if (player.isPlaying) checkpoint(player)
+            handler.postDelayed(this, 5_000)
+        }
+    }
+
+    private fun checkpoint(player: Player) {
+        val now = player.currentMediaItem?.mediaId ?: return
+        val scope = now.substringBefore(':')
+        val prefix = "$scope:"
+        if (!musicStore.containsHashedScope(scope)) return
+        val items = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
+        if (items.isEmpty() || items.any { !it.startsWith(prefix) }) return
+        runCatching {
+            journal.writeHashed(scope, MusicPlaybackCheckpoint(items.map { it.removePrefix(prefix) },
+                now.removePrefix(prefix), player.currentPosition.coerceAtLeast(0),
+                player.shuffleModeEnabled, player.repeatMode))
+        }
+    }
+
+    private fun refreshSources(player: Player?) {
+        val previous = musicPlaybackSources
+        val next = player?.let { p ->
+            (0 until p.mediaItemCount).mapNotNullTo(hashSetOf()) { p.getMediaItemAt(it).localConfiguration?.uri }
+        }.orEmpty()
+        musicPlaybackSources = next
+        val released = (previous - next).flatMapTo(hashSetOf()) { listOfNotNull(it, localMusicTreeFor(it)) }
+        if (released.isNotEmpty()) sourceScope.launch {
+            cleanMusicGrants(applicationContext, PhoneMusicStore(applicationContext), released)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -47,6 +93,14 @@ class PhoneLocalPlaybackService : MediaSessionService() {
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .build()
+        player.addListener(object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                if (events.contains(Player.EVENT_TIMELINE_CHANGED)) refreshSources(player)
+                if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
+                        Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_POSITION_DISCONTINUITY,
+                        Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED, Player.EVENT_REPEAT_MODE_CHANGED)) checkpoint(player)
+            }
+        })
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, com.example.MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -66,25 +120,33 @@ class PhoneLocalPlaybackService : MediaSessionService() {
 
                 override fun onAddMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo,
                     mediaItems: List<MediaItem>): ListenableFuture<List<MediaItem>> {
-                    if (controller.packageName != packageName || mediaItems.size > PhoneMusicStore.MAX_TRACKS ||
-                        mediaItems.any { item ->
-                            val uri = item.localConfiguration?.uri
-                            uri == null || !hasLocalMusicGrant(this@PhoneLocalPlaybackService, uri)
-                        }) return Futures.immediateFailedFuture(SecurityException("Only selected local audio files may be played"))
+                    fun denied(): ListenableFuture<List<MediaItem>> =
+                        Futures.immediateFailedFuture(SecurityException("Only selected local audio files may be played"))
+                    if (controller.packageName != packageName || mediaItems.size > PhoneMusicStore.MAX_TRACKS) return denied()
+                    val grants = localMusicReadGrants(this@PhoneLocalPlaybackService)
+                    if (mediaItems.any { item ->
+                            item.localConfiguration?.uri?.let { hasLocalMusicGrant(it, grants) } != true
+                        }) return denied()
                     return Futures.immediateFuture(mediaItems)
                 }
             }).build()
+        handler.postDelayed(positionTick, 5_000)
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
         session.takeIf { controllerInfo.packageName == packageName || controllerInfo.isTrusted }
 
     override fun onDestroy() {
+        handler.removeCallbacks(positionTick)
         session?.let {
+            checkpoint(it.player)
             it.player.release()
             it.release()
         }
         session = null
+        // On a future removal the saved catalog is the authority, never a dead player lease.
+        musicPlaybackSources = emptySet()
+        sourceScope.cancel()
         super.onDestroy()
     }
 }
@@ -124,6 +186,26 @@ internal class LocalPlaybackHandle(private val context: Context) {
         private set
     var connectionError by mutableStateOf<String?>(null)
         private set
+    private val journal = PhoneMusicPlaybackJournal(context)
+
+    /** Rehydrate only an empty controller, paused; never replace another world's active queue. */
+    suspend fun recoverPaused(worldId: String) {
+        val c = controller?.takeIf { it.isConnected && it.mediaItemCount == 0 } ?: return
+        val recovery = withContext(Dispatchers.IO) {
+            val grants = localMusicReadGrants(context)
+            journal.read(worldId)?.recover(PhoneMusicStore(context).read(worldId)) {
+                readableLocalMusicSource(context, Uri.parse(it.uri), grants)
+            }
+        } ?: return
+        if (controller !== c || !c.isConnected || c.mediaItemCount != 0) return
+        runCatching {
+            c.pause()
+            c.setMediaItems(localMediaItems(worldId, recovery.tracks), recovery.index, recovery.positionMs)
+            c.shuffleModeEnabled = recovery.shuffle
+            c.repeatMode = recovery.repeatMode
+            c.prepare()
+        }
+    }
 
     fun attach(value: MediaController?) { controller = value; connectionError = null }
     fun fail() { controller = null; connectionError = "The local player could not connect. Reopen Music to retry." }
@@ -150,7 +232,8 @@ internal class LocalPlaybackHandle(private val context: Context) {
     fun playQueue(worldId: String, queue: List<LocalAudioTrack>, startId: String?, shuffle: Boolean): String? {
         val c = controller?.takeIf { it.isConnected } ?: return "Music is still connecting."
         if (queue.isEmpty()) return "Add audio files first."
-        val valid = queue.filter { hasLocalMusicGrant(context, android.net.Uri.parse(it.uri)) }
+        val grants = localMusicReadGrants(context)
+        val valid = queue.filter { hasLocalMusicGrant(Uri.parse(it.uri), grants) }
         if (valid.isEmpty()) return "These files are unavailable. Use Manage playlist to relink them."
         if (startId != null && valid.none { it.id == startId }) return "This file is unavailable. Use Manage playlist to relink it."
         val index = if (shuffle && startId == null) Random.nextInt(valid.size)
@@ -193,7 +276,7 @@ internal class LocalPlaybackHandle(private val context: Context) {
             else -> Player.REPEAT_MODE_OFF
         }
     }
-    fun stop(worldId: String) = inWorld(worldId) { it.stop(); it.clearMediaItems() }
+    fun stop(worldId: String) = inWorld(worldId) { it.stop(); it.clearMediaItems(); journal.clear(worldId) }
 }
 
 @Composable
@@ -232,6 +315,7 @@ internal fun rememberLocalPlaybackState(handle: LocalPlaybackHandle, worldId: St
         value = if (active) handle.snapshot(worldId) else LocalPlaybackState()
         if (!active || controller == null) return@produceState
         lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (worldId != null) handle.recoverPaused(worldId)
             val listener = object : Player.Listener {
                 override fun onEvents(player: Player, events: Player.Events) { value = handle.snapshot(worldId) }
             }

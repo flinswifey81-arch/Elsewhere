@@ -22,6 +22,13 @@ internal class PhoneStoryMediaCleanup(context: Context, private val personas: Pe
         }
         cleanup("conversation appearance") { PhoneContactMediaStore(app).removeStory(chatId) }
         cleanup("attachment drafts") { PhoneAttachmentDrafts(app).removeStory(chatId) }
+        cleanup("group drafts") { PhoneGroupDraftStore(app).removeStory(chatId) }
+        cleanup("group history") {
+            com.example.phonelab.systems.PhoneStore(app).use { if (it.existsOnDisk()) it.groups.deleteStory(chatId) }
+        }
+        cleanup("organizer") { PhoneOrganizerStore(app).deleteStory(chatId) }
+        cleanup("notifications") { PhoneNotificationState(app).deleteStory(chatId) }
+        cleanup("standalone music") { PhoneMusicStore(app).removeStandaloneStory(chatId) }
     }
 
     private suspend fun cleanup(kind: String, action: suspend () -> Unit) {

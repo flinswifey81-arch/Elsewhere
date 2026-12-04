@@ -52,8 +52,10 @@ class ProactivePhoneTest {
             override suspend fun getEndpoints(modelId: String) = emptyList<ProviderEndpoint>()
             override fun cachedContextLength(modelId: String) = 16_000
             override fun streamResponse(messages: List<RoleplayMessage>, options: GenerationOptions) =
-                flowOf(StreamEvent.Content("You home?\n[[NEXT_TEXT]]\nI'll put the kettle on."), StreamEvent.Done(null))
-                    .also { requests += messages }
+                flowOf(StreamEvent.Content(
+                    if (messages.last().content.startsWith("[APP DIRECTION]")) "Let me know when you're free."
+                    else "You home?\n[[NEXT_TEXT]]\nI'll put the kettle on."
+                ), StreamEvent.Done(null)).also { requests += messages }
         }
         val engine = PhoneReplyEngine(app.chatRepository, provider, phone)
         assertNull(phone.prepareInitiatedText(target, contact, automatic = false))
@@ -69,8 +71,13 @@ class ProactivePhoneTest {
             assertTrue(requests.single().last().content.contains("not a Persona message"))
             assertEquals(listOf("You home?", "I'll put the kettle on."), phone.messages(target, contact).map { it.text })
             assertTrue(phone.messages(target, contact).all { it.speaker == Speaker.CONTACT })
-            assertFalse(phone.canRegenerateText(target, contact, id))
-            assertFalse(phone.canRegenerateText(target, contact, "$id-2"))
+            assertTrue(phone.canRegenerateText(target, contact, id))
+            assertTrue(phone.canRegenerateText(target, contact, "$id-2"))
+            val replay = engine.inspectHistorical(target, contact, "$id-2", continuation = true)
+            assertTrue(replay.messages.first().content.contains("You home?"))
+            assertTrue(replay.messages.first().content.contains("I'll put the kettle on."))
+            assertTrue(replay.messages.last().content.contains("not a Persona message"))
+            assertEquals(1, requests.size) // Inspection alone never generates.
             val now = System.currentTimeMillis() + 2 * ProactivePhoneSettings.DAY_MS
             assertNull(phone.prepareInitiatedText(target, contact, automatic = true, now = now))
             val fresh = engine.inspectDraft(target, contact, "I’m here")
@@ -84,6 +91,19 @@ class ProactivePhoneTest {
             phone.configureProactive(target, contact, false)
             assertThrows(IllegalStateException::class.java) { runBlocking { engine.reply(future) } }
             assertEquals(2, requests.size)
+
+            // Explicit historical replay is independent of automatic check-in consent.
+            val beforeReplay = phone.messages(target, contact)
+            val inspected = engine.inspectHistorical(target, contact, "$id-2", continuation = true)
+            assertEquals("$id-2", engine.reply(phone.prepareRegeneration(target, contact, "$id-2", continuation = true)))
+            assertEquals(3, requests.size)
+            assertEquals(inspected.messages, requests.last())
+            assertTrue(requests.last().none { it.content.contains("I’m here") })
+            val afterReplay = phone.messages(target, contact)
+            assertEquals(beforeReplay.map { it.id }, afterReplay.map { it.id })
+            assertEquals(beforeReplay.filterNot { it.id == "$id-2" }, afterReplay.filterNot { it.id == "$id-2" })
+            assertEquals("I'll put the kettle on.\nLet me know when you're free.",
+                afterReplay.single { it.id == "$id-2" }.text)
         } finally { phone.configureProactive(target, contact, false) }
     }
 }

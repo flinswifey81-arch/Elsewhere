@@ -88,12 +88,15 @@ class WorldArchiveAdditiveRestorer(
                     "This World import would overwrite an existing Phone thread."
                 }
                 phone.media?.requireVacant(requireNotNull(phoneContext))
+                phone.extras?.requireVacant(requireNotNull(phoneContext))
                 buildList {
-                    if (phone.keys.isNotEmpty() || phone.media?.empty == false) add(
+                    if (phone.keys.isNotEmpty() || phone.media?.empty == false || phone.extras != null) add(
                         PreparedAsset(phoneMarker, File(stage, "phone-rows.json").apply {
                             writeText(JSONObject().put("rows", phone.rows)
                                 .put("gallery", JSONArray(phone.media?.owners.orEmpty().sorted()))
-                                .put("banks", JSONArray(phone.media?.characterIds.orEmpty().sorted())).toString())
+                                .put("banks", JSONArray(phone.media?.characterIds.orEmpty().sorted())).apply {
+                                    phone.extras?.let { put("extras", it.receipt()) }
+                                }.toString())
                         })
                     )
                     phone.pulse.forEach { (scope, json) ->
@@ -141,6 +144,7 @@ class WorldArchiveAdditiveRestorer(
                     PhoneStore(requireNotNull(phoneContext)).use { it.importWorldRows(phone.rows, phone.keys) }
                 }
                 phone?.media?.adopt(requireNotNull(phoneContext))
+                phone?.extras?.adopt(requireNotNull(phoneContext))
                 insertAll(targetState, prepared.map { it.relativePath }.toSet())
                 fault(TestCheckpoint.AFTER_RECORDS_INSERTED)
             }
@@ -223,6 +227,7 @@ class WorldArchiveAdditiveRestorer(
             val context = requireNotNull(phoneContext)
             PhoneStore(context).use { it.removeInterruptedWorldRows(keys) }
             if (receipt.has("rows")) WorldPhoneMediaArchive.removeInterrupted(context, receipt)
+            receipt.optJSONObject("extras")?.let { WorldPhoneExtrasArchive.removeInterrupted(context, it, expectedWorldId) }
         }
         targets.forEach { relative ->
             val file = safeDestination(relative)

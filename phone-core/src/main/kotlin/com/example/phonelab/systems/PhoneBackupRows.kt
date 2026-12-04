@@ -15,6 +15,7 @@ internal object PhoneBackupRows {
     private const val PHOTO_TABLE = "phone_photo"
     private const val GENERATION_TABLE = "phone_generation"
     private val photoAdditions = setOf("attachment", "position")
+    private val replayAdditions = setOf("replay_kind", "replay_source", "replay_previous")
     private val generationAdditions = setOf("current_images", "historical_images")
     private const val KEYS = "world campaign persona contact"
     private const val ORDER = "world,campaign,persona,contact"
@@ -23,14 +24,14 @@ internal object PhoneBackupRows {
         Table(name, ("$KEYS $columns").split(' '), order)
     private val tables = listOf(
         table("phone_contact", "role name"),
-        table("phone_text", "seq id chapter speaker body stamp", "seq"),
+        table("phone_text", "seq id chapter speaker body stamp replay_kind replay_source replay_previous", "seq"),
         table("phone_carry", "id dest body chapter", "rowid"),
         table("phone_source", "carry message position"),
         table(GENERATION_TABLE, "message requested resolved provider prompt completion total reasoning cached cost finish duration current_images historical_images"),
         table(PHOTO_TABLE, "message attachment position jpeg", "$ORDER,message,position")
     )
     private val intFields = setOf("seq", "chapter", "stamp", "position", "prompt", "completion", "total", "reasoning", "cached", "duration", "current_images", "historical_images")
-    private val optional = setOf("requested", "resolved", "provider", "prompt", "completion", "total", "reasoning", "cached", "cost", "finish", "duration", "current_images", "historical_images")
+    private val optional = setOf("requested", "resolved", "provider", "prompt", "completion", "total", "reasoning", "cached", "cost", "finish", "duration", "current_images", "historical_images") + replayAdditions
 
     fun empty() = JSONObject().apply { tables.forEach { put(it.name, JSONArray()) } }
 
@@ -92,6 +93,7 @@ internal object PhoneBackupRows {
                 val legacyFields = when (table.name) {
                     PHOTO_TABLE -> full - photoAdditions
                     GENERATION_TABLE -> full - generationAdditions
+                    "phone_text" -> full - replayAdditions
                     else -> full
                 }
                 require(fields == full || fields == legacyFields) { "Unknown Phone backup field." }
@@ -144,6 +146,7 @@ internal object PhoneBackupRows {
                                     boundedText(text, if (table.name == "phone_text") 4000 else 12000) else Unit
                                 "role" -> ContactRole.valueOf(text)
                                 "speaker" -> Speaker.valueOf(text)
+                                "replay_kind" -> require(text in setOf("REPLY", "INITIATED", "SECOND"))
                                 "dest" -> Destination.valueOf(text)
                                 "requested", "resolved", "provider", "finish" -> boundedText(text, 512)
                                 else -> stableId(text)
@@ -169,6 +172,26 @@ internal object PhoneBackupRows {
                 db.insertOrThrow(table.name, null, values)
             }
         }
+        require(!db.rawQuery(
+            """
+            SELECT 1 FROM phone_text t
+            LEFT JOIN phone_text src ON src.world=t.world AND src.campaign=t.campaign AND src.persona=t.persona
+              AND src.contact=t.contact AND src.id=t.replay_source
+            LEFT JOIN phone_text prev ON prev.world=t.world AND prev.campaign=t.campaign AND prev.persona=t.persona
+              AND prev.contact=t.contact AND prev.id=t.replay_previous
+            WHERE
+              (t.replay_kind IS NULL AND (t.replay_source IS NOT NULL OR t.replay_previous IS NOT NULL))
+              OR (t.replay_kind IS NOT NULL AND t.speaker<>'CONTACT')
+              OR (t.replay_kind='INITIATED' AND (t.replay_source IS NOT NULL OR t.replay_previous IS NOT NULL))
+              OR (t.replay_kind='REPLY' AND (src.id IS NULL OR src.speaker<>'PERSONA' OR src.chapter<>t.chapter
+                  OR src.seq>=t.seq OR t.replay_previous IS NOT NULL))
+              OR (t.replay_kind='SECOND' AND
+                  (prev.id IS NULL OR prev.speaker<>'CONTACT' OR prev.chapter<>t.chapter OR prev.seq>=t.seq
+                   OR prev.stamp<>t.stamp OR prev.replay_kind IS NULL OR prev.replay_kind='SECOND'
+                   OR prev.replay_source IS NOT t.replay_source))
+            LIMIT 1
+            """.trimIndent(), null
+        ).use { it.moveToFirst() }) { "Invalid private text replay provenance." }
         require(!db.rawQuery(
             "SELECT 1 FROM phone_photo GROUP BY world,campaign,persona,contact,message " +
                 "HAVING min(position)<>0 OR max(position)<>count(*)-1 LIMIT 1",

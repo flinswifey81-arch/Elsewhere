@@ -1,5 +1,11 @@
 package com.example.phone
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Base64
+import androidx.test.core.app.ApplicationProvider
+import java.io.ByteArrayOutputStream
+
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -73,5 +79,48 @@ class PhoneMusicPageTest {
         compose.onNodeWithContentDescription("Turn shuffle on").performClick()
         compose.onNodeWithContentDescription("Repeat off; change repeat mode").performClick()
         compose.runOnIdle { assertEquals(listOf("pause","next","shuffle","repeat"), actions) }
+    }
+
+    @Test fun openAndCloseDedicatedPlayerKeepsItsTransportConnected() {
+        val calls = mutableListOf<String>()
+        compose.setContent {
+            PersonaPhoneTheme(PhoneLook()) {
+                PhoneMusicPage(PhoneMusicConfig(), LocalPlaybackState(connected = true, activeHere = true,
+                    mediaId = "fixture:track", title = "Moonlit Instrumental", durationMs = 180000,
+                    playing = true, canSeek = true), onChange = {},
+                    onPlay = { _, _, _ -> error("Should not start a new queue") },
+                    controls = LocalPlaybackActions(toggle = { calls.add("pause") }))
+            }
+        }
+        compose.onNodeWithTag("phone_music_open_player").performClick()
+        compose.onNodeWithTag("phone_music_full_player").assertIsDisplayed()
+        compose.onNodeWithText("Now Playing").assertIsDisplayed()
+        compose.onAllNodesWithContentDescription("Pause playback").filter(
+            hasAnyAncestor(hasTestTag("phone_music_full_player"))).onFirst().performClick()
+        compose.onNodeWithContentDescription("Back to Music").performClick()
+        compose.onNodeWithTag("phone_music_full_player").assertDoesNotExist()
+        compose.onNodeWithTag("phone_music_open_player").assertIsDisplayed()
+        compose.runOnIdle { assertEquals(listOf("pause"), calls) }
+    }
+
+    @Test fun customCoverRemainsAnIndependentPortableCopyAndCanBeReset() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = PhoneMusicStore(context)
+        val art = Bitmap.createBitmap(24, 24, Bitmap.Config.ARGB_8888)
+        val bytes = ByteArrayOutputStream()
+        assertTrue(art.compress(Bitmap.CompressFormat.JPEG, 75, bytes))
+        art.recycle()
+        val cover = Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP)
+        val config = PhoneMusicConfig().createPlaylist("Cover Stories")
+        val list = config.playlists.single().id
+        val withCover = config.setPlaylistCover(list, cover)
+        store.replaceOwnedWorld("cover-source", withCover)
+        val transferred = store.validatePortableWorld(checkNotNull(store.portableWorldSnapshot("cover-source")))
+        assertEquals(cover, transferred.playlists.single().coverJpeg)
+        store.adoptPortableWorld("cover-target", transferred)
+        store.replaceOwnedWorld("cover-target", transferred.setPlaylistCover(list, null))
+        assertNull(store.read("cover-target").playlists.single().coverJpeg)
+        assertEquals(cover, store.read("cover-source").playlists.single().coverJpeg)
+        assertThrows(IllegalArgumentException::class.java) { config.setPlaylistCover(list, "not-a-jpeg") }
     }
 }

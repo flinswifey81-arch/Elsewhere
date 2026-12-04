@@ -1,7 +1,18 @@
 package com.example.phone
 
 import android.content.Context
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.content.Intent
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.os.ParcelFileDescriptor
+import java.io.File
+import org.robolectric.shadows.ShadowContentResolver
 import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.media3.common.Player
+import org.json.JSONObject
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
@@ -98,5 +109,154 @@ class PhoneMusicTest {
         assertEquals(3, restoredOriginal.tracks.size)
         assertNotEquals(a.id, restoredOriginal.tracks.last().id)
         assertEquals(a.uri, restoredOriginal.queue("mix").last().uri)
+    }
+
+    @Test fun portableWorldMusicRetainsOrderedPlaylistMetadataWithoutAudioAccess() = runBlocking<Unit> {
+        val original = "music-archive-source"
+        val copied = "music-archive-copy"
+        val a = song("A")
+        val b = song("B")
+        val start = PhoneMusicConfig().createPlaylist("Archive mix")
+        val list = start.playlists.single().id
+        val music = start.importTracks(list, listOf(a, b)).move(list, b.id, -1).copy(visible = false)
+        val store = PhoneMusicStore(context)
+        store.write(original, music)
+        val encoded = checkNotNull(store.portableWorldSnapshot(original))
+        assertFalse(encoded.toString().contains("content:"))
+        assertThrows(IllegalArgumentException::class.java) {
+            val bad = JSONObject(encoded.toString())
+            bad.getJSONArray("tracks").getJSONObject(0).put("uri", a.uri)
+            store.validatePortableWorld(bad)
+        }
+        val decoded = store.validatePortableWorld(encoded)
+        store.adoptPortableWorld(copied, decoded)
+        assertEquals(listOf(b.id, a.id), PhoneMusicStore(context).read(copied).queue(list).map { it.id })
+        assertEquals(listOf("", ""), store.read(copied).tracks.map { it.uri })
+        assertEquals(music, store.read(original))
+        assertThrows(IllegalArgumentException::class.java) { store.adoptPortableWorld(copied, decoded) }
+        store.replaceOwnedWorld(copied, null)
+        assertNull(store.readOwnedWorld(copied))
+    }
+
+    @Test fun treeSourcesRequireExactEncodedTreeAndDocumentPath() {
+        val tree = DocumentsContract.buildTreeDocumentUri("fixture.docs", "primary:Music")
+        val child = DocumentsContract.buildDocumentUriUsingTree(tree, "primary:Music/live/concert.flac")
+        assertEquals(tree, localMusicTreeFor(child))
+        assertFalse(hasLocalMusicGrant(context, child))
+        assertNull(localMusicTreeFor(tree))
+        assertNull(localMusicTreeFor(child.buildUpon().appendPath("children").build()))
+        assertNull(localMusicTreeFor(child.buildUpon().appendQueryParameter("q", "1").build()))
+        assertNull(localMusicTreeFor(Uri.parse("https://fixture.docs/tree/x/document/y")))
+    }
+
+    @Test fun journalRestoresScopedOrderedQueueAndPositionWithoutRestoringUnlinkedAudio() {
+        val world = "resume-music"
+        val a = song("A")
+        val b = song("B")
+        val c = song("C")
+        val checkpoint = MusicPlaybackCheckpoint(listOf(c.id, a.id, b.id), a.id, 89000L,
+            shuffle = true, repeatMode = Player.REPEAT_MODE_ONE)
+        PhoneMusicPlaybackJournal(context).writeHashed(phoneMusicHash(world), checkpoint)
+        val reopened = PhoneMusicPlaybackJournal(context)
+        assertNull(reopened.read("other"))
+        val restored = checkNotNull(reopened.read(world))
+        val recovery = checkNotNull(restored.recover(PhoneMusicConfig(tracks = listOf(a,b,c))) { true })
+        assertEquals(listOf(c,a,b), recovery.tracks)
+        assertEquals(1, recovery.index)
+        assertEquals(89000L, recovery.positionMs)
+        assertTrue(recovery.shuffle)
+        assertEquals(Player.REPEAT_MODE_ONE, recovery.repeatMode)
+        val missing = checkNotNull(restored.recover(PhoneMusicConfig(tracks = listOf(a,b,c))) { it.id != a.id })
+        assertEquals(listOf(c,b), missing.tracks)
+        assertEquals(1, missing.index)
+        assertEquals(0L, missing.positionMs)
+        assertNull(restored.recover(PhoneMusicConfig(tracks = listOf(a,b,c))) { false })
+        reopened.clear(world)
+        assertNull(reopened.read(world))
+    }
+
+    @Test fun folderImportUsesOneReadGrantAndReleasesOnlyAfterTheLastMusicReference() = runBlocking<Unit> {
+        val authority = "selected.music.docs"
+        val tree = DocumentsContract.buildTreeDocumentUri(authority, "Music")
+        val unrelated = DocumentsContract.buildTreeDocumentUri(authority, "Unrelated")
+        val audio = File.createTempFile("fixture-song", ".wav", context.cacheDir)
+        val original = byteArrayOf(1, 2, 3, 4)
+        audio.writeBytes(original)
+        val visited = mutableListOf<String>()
+        val provider = object : ContentProvider() {
+            override fun onCreate() = true
+            override fun getType(uri: Uri): String? = "audio/wav"
+            override fun insert(uri: Uri, values: ContentValues?): Uri? = error("No writes")
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = error("No writes")
+            override fun update(uri: Uri, values: ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = error("No writes")
+            override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor? {
+                check(mode == "r" && localMusicTreeFor(uri) == tree)
+                return if (DocumentsContract.getDocumentId(uri) == "blocked") null
+                    else ParcelFileDescriptor.open(audio, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+            override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
+                selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
+                check(DocumentsContract.getTreeDocumentId(uri) == "Music")
+                val directory = DocumentsContract.getDocumentId(uri)
+                visited += directory
+                return MatrixCursor(checkNotNull(projection)).apply {
+                    when (directory) {
+                        "Music" -> {
+                            addRow(arrayOf("song", "Opening.wav", "audio/wav"))
+                            addRow(arrayOf("Album", "Album", DocumentsContract.Document.MIME_TYPE_DIR))
+                            addRow(arrayOf("skip", "notes.txt", "text/plain"))
+                        }
+                        "Album" -> {
+                            addRow(arrayOf("finale", "Finale.wav", "audio/wav"))
+                            addRow(arrayOf("blocked", "Missing.wav", "audio/wav"))
+                        }
+                        else -> error("Traversal escaped selected directory")
+                    }
+                }
+            }
+        }
+        ShadowContentResolver.registerProviderInternal(authority, provider)
+        context.contentResolver.takePersistableUriPermission(unrelated, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val result = importPhoneMusicFolder(context, tree)
+        assertEquals(listOf("Music", "Album"), visited)
+        assertEquals(listOf("Opening", "Finale"), result.tracks.map { it.title })
+        assertEquals(1, result.skipped)
+        val source = Uri.parse(result.tracks.single { it.title == "Opening" }.uri)
+        assertTrue(hasLocalMusicGrant(context, source))
+        assertEquals(listOf(tree, unrelated).toSet(),
+            context.contentResolver.persistedUriPermissions.map { it.uri }.toSet())
+        val store = PhoneMusicStore(context)
+        val first = "folder-reference-1"
+        val second = "folder-reference-2"
+        store.write(first, PhoneMusicConfig(tracks = result.tracks))
+        store.write(second, PhoneMusicConfig(tracks = listOf(result.tracks.first())))
+        store.write(first, PhoneMusicConfig())
+        assertTrue(hasLocalMusicGrant(context, source))
+        store.write(second, PhoneMusicConfig())
+        assertFalse(hasLocalMusicGrant(context, source))
+        assertEquals(listOf(unrelated), context.contentResolver.persistedUriPermissions.map { it.uri })
+        assertArrayEquals(original, audio.readBytes())
+        audio.delete()
+    }
+
+    @Test fun standaloneStoryDeletionLeavesWorldAndOtherStoryLibrariesAlone() = runBlocking<Unit> {
+        val story = "remove-standalone"
+        val removed = "story-only:" + phoneMusicHash(story)
+        val other = "story-only:" + phoneMusicHash("keep-standalone")
+        val world = "keep-world-library"
+        val config = PhoneMusicConfig(tracks = listOf(song("Test Track")))
+        val store = PhoneMusicStore(context)
+        store.write(removed, config)
+        store.write(other, config)
+        store.write(world, config)
+        val track = config.tracks.single().id
+        val history = PhoneMusicPlaybackJournal(context)
+        history.writeHashed(phoneMusicHash(removed), MusicPlaybackCheckpoint(listOf(track), track, 50,
+            shuffle = false, repeatMode = Player.REPEAT_MODE_OFF))
+        store.removeStandaloneStory(story)
+        assertNull(store.readOwnedWorld(removed))
+        assertNull(history.read(removed))
+        assertEquals(config, store.read(other))
+        assertEquals(config, store.read(world))
     }
 }

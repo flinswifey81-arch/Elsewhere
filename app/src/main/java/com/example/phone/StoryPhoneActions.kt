@@ -45,7 +45,7 @@ class StoryPhoneActions(
     )
     data class Inbox(
         val worldId: String, val campaignId: String, val chapterId: String, val contacts: List<Contact>,
-        val campaignLinked: Boolean, val pulseCampaignLinked: Boolean
+        val campaignLinked: Boolean, val pulseCampaignLinked: Boolean, val groupEligibleIds: Set<String> = emptySet()
     )
     data class SceneContext(val participantMemory: List<String>, val playthroughLore: List<String>)
     data class PendingText internal constructor(
@@ -89,8 +89,242 @@ class StoryPhoneActions(
                 phone.visiblePosition(state.thread(contact.id), state.textChapter(contact.id), it.id)
             })
         }.sortedWith(compareByDescending<Contact> { it.latest?.timestamp ?: Long.MIN_VALUE }.thenBy { it.name.lowercase() })
-        Inbox(state.scope.worldId, state.scope.campaignId, state.chapterId, contacts, state.campaignLinked, pulseShared)
+        Inbox(state.scope.worldId, state.scope.campaignId, state.chapterId, contacts, state.campaignLinked, pulseShared, state.currentActors)
     }
+
+    internal data class GroupSummary(
+        val group: PhoneGroup, val members: List<GroupParticipant>, val latest: GroupMessage?, val unread: Int
+    )
+
+    internal data class PendingGroupReply(
+        val target: Target, val snapshot: GroupReplySnapshot, val input: PhoneTextInput,
+        val revision: AppDataRevision, val wackBoundary: Long?
+    )
+
+    // Each group belongs to a Story (not to its Campaign). This key stays valid for old saved texts
+    // after a Wack, while the generation lease checks whether a Wack happened in flight.
+    private fun Resolved.groupCutoff() = GroupProvenance(ordinal, "story")
+    private suspend fun groupWriteCutoff(target: Target, state: Resolved): GroupProvenance {
+        val boundary = database.chatDao().getChatById(target.chatId)?.contextResetOrderIndex
+        val selected = database.messageDao().getPhoneSelectedTurns(target.chatId, boundary, 1).firstOrNull()
+        return state.groupCutoff().copy(storyAnchorId = selected?.messageId)
+    }
+
+    private fun Target.groupKey(id: String) = PhoneGroupKey(GroupScope(chatId, personaId), id)
+
+    internal suspend fun groups(target: Target): List<GroupSummary> = local {
+        val cutoff = resolve(target).groupCutoff()
+        phone.groups.list(GroupScope(target.chatId, target.personaId), cutoff).map { group ->
+            GroupSummary(group, phone.groups.participants(group.key, cutoff),
+                phone.groups.historyPage(group.key, cutoff, 1).messages.lastOrNull(),
+                phone.groups.unreadCount(group.key, cutoff))
+        }
+    }
+
+    internal suspend fun saveGroup(target: Target, id: String?, name: String, memberIds: Set<String>): String = local {
+        require(name.trim().length in 1..120) { "Name this group before saving." }
+        val state = resolve(target)
+        val cutoff = groupWriteCutoff(target, state)
+        val key = target.groupKey(id ?:  java.util.UUID.randomUUID().toString())
+        val existing = if (id != null) phone.groups.participants(key, cutoff).associateBy { it.id } else emptyMap()
+        val participants = memberIds.map { memberId ->
+            state.available.firstOrNull { it.id == memberId && memberId in state.currentActors }
+                ?.let { GroupParticipant(it.id, it.role, it.name.take(120)) }
+                ?: requireNotNull(existing[memberId]) { "This contact isn't part of the current Story." }
+        }
+        val now = System.currentTimeMillis()
+        if (id == null) phone.groups.create(key.scope, key.groupId, name, participants, cutoff, now)
+        else {
+            phone.groups.setParticipants(key, cutoff, participants, now)
+            phone.groups.rename(key, cutoff, name, now)
+        }
+        key.groupId
+    }
+
+    internal suspend fun groupPage(target: Target, id: String, before: PhoneGroupStore.HistoryCursor? = null) = local {
+        phone.groups.historyPage(target.groupKey(id), resolve(target).groupCutoff(), TEXT_PAGE_SIZE, before)
+    }
+
+    internal suspend fun readGroup(target: Target, id: String) = local {
+        phone.groups.acknowledgeRead(target.groupKey(id), resolve(target).groupCutoff())
+    }
+
+    internal suspend fun groupMessage(target: Target, id: String, messageId: String) = local {
+        phone.groups.message(target.groupKey(id), resolve(target).groupCutoff(), messageId)
+    }
+
+    internal suspend fun groupPhotos(target: Target, id: String, messageId: String) = local {
+        phone.groups.photos(target.groupKey(id), resolve(target).groupCutoff(), messageId)
+    }
+
+    internal suspend fun shareEarlierGroupText(target: Target, groupId: String, messageId: String, memberId: String) = local {
+        val state = resolve(target)
+        require(memberId in state.currentActors) { "This participant isn't active in the Story." }
+        phone.groups.shareEarlierMessage(target.groupKey(groupId), state.groupCutoff(), messageId, memberId,
+            System.currentTimeMillis())
+    }
+
+    internal suspend fun groupDetails(target: Target, id: String, messageId: String) = local {
+        phone.groups.generationDetails(target.groupKey(id), resolve(target).groupCutoff(), messageId)
+    }
+
+    internal suspend fun editGroupText(target: Target, id: String, messageId: String, text: String) = local {
+        val key = target.groupKey(id)
+        val cutoff = resolve(target).groupCutoff()
+        val expected = requireNotNull(phone.groups.message(key, cutoff, messageId)) { "This text is unavailable." }
+        phone.groups.editMessage(key, cutoff, expected, text.trim())
+    }
+
+    internal suspend fun deleteGroupText(target: Target, id: String, messageId: String) = local {
+        val key = target.groupKey(id)
+        val cutoff = resolve(target).groupCutoff()
+        val expected = requireNotNull(phone.groups.message(key, cutoff, messageId)) { "This text is unavailable." }
+        phone.groups.deleteMessage(key, cutoff, expected)
+    }
+
+    internal suspend fun saveGroupText(target: Target, groupId: String, text: String, photos: List<ByteArray>): String = local {
+        val id = java.util.UUID.randomUUID().toString()
+        val cutoff = groupWriteCutoff(target, resolve(target))
+        val persona = requireNotNull(database.personaDao().getPersonaById(target.personaId)).personaName
+        phone.groups.savePersona(target.groupKey(groupId), cutoff, id, persona.take(120).ifBlank { "Persona" },
+            text.trim(), System.currentTimeMillis(), photos)
+        id
+    }
+
+    internal suspend fun prepareGroupReply(
+        target: Target, groupId: String, speakerId: String?, messageId: String, continuation: Boolean = false,
+        useLiveStoryContext: Boolean = false
+    ): PendingGroupReply = local {
+        val key = target.groupKey(groupId)
+        val state = resolve(target)
+        val cutoff = groupWriteCutoff(target, state)
+        val row = requireNotNull(phone.groups.message(key, cutoff, messageId)) { "This text is unavailable." }
+        val replay = row.takeIf { it.message.speaker == Speaker.CONTACT }
+        val speaker = replay?.senderId ?: requireNotNull(speakerId) { "Choose one group participant to reply." }
+        if (replay == null) require(speaker in state.currentActors) { "That participant isn't active in this Story." }
+        val source = if (replay == null) messageId else requireNotNull(replay.sourceId) { "This reply has no safe replay context." }
+        val snapshot = phone.groups.prepareReply(key, cutoff, speaker, source, replay?.message?.id, continuation,
+            retry = replay == null && !useLiveStoryContext)
+        val boundary = database.chatDao().getChatById(target.chatId)?.contextResetOrderIndex
+        val historical = replay != null || !useLiveStoryContext
+        val context = assembleTextContext(target, speaker, snapshot.source.message.text, historical)
+            .copy(bankEntries = emptyList())
+        val sourcePhotos = phone.groups.photos(key, cutoff, source).map { it.jpeg }
+        val priorPhotos = snapshot.eligible.asReversed().asSequence()
+            .filter { it.message.id != source && it.message.speaker == Speaker.PERSONA && it.message.hasPhoto }
+            .take(PhoneStore.MAX_ATTACHMENTS)
+            .associate { it.message.id to phone.groups.photos(key, cutoff, it.message.id).map { photo -> photo.jpeg } }
+        PendingGroupReply(target, snapshot, PhoneTextInput(snapshot.request, context, continuation,
+            doubleText = replay == null, outgoingAttachments = sourcePhotos, historicalAttachments = priorPhotos),
+            dataCoordinator.captureRevision(), boundary)
+    }
+
+    internal suspend fun previewGroupText(
+        target: Target, groupId: String, speakerId: String?, draft: String, photos: List<ByteArray>
+    ): PhoneTextInput = local {
+        val speaker = requireNotNull(speakerId) { "Choose one group participant to inspect." }
+        val state = resolve(target)
+        require(speaker in state.currentActors) { "This participant is no longer active in the Story." }
+        val key = target.groupKey(groupId)
+        val cutoff = state.groupCutoff()
+        val name = requireNotNull(database.personaDao().getPersonaById(target.personaId)).personaName.take(120).ifBlank { "Persona" }
+        val snapshot = phone.groups.previewReply(key, cutoff, speaker, java.util.UUID.randomUUID().toString(), name,
+            draft.trim().ifBlank { if (photos.isEmpty()) "[Draft text preview]" else PhonePhotoContract.PHOTO_ONLY }, photos.size)
+        val eligible = snapshot.eligible.asReversed().asSequence().filter {
+            it.message.id != snapshot.source.message.id && it.message.speaker == Speaker.PERSONA && it.message.hasPhoto
+        }.take(PhoneStore.MAX_ATTACHMENTS).associate { row ->
+            row.message.id to phone.groups.photos(key, cutoff, row.message.id).map { it.jpeg }
+        }
+        PhoneTextInput(snapshot.request, assembleTextContext(target, speaker, draft, historical = false)
+            .copy(bankEntries = emptyList()), outgoingAttachments = photos, historicalAttachments = eligible)
+    }
+
+    internal suspend fun saveReviewedGroupNote(target: Target, groupId: String, id: String, reviewed: String) = local {
+        val state = resolve(target)
+        requireNotNull(phone.groups.message(target.groupKey(groupId), state.groupCutoff(), id)) {
+            "The original group text is no longer available."
+        }
+        // Explicit Storyteller-only memory. Membership is not a grant of private Story knowledge.
+        com.example.domain.repository.StoryMemoryRepository(database, dataCoordinator).saveManual(target.chatId, reviewed)
+    }
+
+    internal suspend fun groupNotifications(target: Target): List<PhoneActivityNotice> = local {
+        val cutoff = resolve(target).groupCutoff()
+        phone.groups.list(GroupScope(target.chatId, target.personaId), cutoff).flatMap { group ->
+            phone.groups.historyPage(group.key, cutoff, 40).messages.filter { it.message.speaker == Speaker.CONTACT }.map { row ->
+                val link = PhoneActivityLink(PhoneActivityKind.GROUP_TEXT, group.key.groupId, row.message.id)
+                PhoneActivityNotice(phoneNoticeId(link), row.message.timestamp, group.name,
+                    "${row.senderName}: ${row.message.text}".take(240), link)
+            }
+        }.sortedByDescending { it.time }.take(240)
+    }
+
+    internal suspend fun validateGroupSend(pending: PendingGroupReply) = local(pending.revision) {
+        val state = resolve(pending.target)
+        require(database.chatDao().getChatById(pending.target.chatId)?.contextResetOrderIndex == pending.wackBoundary) {
+            "Story continuity changed before the group reply. No request was sent."
+        }
+        if (pending.snapshot.original == null) require(pending.snapshot.speaker.id in state.currentActors) {
+            "The selected speaker is no longer active in this Story."
+        }
+        phone.groups.requireCurrentReply(pending.snapshot)
+    }
+
+    internal suspend fun storeGroupReply(
+        pending: PendingGroupReply, replyId: String, body: PhonePhotoContract.Reply, details: PhoneGenerationDetails
+    ) = local(pending.revision) {
+        val state = resolve(pending.target)
+        require(database.chatDao().getChatById(pending.target.chatId)?.contextResetOrderIndex == pending.wackBoundary) {
+            "Story continuity changed before the group reply arrived."
+        }
+        if (pending.snapshot.original == null) require(pending.snapshot.speaker.id in state.currentActors) {
+            "The selected participant left the Story before replying."
+        }
+        phone.groups.commitReply(pending.snapshot, replyId, body.text, System.currentTimeMillis(), details,
+            body.secondText, body.secondText?.let { "$replyId-2" })
+    }
+
+    internal suspend fun saveReviewedPhoneNote(target: Target, text: String) = local {
+        resolve(target)
+        com.example.domain.repository.StoryMemoryRepository(database, dataCoordinator).saveManual(target.chatId, text)
+    }
+
+    internal suspend fun privateNotifications(target: Target): List<PhoneActivityNotice> = local {
+        val state = resolve(target)
+        if (!phone.existsOnDisk()) return@local emptyList()
+        state.available.flatMap { contact ->
+            phone.history(state.thread(contact.id), state.textChapter(contact.id), 40)
+                .filter { it.speaker == Speaker.CONTACT }
+                .map { message ->
+                    val link = PhoneActivityLink(PhoneActivityKind.TEXT, contact.id, message.id)
+                    val preview = if (message.hasPhoto && message.text == PhonePhotoContract.PHOTO_ONLY)
+                        "Photo" else message.text.take(240)
+                    PhoneActivityNotice(phoneNoticeId(link), message.timestamp, contact.name, preview, link)
+                }
+        }.sortedByDescending { it.time }.take(240)
+    }
+
+    internal suspend fun pulseNotifications(target: Target): List<PhoneActivityNotice> =
+        feed(target).flatMap { pack -> pack.channels.flatMap { channel ->
+            val platform = pack.id + "\u0000" + channel.id
+            channel.posts.flatMap { post ->
+                buildList {
+                    if (post.personaAuthor != target.personaId) post.savedAtMs?.let { time ->
+                        val link = PhoneActivityLink(PhoneActivityKind.PULSE, platform, post.id)
+                        add(PhoneActivityNotice(phoneNoticeId(link), time, channel.name,
+                            post.text.ifBlank { "New photo post" }.take(240), link))
+                    }
+                    post.replies.filter { it.personaAuthor != target.personaId }.forEach { reply ->
+                        reply.savedAtMs?.let { time ->
+                            val link = PhoneActivityLink(PhoneActivityKind.PULSE, platform, reply.id)
+                            add(PhoneActivityNotice(phoneNoticeId(link), time, channel.name, reply.text.take(240), link))
+                        }
+                    }
+                }
+            }
+        } }.sortedByDescending { it.time }.take(120)
+
+    internal suspend fun deleteSavedGroups(storyId: String) = local { phone.groups.deleteStory(storyId) }
 
     suspend fun messagePosition(target: Target, contactId: String, messageId: String): PhoneStore.MessagePosition? = local {
         val state = resolve(target)
@@ -126,7 +360,9 @@ class StoryPhoneActions(
 
     internal suspend fun messagePhoto(target: Target, contactId: String, messageId: String, attachmentId: String): ByteArray? = local {
         val state = resolve(target)
-        phone.readPhoto(state.thread(contactId), state.textChapter(contactId), messageId, attachmentId)
+        if (contactId.startsWith("group:")) phone.groups.photo(target.groupKey(contactId.substringAfter(':')),
+            state.groupCutoff(), messageId, attachmentId)
+        else phone.readPhoto(state.thread(contactId), state.textChapter(contactId), messageId, attachmentId)
     }
 
     internal data class GalleryAttachment(
@@ -135,7 +371,8 @@ class StoryPhoneActions(
     )
     internal class GalleryAttachmentCursor internal constructor(
         internal val target: Target, internal val chapterId: String, internal val speaker: Speaker,
-        internal val cursors: Map<String, PhoneStore.PhotoCursor>, internal val exhausted: Set<String>
+        internal val cursors: Map<String, PhoneStore.PhotoCursor>, internal val exhausted: Set<String>,
+        internal val groupCursors: Map<String, PhoneGroupStore.PhotoCursor> = emptyMap()
     )
     internal data class GalleryAttachmentPage(val attachments: List<GalleryAttachment>, val older: GalleryAttachmentCursor?)
 
@@ -148,27 +385,48 @@ class StoryPhoneActions(
         val speaker = if (received) Speaker.CONTACT else Speaker.PERSONA
         require(before == null || (before.target == target && before.chapterId == state.chapterId && before.speaker == speaker))
         if (!phone.existsOnDisk()) return@local GalleryAttachmentPage(emptyList(), null)
-        data class Candidate(val contact: Contact, val photo: PhoneStore.VisiblePhoto)
+        data class Candidate(
+            val attachment: GalleryAttachment, val sequence: Long, val position: Int,
+            val privateCursor: PhoneStore.PhotoCursor? = null, val groupCursor: PhoneGroupStore.PhotoCursor? = null
+        )
         val cursors = before?.cursors.orEmpty().toMutableMap()
+        val groupCursors = before?.groupCursors.orEmpty().toMutableMap()
         val exhausted = before?.exhausted.orEmpty().toMutableSet()
         val pages = state.available.filterNot { it.id in exhausted }.associateWith {
             phone.visiblePhotosPage(state.thread(it.id), state.textChapter(it.id), speaker, pageSize, cursors[it.id])
         }
-        val selected = pages.flatMap { (contact, page) -> page.photos.map { Candidate(contact, it) } }
-            .sortedWith(compareByDescending<Candidate> { it.photo.timestamp }.thenByDescending { it.photo.sequence }
-                .thenBy { it.photo.position }.thenBy { it.contact.id })
-            .take(pageSize)
-        val consumed = selected.groupBy { it.contact.id }
+        val cutoff = state.groupCutoff()
+        val groups = phone.groups.list(GroupScope(target.chatId, target.personaId), cutoff)
+        val groupPages = groups.filterNot { "group:${it.key.groupId}" in exhausted }.associateWith {
+            phone.groups.photosPage(it.key, cutoff, speaker, pageSize, groupCursors[it.key.groupId], includeBytes = false)
+        }
+        val pooled = pages.flatMap { (contact, page) -> page.photos.map { photo ->
+            Candidate(GalleryAttachment(contact.id, contact.name, photo.messageId, speaker, photo.timestamp,
+                photo.attachmentId), photo.sequence, photo.position, privateCursor = photo.cursorAfter)
+        } } + groupPages.flatMap { (group, page) -> page.photos.map { photo ->
+            val message = photo.message.message
+            Candidate(GalleryAttachment("group:${group.key.groupId}", group.name, message.id, speaker,
+                message.timestamp, photo.attachment.id), photo.message.sequence,
+                -photo.attachment.position, groupCursor = photo.cursorAfter)
+        } }
+        val selected = pooled.sortedWith(compareByDescending<Candidate> { it.attachment.timestamp }
+            .thenByDescending { it.sequence }.thenBy { it.position }.thenBy { it.attachment.contactId }).take(pageSize)
+        val consumed = selected.groupBy { it.attachment.contactId }
         for ((contact, page) in pages) {
             val taken = consumed[contact.id].orEmpty()
-            taken.lastOrNull()?.let { cursors[contact.id] = it.photo.cursorAfter }
+            taken.lastOrNull()?.privateCursor?.let { cursors[contact.id] = it }
             if (taken.size == page.photos.size && page.older == null) exhausted += contact.id
         }
-        val older = GalleryAttachmentCursor(target, state.chapterId, speaker, cursors, exhausted)
-            .takeIf { state.available.any { contact -> contact.id !in exhausted } }
-        GalleryAttachmentPage(selected.map { (contact, photo) ->
-            GalleryAttachment(contact.id, contact.name, photo.messageId, speaker, photo.timestamp, photo.attachmentId)
-        }, older)
+        for ((group, page) in groupPages) {
+            val id = group.key.groupId
+            val taken = consumed["group:$id"].orEmpty()
+            taken.lastOrNull()?.groupCursor?.let { groupCursors[id] = it }
+            if (taken.size == page.photos.size && page.older == null) exhausted += "group:$id"
+        }
+        val older = GalleryAttachmentCursor(target, state.chapterId, speaker, cursors, exhausted, groupCursors)
+            .takeIf { state.available.any { contact -> contact.id !in exhausted } ||
+                groups.any { "group:${it.key.groupId}" !in exhausted } }
+        GalleryAttachmentPage(selected.map { it.attachment }, older)
     }
 
     internal suspend fun galleryAttachments(target: Target): List<GalleryAttachment> =
@@ -251,12 +509,13 @@ class StoryPhoneActions(
         val thread = state.thread(contactId)
         val regeneration = phone.prepareRegeneration(thread, state.textChapter(contactId), replyId, continuation)
         val source = regeneration.originalPersonaText
-        PendingText(target, contactId, source.id, source.timestamp, regeneration.request, state.chapterId,
+        PendingText(target, contactId, source?.id ?: regeneration.previousReply.id,
+            source?.timestamp ?: regeneration.previousReply.timestamp, regeneration.request, state.chapterId,
             thread, dataCoordinator.captureRevision(), regeneration,
-            assembleTextContext(target, contactId, source.text, historical = true),
-            outgoingAttachments = phone.readPhotos(thread, state.textChapter(contactId), source.id).map { it.jpeg },
+            assembleTextContext(target, contactId, source?.text.orEmpty(), historical = true),
+            outgoingAttachments = source?.let { phone.readPhotos(thread, state.textChapter(contactId), it.id).map { photo -> photo.jpeg } }.orEmpty(),
             contactName = state.available.first { it.id == contactId }.name,
-            historicalAttachments = priorTextPhotos(thread, state.textChapter(contactId), regeneration.request, source.id))
+            historicalAttachments = priorTextPhotos(thread, state.textChapter(contactId), regeneration.request, source?.id))
     }
 
     internal suspend fun configureProactive(target: Target, contactId: String, enabled: Boolean) = local {
@@ -531,6 +790,25 @@ class StoryPhoneActions(
         preview.store.apply(preview.content,useStarter)
     }
 
+    suspend fun reviseReviewedPack(preview: FeedPreview, feedId: String, expectedDefinition: String) = local(preview.revision) {
+        val scope = pulseScope(resolve(preview.target))
+        require(scope.worldId == preview.content.worldId && scope.campaignId == preview.content.campaignId) {
+            "The chapter changed after review. Open Feed Packs again."
+        }
+        preview.store.revise(preview.content, feedId, expectedDefinition)
+    }
+
+    suspend fun editPulsePlatform(target: Target, feedId: String, platformId: String,
+                                  branding: PulseImportStore.Branding, expected: PulseImportStore.Branding) = local {
+        val scope = pulseScope(resolve(target))
+        storeFor(scope).editPlatform(scope.worldId, scope.campaignId, feedId, platformId, branding, expected)
+    }
+
+    suspend fun readPulsePhotos(target: Target, feedId: String, platformId: String, postId: String): List<ByteArray> = local {
+        val scope = pulseScope(resolve(target))
+        storeFor(scope).readPublicPhotos(scope.worldId, scope.campaignId, feedId, platformId, postId)
+    }
+
     suspend fun exportFeedPack(target: Target, feedId: String): String = local {
         val scope = pulseScope(resolve(target))
         storeFor(scope).exportDefinition(scope.worldId, scope.campaignId, feedId)
@@ -549,13 +827,13 @@ class StoryPhoneActions(
         internal val revision: AppDataRevision
     )
 
-    suspend fun preparePulse(target: Target, starter: String, platform: String, events: List<String>): PendingPulse = local {
+    suspend fun preparePulse(target: Target, starter: String, platform: String, events: List<String>, maxPosts: Int = 4): PendingPulse = local {
         val state = resolve(target)
         val scope = pulseScope(state)
         val world = scope.worldId
         val campaign = scope.campaignId
         PendingPulse(target, world, campaign, state.chapterId, starter, platform,
-            PulseRefreshPlanner(storeFor(scope)).prepareManualRefresh(world, campaign, starter, platform, events),
+            PulseRefreshPlanner(storeFor(scope)).prepareManualRefresh(world, campaign, starter, platform, events, maxPosts),
             dataCoordinator.captureRevision())
     }
 
@@ -564,20 +842,31 @@ class StoryPhoneActions(
         val scope = pulseScope(state)
         require(scope.worldId == pending.world && scope.campaignId == pending.campaign &&
             state.chapterId == pending.chapter) { "The playthrough changed. Open the feed and start a new preview." }
-        storeFor(scope).publishReviewedBatch(pending.world, pending.campaign, pending.starter, pending.platform,
+        val store = storeFor(scope)
+        val current = PulseRefreshPlanner(store).prepareManualRefresh(
+            pending.world, pending.campaign, pending.starter, pending.platform,
+            pending.request.events.map { it.id }, pending.request.maxPosts
+        )
+        require(current.events == pending.request.events && current.platformName == pending.request.platformName &&
+            current.accounts.containsAll(pending.request.accounts)) {
+            "The public events or account definitions changed after preview. Review a fresh request."
+        }
+        store.publishReviewedBatch(pending.world, pending.campaign, pending.starter, pending.platform,
             pending.request.events.map { it.id }.toSet(), pending.request.maxPosts, posts, details)
     }
 
     data class PulseGeneration(val accountId: String, val eventId: String)
     data class FeedReply(val byline: String, val kind: String, val text: String, val id: String,
-        val generation: PulseGeneration? = null, val details: Map<String, String> = emptyMap())
+        val generation: PulseGeneration? = null, val details: Map<String, String> = emptyMap(),
+        val savedAtMs: Long? = null, val personaAuthor: String? = null)
     data class FeedPost(
         val id: String, val byline: String, val kind: String, val text: String, val replies: List<FeedReply>,
         val liked: Boolean = false, val likes: Int = 0, val sharedEvent: Boolean = false,
         val generation: PulseGeneration? = null, val details: Map<String, String> = emptyMap(),
-        val accountId: String? = null
+        val accountId: String? = null, val photoCount: Int = 0,
+        val savedAtMs: Long? = null, val personaAuthor: String? = null,
     )
-    data class FeedAccount(val id: String, val byline: String, val following: Boolean)
+    data class FeedAccount(val id: String, val byline: String, val following: Boolean, val publicBio: String? = null)
     data class FeedChannel(
         val id: String, val name: String, val posts: List<FeedPost>,
         val publicEvents: List<PulseRefreshPlanner.PublicEvent> = emptyList(),
@@ -586,6 +875,7 @@ class StoryPhoneActions(
         val accounts: List<FeedAccount> = emptyList(),
         val icon: String? = null,
         val accentColor: Long? = null,
+        val branding: PulseImportStore.Branding = PulseImportStore.Branding(name, style, icon, null),
     )
     data class FeedPack(
         val id: String, val name: String, val channels: List<FeedChannel>,
@@ -601,14 +891,17 @@ class StoryPhoneActions(
         store.apply(store.preview(customFeedExample.toByteArray(), scope.worldId, scope.campaignId)).templateId
     }
 
-    suspend fun postAsPersona(target: Target, pack: String, channel: String, text: String, sharePublicEvent: Boolean) = local {
+    suspend fun postAsPersona(target: Target, pack: String, channel: String, text: String, sharePublicEvent: Boolean,
+                              publicPhotos: List<ByteArray> = emptyList(),
+                              expectedRevision: AppDataRevision = dataCoordinator.captureRevision()) = local(expectedRevision) {
         val state = resolve(target)
         val scope = pulseScope(state)
         storeFor(scope).publishAsPersona(scope.worldId, scope.campaignId, pack, channel,
-            target.personaId, personaPublicName(target), text, sharePublicEvent)
+            target.personaId, personaPublicName(target), text, sharePublicEvent, publicPhotos)
     }
 
-    suspend fun replyAsPersona(target: Target, pack: String, channel: String, post: String, text: String) = local {
+    suspend fun replyAsPersona(target: Target, pack: String, channel: String, post: String, text: String,
+                               expectedRevision: AppDataRevision = dataCoordinator.captureRevision()) = local(expectedRevision) {
         val state = resolve(target)
         val scope = pulseScope(state)
         storeFor(scope).replyAsPersona(scope.worldId, scope.campaignId, pack, channel, post,
@@ -661,6 +954,7 @@ class StoryPhoneActions(
         val rumor = selectedKind == "rumor"
         val byline = reply?.byline ?: post.byline
         val text = reply?.text ?: post.text
+        require(text.isNotBlank()) { "Add a public caption before saving this post to Story." }
         val note = if (rumor) "Unverified public rumor by $byline on World Pulse (do not treat as established fact): $text"
             else "Public World Pulse ${if (reply == null) "post" else "reply"} by $byline: $text"
         com.example.domain.repository.StoryMemoryRepository(database, dataCoordinator).savePublicPulse(
@@ -696,12 +990,13 @@ class StoryPhoneActions(
                 val participation = store.participation(scope.worldId, scope.campaignId, id, platformId)
                 val generatedHere = store.publishedPosts(scope.worldId, scope.campaignId, id, platformId)
                     .asReversed().filter { accounts[it.accountId]?.getString("platformId") == platformId }
+                    .sortedByDescending { it.savedAtMs ?: Long.MIN_VALUE }
                 val personaIds = participation.posts.map { it.id }.toSet()
                 fun withEngagement(post: FeedPost): FeedPost? {
                     val revision = participation.revisions[post.id]
                     if (revision?.deleted == true) return null
                     val likes = participation.likes[post.id].orEmpty()
-                    val replies = participation.replies[post.id].orEmpty().map { FeedReply(it.name, "persona", it.text, it.id) }
+                    val replies = participation.replies[post.id].orEmpty().map { FeedReply(it.name, "persona", it.text, it.id, savedAtMs = it.savedAtMs, personaAuthor = it.personaId) }
                     return post.copy(text = revision?.text ?: post.text,
                         kind = if (post.kind == "rumor" || revision?.details?.get("_rumor") == "true") "rumor" else post.kind,
                         details = (revision?.details?.takeIf { it.isNotEmpty() } ?: post.details) - "_rumor",
@@ -716,13 +1011,15 @@ class StoryPhoneActions(
                 val personaPosts = participation.posts.asReversed().mapNotNull { post ->
                     val reactions = generatedHere.filter { it.eventId == post.id }.map {
                         FeedReply(byline(accounts.getValue(it.accountId)), it.kind, it.text, it.id,
-                            PulseGeneration(it.accountId, it.eventId), it.details)
+                            PulseGeneration(it.accountId, it.eventId), it.details, savedAtMs = it.savedAtMs)
                     }
-                    withEngagement(FeedPost(post.id, post.name, "persona", post.text, reactions, sharedEvent = post.sharedEvent))
+                    withEngagement(FeedPost(post.id, post.name, "persona", post.text, reactions, sharedEvent = post.sharedEvent,
+                        photoCount = post.photoCount, savedAtMs = post.savedAtMs, personaAuthor = post.personaId))
                 }
                 val generated = generatedHere.filterNot { it.eventId in personaIds }.mapNotNull { post ->
                     withEngagement(FeedPost(post.id, byline(accounts.getValue(post.accountId)), post.kind, post.text, emptyList(),
-                        generation = PulseGeneration(post.accountId, post.eventId), details = post.details, accountId = post.accountId))
+                        generation = PulseGeneration(post.accountId, post.eventId), details = post.details, accountId = post.accountId,
+                        savedAtMs = post.savedAtMs))
                 }
                 val starterPosts = posts.mapNotNull { post ->
                     val owner = accounts[post.getString("accountId")]?.takeIf { it.getString("platformId") == platformId }
@@ -738,13 +1035,16 @@ class StoryPhoneActions(
                 val following = participation.follows[target.personaId].orEmpty()
                 val platformAccounts = accounts.values.filter { it.getString("platformId") == platformId }.map {
                     val accountId = it.getString("id")
-                    FeedAccount(accountId, byline(it), accountId in following)
+                    FeedAccount(accountId, byline(it), accountId in following, it.optString("publicBio").ifBlank { null })
                 }
-                FeedChannel(platformId, platform.getString("name"), personaPosts + generated + starterPosts,
+                val chronological = (personaPosts + generated).sortedByDescending { it.savedAtMs ?: Long.MIN_VALUE }
+                FeedChannel(platformId, platform.getString("name"), chronological + starterPosts,
                     events + shared, platformAccounts.isNotEmpty(), platform.getString("style"), platformAccounts,
                     icon = platform.optString("icon").ifBlank { null },
                     accentColor = platform.optString("accentColor").removePrefix("#").toLongOrNull(16)
-                        ?.takeIf { it in 0..0xFFFFFF }?.let { 0xFF000000 or it })
+                        ?.takeIf { it in 0..0xFFFFFF }?.let { 0xFF000000 or it },
+                    branding = PulseImportStore.Branding(platform.getString("name"), platform.getString("style"),
+                        platform.optString("icon").ifBlank { null }, platform.optString("accentColor").ifBlank { null }))
             }
             FeedPack(id, config.getString("name"), channels, events)
         }

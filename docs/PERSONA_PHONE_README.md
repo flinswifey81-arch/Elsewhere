@@ -97,7 +97,7 @@ See [Persona Phone immersion implementation](PERSONA_PHONE_IMMERSION.md), Phase 
 - Nicknames and pins are presentation preferences scoped by exact Story ID, Persona ID and stable contact ID. A saved nickname never alters a canonical name, portrayal, thread identity or model prompt.
 - Real unread-conversation badge counts eligible conversations, not individual messages. Read watermark uses database chapter/sequence position instead of device time. Opening a thread marks loaded current history read; a visible active thread advances the watermark as replies load.
 - Contact details, Select texts, Check-ins and Context Inspector live in the conversation options menu rather than the immersive conversation itself.
-- Custom contact portraits, individual conversation wallpapers, group chats and more refined read-state import/archive behavior remain follow-ups. Group texting needs an explicit multi-participant knowledge/context contract; do not reuse an omniscient group prompt.
+- Contact portraits and conversation wallpapers are private, independent copies. Groups have their own stable owner, appearance, history, drafts and unread state. A membership change does not replay older messages; explicitly share one earlier message with a selected member if appropriate. Each request uses one participant’s eligible knowledge, never an omniscient group prompt.
 
 ### Texting portrayal
 
@@ -273,7 +273,7 @@ Recommended ordering (not a claim that these are implemented):
 3. Finish recipient/public context gaps (particularly Pulse account voice and scope) and correct import mapping/replacement errors.
 4. Complete intentional portable data coverage and restore tests for Gallery, Photo Banks, Music references/playlists, contact presentation/read-state, and Pulse. Keep billable permissions local.
 5. Add custom contact portraits and per-thread wallpapers; enhance music and photo management without rewriting their existing engines.
-6. Develop fictional lock screen, notification center and Story banners from real persisted events, then Notes and Calendar. Group texting needs separately designed participant identity/knowledge.
+6. The separate lock screen, notification center, Story banners, private Notes and fictional Calendar are part of the Phone completion phase. See the development progress log for exact automated evidence and remaining physical checks.
 7. Expand configurable Pulse branding, layouts and media formats; build out world-specific platform authoring and import.
 
 The working phone, Music, Contacts, Texting, Photo Bank, Gallery and Pulse foundations must not be discarded and rewritten simply because they are moving into a unified build.
@@ -306,3 +306,13 @@ Keep this README linked when the Phone Lab work is integrated, and update its ch
 - [Repository development rules](../AGENTS.md)
 
 This document consolidates the December 2 conversation and the audited repository contracts. Decisions labeled planned are not release promises. Where there is a mismatch, inspect the actual code, preserve the owner's intended behavior, and record the discrepancy explicitly.
+
+
+### Persona Phone completion phase
+
+- **Messages:** Select the Persona, open Messages or Contacts, and choose **New group** using eligible actors in this Story. Choose one reply speaker for a send or send without generation. Opening the group, inspecting context, browsing history, or sharing a saved older message within the fictional group does not call a provider. Group-to-Story is only a text copy you explicitly review.
+- **Notifications:** The optional Phone lock screen is not an Android lock. Swipe or use the accessible unlock button. Choose an independent wallpaper and a preview privacy level in Phone Settings. The center lists recent eligible saved activity with read, dismiss, clear, and open controls. Story banners are opt-in.
+- **Notes and Calendar:** Notes are private. Calendar uses fictional time set in Calendar when the Story does not provide it. It never reads the device calendar or treats the lock-screen clock as Story time. A local reminder depends on the explicitly known fictional time.
+- **Pulse:** A platform can retain its identity, accounts, posts, and public history through supported branding and Feed Pack revisions. Attach photos only by deliberately publishing them. Generation, endpoint and budget controls stay separate from Story, using the same protected connection.
+- **Music:** Playback remains local. Add supported folders through Android’s file picker, edit playlist covers, and relink missing originals. Portable metadata deliberately excludes audio, storage permission grants and device playback checkpoints.
+- **Portability:** Full encrypted Phone v5 supports groups, organizer and notification state, without exporting paid check-in consent. Additive World Phone v3 supports selected conversation appearance and portable World Music while older archives remain readable. See [backup coverage](ELSEWHERE_BACKUP_COVERAGE.md) and [development progress](PERSONA_PHONE_DEVELOPMENT_PROGRESS.md) for limits and verification status.

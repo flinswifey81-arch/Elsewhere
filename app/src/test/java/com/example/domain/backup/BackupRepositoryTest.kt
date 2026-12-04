@@ -1324,6 +1324,10 @@ class BackupRepositoryTest {
         val model = com.example.phone.PulseModelSettings(context)
         val contacts = com.example.phone.PhoneContactPreferencesStore(context)
         val checkIns = com.example.phone.ProactivePhoneSettings(context)
+        val organizer = com.example.phone.PhoneOrganizerStore(context)
+        val organizerScope = com.example.phone.PhoneOrganizerScope(CHAT_ID, PERSONA_ID)
+        val notifications = com.example.phone.PhoneNotificationState(context)
+        val savedOptions = com.example.phone.PhoneNotificationOptions(lockOnOpen = true)
         val fixtureJpeg = File.createTempFile("phone-test-wallpaper", ".jpg", context.cacheDir)
         try {
             Bitmap.createBitmap(12, 10, Bitmap.Config.ARGB_8888).also { bitmap ->
@@ -1337,11 +1341,20 @@ class BackupRepositoryTest {
                 mode = com.example.phone.PhoneMode.LIGHT, accent = 0xFFAA5500, pulseEnabled = false
             ))
             model.saveModel("test/pulse")
+            organizer.saveNote(organizerScope, com.example.phone.PhonePersonaNote(title = "Private notebook", body = "Only owner."))
+            organizer.saveEvent(organizerScope, com.example.phone.PhoneCalendarEvent(title = "Anniversary",
+                date = java.time.LocalDate.of(1925, 11, 16)))
+            notifications.options(target, savedOptions)
             val pack = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Backup Feed","platforms":[{"id":"board","name":"The Board","style":"forum"}],"accounts":[{"id":"member","platformId":"board","handle":"member","displayName":"Member","role":"Reporter"}],"starterState":{"publicEvents":[],"posts":[{"id":"news","accountId":"member","kind":"ambient","text":"Archive story bulletin."}]}}"""
+            val npc = com.example.data.model.NpcDossierEntity(npcId = "backup-group-npc", chatId = CHAT_ID, displayName = "Teri")
+            source.database.npcDao().insertDossier(npc)
+            var groupId = ""
             val archivedContact = com.example.phone.StoryPhoneActions(source.database, context).use { phone ->
                 val pending = phone.prepareText(target, contact, "fixture-out", "Secret fixture phone text.", 100)
                 phone.storeContactReply(pending, "fixture-in", "Synthetic reply.", 101,
                     com.example.phonelab.systems.PhoneGenerationDetails(requestedModel = "test/story", promptTokens = 16))
+                groupId = phone.saveGroup(target, null, "Backup circle", setOf(contact, "npc:${npc.npcId}"))
+                phone.saveGroupText(target, groupId, "Only the circle.", emptyList())
                 phone.addTextToStory(target, contact, "fixture-in", "An explicitly reviewed memory.")
                 val approvedPack = phone.importReviewedPack(phone.previewFeedPack(target, pack.toByteArray()), true)
                 val feedId = checkNotNull(approvedPack.starterId)
@@ -1373,6 +1386,9 @@ class BackupRepositoryTest {
             val oldLook = store.read(PERSONA_ID).copy(photoRevision = null, mode = com.example.phone.PhoneMode.DARK)
             store.save(PERSONA_ID, oldLook)
             model.saveModel("test/prior-pulse")
+            notifications.options(target, com.example.phone.PhoneNotificationOptions())
+            val previousNotes = organizer.read(organizerScope).notes
+            organizer.deleteNote(organizerScope, previousNotes.single().id)
             val priorContact = contacts.update(target, contact) {
                 it.copy(alias = "Prior nickname", pinned = false, readThrough = null)
             }
@@ -1386,6 +1402,8 @@ class BackupRepositoryTest {
                 assertEquals(oldLook, store.read(PERSONA_ID))
                 assertEquals("test/prior-pulse", model.getModel())
                 assertEquals(priorContact, contacts.read(target, contact))
+                assertFalse(notifications.options(target).lockOnOpen)
+                assertTrue(organizer.read(organizerScope).notes.isEmpty())
                 assertTrue(checkIns.enabled().isEmpty())
 
                 val stale = phone.retryText(target, contact, "before-restore")
@@ -1396,6 +1414,10 @@ class BackupRepositoryTest {
                 com.example.phone.StoryPhoneActions(fresh.database, context).use { restored ->
                     assertEquals(listOf("Secret fixture phone text.", "Synthetic reply."), restored.messages(target, contact).map { it.text })
                     assertEquals(listOf("An explicitly reviewed memory."), restored.sceneContext(target, contact).participantMemory)
+                    assertEquals("Only the circle.", restored.groupPage(target, groupId).messages.single().message.text)
+                    assertEquals("Private notebook", organizer.read(organizerScope).notes.single().title)
+                    assertEquals("Anniversary", organizer.read(organizerScope).events.single().title)
+                    assertEquals(savedOptions, notifications.options(target))
                     assertEquals(16, restored.textGenerationDetails(target, contact, "fixture-in")?.promptTokens)
                     val restoredChannel = restored.feed(target).single().channels.single()
                     val bulletin = restoredChannel.posts.single()
@@ -1597,6 +1619,10 @@ class BackupRepositoryTest {
                 remove("contactPreferences")
                 remove("media")
                 remove("contactMedia")
+                remove("groups")
+                remove("organizer")
+                remove("notifications")
+                remove("pulseControls")
             }
             source.file.writeText(legacy.toString())
             val state = source.manifest.copy(byteSize = source.file.length(), sha256 = BackupArchiveIO.sha256(source.file))

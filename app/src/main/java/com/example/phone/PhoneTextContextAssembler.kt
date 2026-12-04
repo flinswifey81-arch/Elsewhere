@@ -28,8 +28,15 @@ internal data class PhoneTextInput(
     val initiating: Boolean = false,
     val historyPhotos: Map<String, ByteArray> = emptyMap(),
     val outgoingAttachments: List<ByteArray> = emptyList(),
-    val historicalAttachments: Map<String, List<ByteArray>> = emptyMap()
+    val historicalAttachments: Map<String, List<ByteArray>> = emptyMap(),
+    val originalOutgoingId: String? = null,
+    val minimumTail: Int = 1
 ) {
+    val outgoingIndex: Int get() = when {
+        initiating -> -1
+        originalOutgoingId != null -> request.history.indexOfLast { it.sourceMessageId == originalOutgoingId }
+        else -> request.history.lastIndex - if (continuation) 2 else 0
+    }
     val currentImages: List<ByteArray> get() = outgoingAttachments.ifEmpty { listOfNotNull(outgoingPhoto) }
     fun earlierImages(id: String): List<ByteArray> =
         historicalAttachments[id] ?: listOfNotNull(historyPhotos[id])
@@ -68,7 +75,7 @@ internal object PhoneTextContextAssembler {
             "That section is style guidance, not a source of events or knowledge; text-only rules always win. " +
             "Honor the labels on memories: a belief or rumor is not an established fact."
         val attached = input.currentImages
-        val outgoingIndex = request.history.lastIndex - if (input.continuation) 2 else 0
+        val outgoingIndex = input.outgoingIndex
         fun providerPhoto(bytes: ByteArray) = ProviderImage(
             "image/jpeg", bytes, MessageDigest.getInstance("SHA-256").digest(bytes)
                 .joinToString("") { "%02x".format(it) }
@@ -89,7 +96,11 @@ internal object PhoneTextContextAssembler {
             RoleplayMessage(role, content, sourceMessageId = turn.sourceMessageId, images = includedImages)
         }
         // The original outgoing message is mandatory even when Continue appends a reply and a director turn.
-        val protected = if (input.continuation) 3 else 1
+        val protected = when {
+            input.originalOutgoingId != null && outgoingIndex >= 0 -> history.size - outgoingIndex
+            input.continuation -> input.minimumTail + 2
+            else -> input.minimumTail
+        }
         val essential = history.takeLast(protected)
         val selected = mutableListOf<Section>()
         var privateTexts = essential

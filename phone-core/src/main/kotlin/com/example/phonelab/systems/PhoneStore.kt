@@ -9,8 +9,10 @@ import java.util.UUID
 
 /** Private Lab store. No access to the production database or model provider. */
 class PhoneStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, 4) {
+    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, 5) {
     private val databaseFile = context.applicationContext.getDatabasePath(DATABASE_NAME)
+
+    val groups = PhoneGroupStore(this)
 
     fun existsOnDisk(): Boolean = databaseFile.isFile
 
@@ -18,26 +20,33 @@ class PhoneStore(context: Context) :
 
     data class Regeneration internal constructor(
         val previousReply: PhoneMessage,
-        val originalPersonaText: PhoneMessage,
+        val originalPersonaText: PhoneMessage?,
         val request: PhoneTextRequest,
-        val continuation: Boolean
+        val continuation: Boolean,
+        val initiated: Boolean,
+        val appDirected: Boolean,
+        val precedingBubble: PhoneMessage?
     )
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
     override fun onCreate(db: SQLiteDatabase) { SCHEMA.forEach { db.execSQL(it) } }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        require(oldVersion in 1..3 && newVersion == 4) { "No Phone Lab migration from $oldVersion to $newVersion" }
-        if (oldVersion == 1) db.execSQL(SCHEMA_DETAILS)
-        else {
-            db.execSQL("ALTER TABLE phone_generation ADD COLUMN current_images INTEGER CHECK(current_images BETWEEN 0 AND 4)")
-            db.execSQL("ALTER TABLE phone_generation ADD COLUMN historical_images INTEGER CHECK(historical_images BETWEEN 0 AND 4)")
+        require(oldVersion in 1..4 && newVersion == 5) { "No Phone Lab migration from $oldVersion to $newVersion" }
+        if (oldVersion < 4) {
+            if (oldVersion == 1) db.execSQL(SCHEMA_DETAILS)
+            else {
+                db.execSQL("ALTER TABLE phone_generation ADD COLUMN current_images INTEGER CHECK(current_images BETWEEN 0 AND 4)")
+                db.execSQL("ALTER TABLE phone_generation ADD COLUMN historical_images INTEGER CHECK(historical_images BETWEEN 0 AND 4)")
+            }
+            if (oldVersion == 3) db.execSQL("ALTER TABLE phone_photo RENAME TO phone_photo_v3")
+            db.execSQL(SCHEMA_PHOTOS)
+            if (oldVersion == 3) {
+                db.execSQL("INSERT INTO phone_photo(world,campaign,persona,contact,message,attachment,position,jpeg) " +
+                    "SELECT world,campaign,persona,contact,message,'legacy-photo',0,jpeg FROM phone_photo_v3")
+                db.execSQL("DROP TABLE phone_photo_v3")
+            }
         }
-        if (oldVersion == 3) db.execSQL("ALTER TABLE phone_photo RENAME TO phone_photo_v3")
-        db.execSQL(SCHEMA_PHOTOS)
-        if (oldVersion == 3) {
-            db.execSQL("INSERT INTO phone_photo(world,campaign,persona,contact,message,attachment,position,jpeg) " +
-                "SELECT world,campaign,persona,contact,message,'legacy-photo',0,jpeg FROM phone_photo_v3")
-            db.execSQL("DROP TABLE phone_photo_v3")
-        }
+        REPLAY_MIGRATIONS.forEach(db::execSQL)
+        PhoneGroupStore.SCHEMA.forEach(db::execSQL)
     }
 
     fun registerContact(key: ThreadKey, role: ContactRole, name: String) {
@@ -95,20 +104,26 @@ class PhoneStore(context: Context) :
         writableDatabase.inTransaction {
             val existing = find(key, replyId)
             if (existing != null) {
-                val paired = adjacentMessage(key, row, before = false)?.takeIf { sameGeneration(row, it) }
+                val paired = adjacentMessage(key, row, before = false)?.takeIf { next ->
+                    sameGeneration(row, next) && when (val reference = replayProvenance(key, next.id)) {
+                        null -> next.id == "${row.id}-2"
+                        else -> reference.first == ReplayKind.SECOND && reference.third == row.id
+                    }
+                }
                 val source = adjacentMessage(key, row, before = true)
                 require(source != null && source.id == stableId(sourceId) && source.speaker == Speaker.PERSONA &&
                     existing == row && samePhotos(key, row.id, listOfNotNull(bytes)) && paired == second &&
                     (second == null || samePhotos(key, second.id, emptyList()))) { "Reply ID already used" }
             } else {
                 val current = history(key, ordinal, 1).singleOrNull()
-                require(current != null && current.id == stableId(sourceId) && current.speaker == Speaker.PERSONA) {
+                require(current != null && current.id == stableId(sourceId) && current.speaker == Speaker.PERSONA &&
+                    current.chapter == row.chapter) {
                     "This reply belongs to an older outgoing text."
                 }
                 require(expectedRequest == null || prepareReply(key, ordinal, sourceId) == expectedRequest) {
                     "This thread changed before the reply arrived. Retry the current text."
                 }
-                insertContactGeneration(key, row, second, details, bytes)
+                insertContactGeneration(key, row, second, details, bytes, stableId(sourceId))
             }
         }
     }
@@ -131,7 +146,7 @@ class PhoneStore(context: Context) :
                 (expectedLatest == null || expectedLatest.chapter <= row.chapter)) {
                 "This thread changed before the contact text arrived."
             }
-            insertContactGeneration(key, row, second, details, null)
+            insertContactGeneration(key, row, second, details, null, null)
         }
     }
 
@@ -148,17 +163,31 @@ class PhoneStore(context: Context) :
 
     private fun SQLiteDatabase.insertContactGeneration(
         key: ThreadKey, first: PhoneMessage, second: PhoneMessage?,
-        details: PhoneGenerationDetails?, photo: ByteArray?,
+        details: PhoneGenerationDetails?, photo: ByteArray?, sourceId: String?,
     ) {
         require(find(key, first.id) == null && (second == null || find(key, second.id) == null)) {
             "Reply ID already used"
         }
         insertMessage(key, first, listOfNotNull(photo))
+        recordReplay(key, first.id, if (sourceId == null) ReplayKind.INITIATED else ReplayKind.REPLY, sourceId, null)
         if (details != null) putDetails(key, first.id, details)
         if (second != null) {
             insertMessage(key, second, emptyList())
+            recordReplay(key, second.id, ReplayKind.SECOND, sourceId, first.id)
             if (details != null) putDetails(key, second.id, details)
         }
+    }
+
+    private enum class ReplayKind { REPLY, INITIATED, SECOND }
+
+    private fun SQLiteDatabase.recordReplay(
+        key: ThreadKey, message: String, kind: ReplayKind, sourceId: String?, previous: String?
+    ) {
+        check(update("phone_text", ContentValues().apply {
+            put("replay_kind", kind.name)
+            put("replay_source", sourceId)
+            put("replay_previous", previous)
+        }, "$THREAD AND id=?", key.args(message)) == 1)
     }
 
     private fun append(
@@ -272,7 +301,7 @@ class PhoneStore(context: Context) :
         key: ThreadKey, cutoff: Int, replyId: String, continuation: Boolean = false
     ): Regeneration = readableDatabase.inTransaction { regeneration(key, cutoff, replyId, continuation) }
 
-    /** Whether this visible Contact bubble has a safe, independently replayable Persona source. */
+    /** Whether this historical bubble has a safe, independently replayable source or initiation. */
     fun canRegenerate(key: ThreadKey, cutoff: Int, replyId: String): Boolean {
         if (!existsOnDisk()) return false
         return readableDatabase.inTransaction { replayableExchange(key, cutoff, replyId) != null }
@@ -306,11 +335,17 @@ class PhoneStore(context: Context) :
         check(changed == 1) { "This text no longer exists." }
     }
 
+    private data class ReplayExchange(
+        val reply: PhoneMessage,
+        val source: PhoneMessage?,
+        val previous: PhoneMessage? = null,
+    )
+
     private fun SQLiteDatabase.regeneration(
         key: ThreadKey, cutoff: Int, replyId: String, continuation: Boolean
     ): Regeneration {
-        val (reply, source) = requireNotNull(replayableExchange(key, cutoff, replyId)) {
-            "Only a single-bubble contact reply with its original Persona text can be regenerated or continued."
+        val (reply, source, previous) = requireNotNull(replayableExchange(key, cutoff, replyId)) {
+            "This reply's original exchange can't be established. Its historical context cannot be safely replayed."
         }
         require(!continuation || reply.text.length < 3999) {
             "This reply is already at the text limit. Edit it before continuing."
@@ -323,27 +358,70 @@ class PhoneStore(context: Context) :
             { message() }
         ).asReversed()
         val name = queryList("SELECT name FROM phone_contact WHERE $THREAD", key.args()) { getString(0) }.single()
-        val request = PhoneTextRequest.compile(name, source.id, prefix)
-        val continuationRequest = if (!continuation) request else request.copy(history = request.history +
-            PhoneTextRequest.Turn(PhoneTextRequest.Role.ASSISTANT, reply.text,
-                sourceMessageId = reply.id, hasPhoto = reply.hasPhoto, attachmentCount = reply.attachmentCount) +
-            PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
-                "[APP DIRECTION] Continue your last text. Only write the new words, without repeating it."))
-        return Regeneration(reply, source, continuationRequest, continuation)
+        val initiated = source == null
+        val appDirected = initiated || previous != null
+        val request = if (!appDirected) PhoneTextRequest.compile(name, requireNotNull(source).id, prefix)
+            else PhoneTextRequest(
+                "Write only one bubble in this exact private text thread, as the selected contact. " +
+                    "No actions, narration, Persona dialogue, or knowledge of other private conversations. " +
+                    "Do not invent a new Persona message. Contact display name: ${boundedText(name, 120)}",
+                prefix.map(::replayTurn)
+            )
+        val ending = when {
+            continuation -> listOf(replayTurn(reply), PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
+                "[APP DIRECTION] Continue the selected contact bubble with only the new words. This is not a Persona message."))
+            previous != null -> listOf(PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
+                "[APP DIRECTION] Write the separate second bubble after the first. Do not repeat it or assume a new Persona message."))
+            initiated -> listOf(PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
+                "[APP DIRECTION] Start the contact's original check-in. This is not a Persona message."))
+            else -> emptyList()
+        }
+        return Regeneration(reply, source, request.copy(history = request.history + ending),
+            continuation, initiated, appDirected, previous)
     }
 
-    private fun SQLiteDatabase.replayableExchange(
-        key: ThreadKey, cutoff: Int, replyId: String
-    ): Pair<PhoneMessage, PhoneMessage>? {
+    private fun replayTurn(row: PhoneMessage) = PhoneTextRequest.Turn(
+        if (row.speaker == Speaker.PERSONA) PhoneTextRequest.Role.USER else PhoneTextRequest.Role.ASSISTANT,
+        row.text, row.id, row.hasPhoto, row.attachmentCount
+    )
+
+    private fun SQLiteDatabase.replayableExchange(key: ThreadKey, cutoff: Int, replyId: String): ReplayExchange? {
         val reply = find(key, stableId(replyId)) ?: return null
         if (reply.speaker != Speaker.CONTACT || reply.chapter > chapter(cutoff) || reply.text.isBlank()) return null
-        // Adjacency includes tombstones, so deleting a bubble never reassigns the second bubble
-        // to the Persona or makes an earlier reply independently replayable.
-        val source = adjacentMessage(key, reply, before = true)
-            ?.takeIf { it.speaker == Speaker.PERSONA && it.text.isNotBlank() } ?: return null
-        if (adjacentMessage(key, reply, before = false)?.let { sameGeneration(reply, it) } == true) return null
-        return reply to source
+        val before = adjacentMessage(key, reply, before = true)
+        val after = adjacentMessage(key, reply, before = false)
+        val saved = replayProvenance(key, reply.id)
+        fun source(id: String?) = before?.takeIf { it.id == id && it.speaker == Speaker.PERSONA && it.text.isNotBlank() }
+        if (saved != null) return when (saved.first) {
+            ReplayKind.REPLY -> source(saved.second)?.let { ReplayExchange(reply, it) }
+            ReplayKind.INITIATED -> ReplayExchange(reply, null)
+            ReplayKind.SECOND -> {
+                val previous = before?.takeIf { it.id == saved.third && sameGeneration(it, reply) && it.text.isNotBlank() }
+                    ?: return null
+                val parent = replayableExchange(key, cutoff, previous.id) ?: return null
+                if (parent.previous != null || parent.source?.id != saved.second) null
+                else ReplayExchange(reply, parent.source, previous)
+            }
+        }
+        // The shipped app used a deterministic suffix for its second bubble. Legacy rows
+        // without verifiable provenance fail closed rather than borrowing another exchange.
+        if (before != null && sameGeneration(before, reply)) {
+            if (reply.id != "${before.id}-2") return null
+            val parent = replayableExchange(key, cutoff, before.id) ?: return null
+            return if (parent.previous == null) ReplayExchange(reply, parent.source, before) else null
+        }
+        if (after != null && sameGeneration(reply, after) && after.id != "${reply.id}-2") return null
+        if (before?.speaker == Speaker.PERSONA) return source(before.id)?.let { ReplayExchange(reply, it) }
+        val generated = queryList("SELECT 1 FROM phone_generation WHERE $THREAD AND message=?", key.args(reply.id)) {
+            getInt(0)
+        }.isNotEmpty()
+        return if (generated) ReplayExchange(reply, null) else null
     }
+
+    private fun SQLiteDatabase.replayProvenance(key: ThreadKey, id: String): Triple<ReplayKind, String?, String?>? =
+        queryList("SELECT replay_kind,replay_source,replay_previous FROM phone_text WHERE $THREAD AND id=?", key.args(id)) {
+            getString(0)?.let { Triple(ReplayKind.valueOf(it), getString(1), getString(2)) }
+        }.singleOrNull()
 
     private fun sameGeneration(first: PhoneMessage, next: PhoneMessage): Boolean =
         first.speaker == Speaker.CONTACT && next.speaker == Speaker.CONTACT && first.timestamp == next.timestamp
@@ -614,7 +692,12 @@ class PhoneStore(context: Context) :
         private const val PHOTO_THREAD = "p.world=? AND p.campaign=? AND p.persona=? AND p.contact=?"
         private const val PHOTO_JOIN = "t.world=p.world AND t.campaign=p.campaign AND t.persona=p.persona AND t.contact=p.contact AND t.id=p.message"
         private const val SCHEMA_CONTACTS = "CREATE TABLE phone_contact (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('LEAD','NPC')),name TEXT NOT NULL,PRIMARY KEY(world,campaign,persona,contact))"
-        private const val SCHEMA_TEXTS = "CREATE TABLE phone_text (seq INTEGER PRIMARY KEY AUTOINCREMENT,world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,id TEXT NOT NULL,chapter INTEGER NOT NULL CHECK(chapter >= 1),speaker TEXT NOT NULL CHECK(speaker IN ('PERSONA','CONTACT')),body TEXT NOT NULL,stamp INTEGER NOT NULL,UNIQUE(world,campaign,persona,contact,id),FOREIGN KEY(world,campaign,persona,contact) REFERENCES phone_contact(world,campaign,persona,contact) ON DELETE CASCADE)"
+        private val REPLAY_MIGRATIONS = listOf(
+            "ALTER TABLE phone_text ADD COLUMN replay_kind TEXT CHECK(replay_kind IN ('REPLY','INITIATED','SECOND'))",
+            "ALTER TABLE phone_text ADD COLUMN replay_source TEXT",
+            "ALTER TABLE phone_text ADD COLUMN replay_previous TEXT"
+        )
+        private const val SCHEMA_TEXTS = "CREATE TABLE phone_text (seq INTEGER PRIMARY KEY AUTOINCREMENT,world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,id TEXT NOT NULL,chapter INTEGER NOT NULL CHECK(chapter >= 1),speaker TEXT NOT NULL CHECK(speaker IN ('PERSONA','CONTACT')),body TEXT NOT NULL,stamp INTEGER NOT NULL,replay_kind TEXT CHECK(replay_kind IN ('REPLY','INITIATED','SECOND')),replay_source TEXT,replay_previous TEXT,UNIQUE(world,campaign,persona,contact,id),FOREIGN KEY(world,campaign,persona,contact) REFERENCES phone_contact(world,campaign,persona,contact) ON DELETE CASCADE)"
         private const val SCHEMA_CARRY = "CREATE TABLE phone_carry (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,id TEXT NOT NULL,dest TEXT NOT NULL CHECK(dest IN ('STORY_MEMORY','PLAYTHROUGH_LORE','WORLD_CANON_DRAFT')),body TEXT NOT NULL,chapter INTEGER NOT NULL CHECK(chapter >= 1),PRIMARY KEY(world,campaign,persona,contact,id),FOREIGN KEY(world,campaign,persona,contact) REFERENCES phone_contact(world,campaign,persona,contact) ON DELETE CASCADE)"
         private const val SCHEMA_SOURCE = "CREATE TABLE phone_source (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,carry TEXT NOT NULL,message TEXT NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(world,campaign,persona,contact,carry,message),FOREIGN KEY(world,campaign,persona,contact,carry) REFERENCES phone_carry(world,campaign,persona,contact,id) ON DELETE CASCADE,FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id))"
         private const val SCHEMA_TIMELINE = "CREATE INDEX phone_timeline ON phone_text(world,campaign,persona,contact,chapter,seq)"
@@ -622,7 +705,7 @@ class PhoneStore(context: Context) :
         private const val SCHEMA_DETAILS = "CREATE TABLE phone_generation (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,message TEXT NOT NULL,requested TEXT,resolved TEXT,provider TEXT,prompt INTEGER,completion INTEGER,total INTEGER,reasoning INTEGER,cached INTEGER,cost REAL,finish TEXT,duration INTEGER,current_images INTEGER CHECK(current_images BETWEEN 0 AND 4),historical_images INTEGER CHECK(historical_images BETWEEN 0 AND 4),PRIMARY KEY(world,campaign,persona,contact,message),FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)"
         private const val SCHEMA_PHOTOS = "CREATE TABLE phone_photo (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,message TEXT NOT NULL,attachment TEXT NOT NULL,position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 3),jpeg BLOB NOT NULL CHECK(length(jpeg) BETWEEN 1 AND 262144),PRIMARY KEY(world,campaign,persona,contact,message,attachment),UNIQUE(world,campaign,persona,contact,message,position),FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)"
         private const val MESSAGE_COLUMNS = "id,chapter,speaker,body,stamp,(SELECT count(*) FROM phone_photo p WHERE p.world=phone_text.world AND p.campaign=phone_text.campaign AND p.persona=phone_text.persona AND p.contact=phone_text.contact AND p.message=phone_text.id)"
-        private val SCHEMA = listOf(SCHEMA_CONTACTS, SCHEMA_TEXTS, SCHEMA_CARRY, SCHEMA_SOURCE, SCHEMA_TIMELINE, SCHEMA_PROJECTION, SCHEMA_DETAILS, SCHEMA_PHOTOS)
+        private val SCHEMA = listOf(SCHEMA_CONTACTS, SCHEMA_TEXTS, SCHEMA_CARRY, SCHEMA_SOURCE, SCHEMA_TIMELINE, SCHEMA_PROJECTION, SCHEMA_DETAILS, SCHEMA_PHOTOS) + PhoneGroupStore.SCHEMA
         private fun Cursor.nullableInt(index: Int): Int? = if (isNull(index)) null else getInt(index)
 
         private fun ThreadKey.args(vararg extra: String) = arrayOf(scope.worldId, scope.campaignId, scope.personaId, contactId, *extra)

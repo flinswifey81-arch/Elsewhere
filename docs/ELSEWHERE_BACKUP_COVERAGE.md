@@ -28,3 +28,9 @@ For Test 1037, there is one Room schema change in this assignment. Room 28→29 
 ## Test 1037 evidence
 
 **AUTOMATED TESTED** in the consolidated gate for the signed-device candidate. Synthetic fixtures checked independent photos, retained albums and memberships, Photo Bank ownership and labels, Music track IDs and ordered playlists, explicit relinking, contact read positions, and scoped Pulse posts, replies, likes and follows. Fixtures also checked rejection of missing or duplicate media references, wrong passwords, corruption, cancellation rollback and legacy Phone state. The additive World history tests passed in the same gate. The owner accepted Test 1036. The signed Test 1037 device upgrade and restore remain **UNVERIFIED**. [Development progress and signing handoff](PERSONA_PHONE_DEVELOPMENT_PROGRESS.md)
+
+
+### Persona Phone completion archive extensions
+
+- Full Phone state v5 adds SQLite group records (including delivery and membership order), private Notes and fictional Calendar, per-owner notification settings/read and dismissal dispositions, and non-secret Pulse generation controls. Notification preview text is rebuilt from eligible saved sources rather than copied as another archive entry. Historical private replay references and ordered independent photo copies stay within their original thread. v1–v4 still read without assuming a missing section's data.
+- The additive World v3 optional extras section remaps exact selected one-to-one conversation appearance owners and the chosen World's portable Music. Phone-wide data, group threads and organizer/notification state remain in full encrypted backups. Original audio, device URIs/grants, playback checkpoints, unsent group drafts, API credentials and automatic check-in consent are not portable. Restore stages and journals imported media; displaced source data is not overwritten and interrupted imports clean only their previously vacant scopes.

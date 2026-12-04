@@ -39,6 +39,8 @@ internal class PhoneContactMediaStore(context: Context) {
             require(when (kind) {
                 "character", "npc" -> validId(id)
                 "scenario" -> HASH.matches(id)
+                "group" -> validId(id)
+                "phone" -> contactId == LOCK_SCREEN_APPEARANCE_ID
                 else -> false
             }) { "Invalid contact appearance owner." }
         }
@@ -146,6 +148,43 @@ internal class PhoneContactMediaStore(context: Context) {
         } finally {
             staged.deleteRecursively()
             if (promoted) recovery.deleteRecursively() else recoverIfNeeded()
+        }
+    }
+
+    fun requireVacant(records: List<Archived>) {
+        recoverIfNeeded()
+        require(records.distinct().size == records.size && records.size <= MAX_ARCHIVE_IMAGES)
+        records.forEach { asset ->
+            val dir = scopeDir(root, asset.scope)
+            require(!File(dir, asset.kind.fileName).exists()) { "The World already has this conversation image." }
+        }
+    }
+
+    fun appendArchive(records: List<Archived>, read: (Archived) -> ByteArray) {
+        requireVacant(records)
+        records.forEach { asset ->
+            val jpeg = read(asset)
+            validateJpeg(jpeg)
+            install(root, asset.scope, asset.kind, jpeg)
+        }
+    }
+
+    /** Recovery removes only the exact previously-vacant files named in its own private journal. */
+    fun removeInterrupted(records: List<Archived>) {
+        require(records.distinct().size == records.size && records.size <= MAX_ARCHIVE_IMAGES)
+        recoverIfNeeded()
+        records.forEach { asset ->
+            val dir = scopeDir(root, asset.scope)
+            if (dir.isDirectory) {
+                if (File(dir, SCOPE_FILE).exists()) require(readScope(dir) == asset.scope)
+                val file = File(dir, asset.kind.fileName)
+                check(!file.exists() || file.delete()) { "Could not roll back imported conversation appearance." }
+                if (Kind.entries.none { File(dir, it.fileName).isFile }) {
+                    File(dir, SCOPE_FILE).delete()
+                    dir.delete()
+                    dir.parentFile?.delete()
+                }
+            }
         }
     }
 

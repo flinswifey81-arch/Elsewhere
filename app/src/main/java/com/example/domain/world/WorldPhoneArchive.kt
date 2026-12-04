@@ -2,6 +2,8 @@ package com.example.domain.world
 
 import android.content.Context
 import com.example.data.model.ScenarioCodec
+import com.example.phone.PhoneContactMediaStore
+import com.example.phone.LOCK_SCREEN_APPEARANCE_ID
 import com.example.phonelab.PulseJson
 import com.example.phonelab.PulseImportStore
 import com.example.phonelab.systems.PhoneScope
@@ -34,14 +36,16 @@ internal object WorldPhoneArchive {
             }
         }
         val media = WorldPhoneMediaArchive.capture(context, state)
-        if (rows.getJSONArray("phone_contact").length() == 0 && pulse.length() == 0 && media == null) return null
-        return JSONObject().put("version", 2).put("rows", rows).put("pulse", pulse)
-            .put("media", media ?: JSONObject.NULL).toString()
+        val extras = WorldPhoneExtrasArchive.capture(context, state, scope::acceptsAppearance)
+        if (rows.getJSONArray("phone_contact").length() == 0 && pulse.length() == 0 && media == null && extras == null) return null
+        return JSONObject().put("version", if (extras == null) 2 else 3).put("rows", rows).put("pulse", pulse)
+            .put("media", media ?: JSONObject.NULL).apply { if (extras != null) put("extras", extras) }.toString()
     }
 
     data class Projection(
         val rows: JSONObject, val keys: Set<ThreadKey>, val pulse: Map<String, String>,
-        val media: WorldPhoneMediaArchive.Projection?
+        val media: WorldPhoneMediaArchive.Projection?,
+        val extras: WorldPhoneExtrasArchive.Projection? = null
     )
 
     fun validateAndRemap(
@@ -58,6 +62,7 @@ internal object WorldPhoneArchive {
         require(when (version) {
             1 -> payload.keys().asSequence().toSet() == fields
             2 -> payload.keys().asSequence().toSet() == fields + "media"
+            3 -> payload.keys().asSequence().toSet() == fields + setOf("media", "extras")
             else -> false
         }) { "Unsupported World Phone archive version." }
         val scopes = Scopes(source)
@@ -67,22 +72,48 @@ internal object WorldPhoneArchive {
         val remappedScopes = Scopes(target)
         val remapped = JSONObject()
         val keys = linkedSetOf<ThreadKey>()
-        fun newTextId(key: ThreadKey, old: String): String = UUID.nameUUIDFromBytes(
-            listOf(plan.namespace, "phone-record", key.scope.worldId, key.scope.campaignId,
-                key.scope.personaId, key.contactId, old).joinToString("\u0000").toByteArray()
-        ).toString()
+        // Before replay provenance existed, the shipped app identified a second bubble
+        // by the exact first-ID + "-2" relation. Preserve only that checked relation when
+        // IDs are regenerated for an additive World, including references from other tables.
+        val lastInChapter = mutableMapOf<Pair<ThreadKey, Int>, JSONObject>()
+        val oldSecondToFirst = mutableMapOf<Pair<ThreadKey, String>, String>()
+        val orderedTexts = oldRows.getJSONArray("phone_text").let { texts ->
+            (0 until texts.length()).map(texts::getJSONObject).sortedBy { it.getLong("seq") }
+        }
+        orderedTexts.forEach { row ->
+            val key = keyFrom(row)
+            val previous = lastInChapter.put(key to row.getInt("chapter"), row)
+            if (row.isNull("replay_kind") && row.getString("speaker") == "CONTACT" && previous != null &&
+                previous.getString("speaker") == "CONTACT" && previous.getLong("stamp") == row.getLong("stamp")
+            ) {
+                val first = previous.getString("id")
+                val second = row.getString("id")
+                if (second == "$first-2" && (key to first) !in oldSecondToFirst) {
+                    oldSecondToFirst[key to second] = first
+                }
+            }
+        }
+        fun newTextId(key: ThreadKey, old: String): String {
+            val first = oldSecondToFirst[key to old]
+            val base = UUID.nameUUIDFromBytes(
+                listOf(plan.namespace, "phone-record", key.scope.worldId, key.scope.campaignId,
+                    key.scope.personaId, key.contactId, first ?: old).joinToString("\u0000").toByteArray()
+            ).toString()
+            return if (first == null) base else "$base-2"
+        }
         for (table in rowTables) {
             val list = if (table == "phone_photo" && !oldRows.has(table)) JSONArray() else oldRows.getJSONArray(table)
             val result = JSONArray()
             for (i in 0 until list.length()) {
-                val row = JSONObject(list.getJSONObject(i).toString())
+                val row = JSONObject((if (table == "phone_text") orderedTexts[i] else list.getJSONObject(i)).toString())
                 val sourceKey = keyFrom(row)
                 val targetKey = scopes.remap(sourceKey, plan)
                 require(remappedScopes.accepts(targetKey)) { "Remapped Phone row is outside the new World." }
                 row.put("world", targetKey.scope.worldId).put("campaign", targetKey.scope.campaignId)
                     .put("persona", targetKey.scope.personaId).put("contact", targetKey.contactId)
                 val idFields = when (table) {
-                    "phone_text", "phone_carry" -> listOf("id")
+                    "phone_text" -> listOf("id", "replay_source", "replay_previous").filterNot(row::isNull)
+                    "phone_carry" -> listOf("id")
                     "phone_source" -> listOf("carry", "message")
                     "phone_generation", "phone_photo" -> listOf("message")
                     else -> emptyList()
@@ -106,8 +137,12 @@ internal object WorldPhoneArchive {
             }
             newScope to projectPulse(archivedPulse.get(oldScope) as String, newCampaigns, personaMap, strictScope = true)
         }
-        val media = if (version == 2 && !payload.isNull("media")) WorldPhoneMediaArchive.remap(context, source, plan, payload.getJSONObject("media")) else null
-        return Projection(remapped, keys, pulse, media)
+        val media = if ((version == 2 || version == 3) && !payload.isNull("media"))
+            WorldPhoneMediaArchive.remap(context, source, plan, payload.getJSONObject("media")) else null
+        val extras = if (version == 3) WorldPhoneExtrasArchive.remap(context, payload.getJSONObject("extras"), target.worldId) {
+            old -> scopes.remapAppearance(old, plan)?.takeIf(remappedScopes::acceptsAppearance)
+        } else null
+        return Projection(remapped, keys, pulse, media, extras)
     }
 
     /** A matching contact alone does not admit pictures sent in an unselected/deleted chapter. */
@@ -172,6 +207,30 @@ internal object WorldPhoneArchive {
                     key.contactId in authored[chat].orEmpty()) }
         }
 
+        fun acceptsAppearance(scope: PhoneContactMediaStore.Scope): Boolean {
+            val story = scope.storyId
+            val contact = scope.contactId
+            return scope.personaId in memberIds[story].orEmpty() &&
+                (contact == LOCK_SCREEN_APPEARANCE_ID || contact in characterIds[story].orEmpty() ||
+                    contact in npcIds[story].orEmpty() || contact in authored[story].orEmpty())
+        }
+
+        fun remapAppearance(old: PhoneContactMediaStore.Scope, plan: WorldArchiveIdRemapPlan): PhoneContactMediaStore.Scope? {
+            if (!acceptsAppearance(old)) return null
+            val story = plan.get(WorldArchiveIdKind.CHAT, old.storyId)
+            val persona = plan.get(WorldArchiveIdKind.PERSONA, old.personaId)
+            val contact = when (old.contactId.substringBefore(':')) {
+                "phone" -> LOCK_SCREEN_APPEARANCE_ID
+                "character" -> "character:" + plan.get(WorldArchiveIdKind.CHARACTER, old.contactId.substringAfter(':'))
+                "npc" -> "npc:" + plan.get(WorldArchiveIdKind.NPC_DOSSIER, old.contactId.substringAfter(':'))
+                else -> {
+                    val npc = authored.getValue(old.storyId).getValue(old.contactId)
+                    authoredId(story, plan.scenarioNpcId(sessions.getValue(old.storyId).scenarioId, npc.npcId))
+                }
+            }
+            return PhoneContactMediaStore.Scope(story, persona, contact)
+        }
+
         fun acceptsPhotoChapter(key: ThreadKey, ordinal: Int): Boolean {
             if (!accepts(key)) return false
             val scope = key.scope
@@ -212,7 +271,7 @@ internal object WorldPhoneArchive {
                              strictScope: Boolean): String {
         PulseImportStore.validateArchivedDefinitions(raw)
         val root = PulseJson.parse(raw) as? Map<*, *> ?: error("Invalid archived Pulse state.")
-        require(root.keys.all { it in setOf("templates", "campaigns", "social") }) { "Unknown Pulse archive section." }
+        require(root.keys.all { it in setOf("templates", "templateRevisions", "campaigns", "social") }) { "Unknown Pulse archive section." }
         fun fields(value: Any?): Map<String, Any?> = (value as? Map<*, *>)?.entries?.associate { (k, v) ->
             (k as? String ?: error("Invalid Pulse key.")) to v
         } ?: error("Invalid Pulse state section.")
@@ -281,6 +340,7 @@ internal object WorldPhoneArchive {
         }
         return PulseJson.canonical(linkedMapOf<String, Any?>().apply {
             if (templates.isNotEmpty()) put("templates", templates)
+            optional(root["templateRevisions"]).takeIf { it.isNotEmpty() }?.let { put("templateRevisions", it) }
             if (starters.isNotEmpty()) put("campaigns", starters)
             if (social.isNotEmpty()) put("social", social)
         })

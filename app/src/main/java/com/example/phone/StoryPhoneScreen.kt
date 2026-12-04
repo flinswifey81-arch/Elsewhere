@@ -30,6 +30,9 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -78,7 +81,7 @@ import kotlinx.coroutines.withContext
 import androidx.lifecycle.repeatOnLifecycle
 import java.util.UUID
 
-private suspend fun <T> attemptPhone(block: suspend () -> T): Result<T> = try {
+internal suspend fun <T> attemptPhone(block: suspend () -> T): Result<T> = try {
     Result.success(block())
 } catch (e: CancellationException) {
     throw e
@@ -96,6 +99,12 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     var section by rememberSaveable { mutableStateOf("home") }
     var contactId by rememberSaveable { mutableStateOf<String?>(null) }
     var editContactId by rememberSaveable { mutableStateOf<String?>(null) }
+    var openGroupId by rememberSaveable { mutableStateOf<String?>(null) }
+    var groupEditor by rememberSaveable { mutableStateOf(false) }
+    var returnToGroupFromGallery by rememberSaveable { mutableStateOf<String?>(null) }
+    var pulseLocation by remember { mutableStateOf<Pair<String,String>?>(null) }
+    var calendarEventId by rememberSaveable { mutableStateOf<String?>(null) }
+    var reviewedNote by remember { mutableStateOf<Pair<StoryPhoneActions.Target, String>?>(null) }
     var personaId by rememberSaveable { mutableStateOf<String?>(null) }
     val candidates by produceState<List<Pair<String, String>>?>(null, chatId) {
         val active = app.chatRepository.getPersonaParticipantsForChat(chatId)
@@ -109,6 +118,51 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     val target = persona?.let { StoryPhoneActions.Target(chatId, it.first) }
     var galleryShare by remember(target) { mutableStateOf<Pair<String, List<ByteArray>>?>(null) }
     val appearanceScope = rememberCoroutineScope()
+    val notificationState = remember(context.applicationContext) { PhoneNotificationState(context) }
+    var noticeRevision by remember { mutableIntStateOf(0) }
+    var lockPhotoRevision by remember { mutableIntStateOf(0) }
+    val notificationOptions = remember(target, noticeRevision) {
+        target?.let(notificationState::options) ?: PhoneNotificationOptions()
+    }
+    var unlocked by rememberSaveable(chatId, target?.personaId) { mutableStateOf(false) }
+    var manuallyLocked by rememberSaveable(chatId, target?.personaId) { mutableStateOf(false) }
+    val locked = target != null && (manuallyLocked || (notificationOptions.lockOnOpen && !unlocked))
+    val organizer = remember(context.applicationContext) { PhoneOrganizerStore(context) }
+    val organizerVersion by organizer.changes.collectAsState()
+    val organizerScope = target?.let { PhoneOrganizerScope(it.chatId, it.personaId) }
+    val noticeSnapshot by produceState<Pair<StoryPhoneActions.Target, List<PhoneActivityNotice>>?>(null,
+        target, inboxRevision, section, organizerVersion) {
+        value = if (target == null || organizerScope == null) null
+        else target to buildList {
+            addAll(attemptPhone { phone.privateNotifications(target) }.getOrDefault(emptyList()))
+            addAll(attemptPhone { phone.groupNotifications(target) }.getOrDefault(emptyList()))
+            addAll(attemptPhone { phone.pulseNotifications(target) }.getOrDefault(emptyList()))
+            addAll(attemptPhone { withContext(Dispatchers.IO) { organizer.reminders(organizerScope) } }
+                .getOrDefault(emptyList()).map { reminder ->
+                val link = PhoneActivityLink(PhoneActivityKind.CALENDAR, reminder.eventId, reminder.sourceId)
+                // Never convert fictional chronology to current device wall time.
+                PhoneActivityNotice(phoneNoticeId(link), Long.MIN_VALUE, "Calendar reminder", reminder.title, link)
+            })
+        }
+    }
+    val recentNotices = noticeSnapshot?.takeIf { it.first == target }?.second.orEmpty()
+    val notificationRows = remember(target, recentNotices, noticeRevision) {
+        target?.let { notificationState.rows(it, recentNotices) }.orEmpty()
+    }
+    fun updateNotifications(change: (StoryPhoneActions.Target) -> Unit) {
+        val owner = target ?: return
+        val revision = AppDataMaintenanceCoordinator.Global.captureRevision()
+        appearanceScope.launch {
+            attemptPhone {
+                withContext(Dispatchers.IO) {
+                    AppDataMaintenanceCoordinator.Global.withMutation(revision) { change(owner) }
+                }
+            }.onSuccess { noticeRevision++ }.onFailure {
+                android.widget.Toast.makeText(context, it.message ?: "Could not save notifications.",
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
     var look by remember(target?.personaId) { mutableStateOf(target?.let { phoneAppearance.read(it.personaId) } ?: PhoneLook()) }
     fun updateLook(newLook: PhoneLook) {
         target?.let { appearanceScope.launch { phoneAppearance.save(it.personaId, newLook) } }
@@ -120,6 +174,11 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val loaded = ownedLoad?.takeIf { it.first == target }?.second
     val inbox = loaded?.getOrNull()
+    val groupSnapshot by produceState<Pair<StoryPhoneActions.Target, List<StoryPhoneActions.GroupSummary>>?>(null,
+        target, inboxRevision) {
+        value = if (target == null) null else target to attemptPhone { phone.groups(target) }.getOrDefault(emptyList())
+    }
+    val groups = groupSnapshot?.takeIf { it.first == target }?.second.orEmpty()
     val contact = inbox?.contacts?.find { it.id == contactId }
     val editingContact = inbox?.contacts?.find { it.id == editContactId }
     val contactStore = remember(context.applicationContext) { PhoneContactPreferencesStore(context.applicationContext) }
@@ -132,7 +191,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     fun preferences(row: StoryPhoneActions.Contact) = contactPreferences[row.id] ?: PhoneContactPreferences()
     fun savedName(row: StoryPhoneActions.Contact) = preferences(row).displayName(row.name)
     fun unread(row: StoryPhoneActions.Contact) = preferences(row).unread(row)
-    val unreadCount = inbox?.contacts.orEmpty().count(::unread)
+    val unreadCount = inbox?.contacts.orEmpty().count(::unread) + groups.count { it.unread > 0 }
     fun updateContact(id: String, change: (PhoneContactPreferences) -> PhoneContactPreferences) {
         val owner = target ?: return
         val revision = contactStore.captureRevision()
@@ -193,6 +252,31 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
         }
         return portrait ?: row.linkedPortraitId?.let { portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, it) }
     }
+    fun groupUi(summary: StoryPhoneActions.GroupSummary): PhoneGroupUi {
+        val id = summary.group.key.groupId
+        val members = summary.members.map { member ->
+            val savedContact = inbox?.contacts?.firstOrNull { it.id == member.id }
+            PhoneGroupContactUi(member.id, savedContact?.let(::savedName) ?: member.name, savedContact?.let(::portrait))
+        }
+        return PhoneGroupUi(id, summary.group.name, members,
+            target?.let { contactMedia.portrait(it, "group:$id") },
+            target?.let { contactMedia.wallpaper(it, "group:$id") },
+            summary.latest?.let { row ->
+                val text = if (row.message.hasPhoto && row.message.text == PhonePhotoContract.PHOTO_ONLY) "Photo" else row.message.text
+                "${row.senderName}: $text"
+            }, summary.latest?.sequence, summary.unread > 0)
+    }
+    val visibleGroup = groups.firstOrNull { it.group.key.groupId == openGroupId }?.let(::groupUi)
+    LaunchedEffect(target, visibleGroup?.id, recentNotices, locked) {
+        val id = visibleGroup?.id ?: return@LaunchedEffect
+        if (locked || target == null) return@LaunchedEffect
+        val read = notificationRows.filter { it.unread && it.notice.link.kind == PhoneActivityKind.GROUP_TEXT &&
+            it.notice.link.destination == id }.map(PhoneNoticeRow::notice)
+        if (read.isNotEmpty()) updateNotifications { notificationState.markRead(it, read) }
+    }
+    val groupContacts = inbox?.contacts.orEmpty().filter { it.id in inbox?.groupEligibleIds.orEmpty() }
+        .map { PhoneGroupContactUi(it.id, savedName(it), portrait(it)) }
+    fun showGroup(id: String) { section = "texts"; contactId = null; openGroupId = id }
     val contactPortrait = remember(target, contact?.id, contact?.linkedPortraitId, inboxRevision, preferencesRevision) {
         contact?.let(::portrait)
     }
@@ -202,7 +286,13 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     val drafts = rememberSaveableStateHolder()
     val replyEngine = remember(app, phone) { PhoneReplyEngine(app.chatRepository, app.modelProvider, phone) }
     fun back() {
-        if (editContactId != null) editContactId = null
+        if (locked) onClose()
+        else if (groupEditor) groupEditor = false
+        else if (returnToGroupFromGallery != null) {
+            showGroup(returnToGroupFromGallery!!); returnToGroupFromGallery = null
+        }
+        else if (openGroupId != null) { openGroupId = null; galleryShare = null; inboxRevision++ }
+        else if (editContactId != null) editContactId = null
         else if (contactId != null) { contactId = null; galleryShare = null; inboxRevision++ }
         else if (section != "home") section = "home"
         else onClose()
@@ -214,9 +304,10 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
             modifier = Modifier.fillMaxSize().imePadding(),
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
-                if (section != "home" || contact != null || editingContact != null || inbox == null) TopAppBar(
+                if (!locked && (section != "home" || contact != null || editingContact != null || inbox == null)) TopAppBar(
                     title = {
-                        if (editingContact != null) Text("Contact details")
+                        if (visibleGroup != null) Text(visibleGroup.name, maxLines = 1)
+                        else if (editingContact != null) Text("Contact details")
                         else if (contact != null) {
                             Row(verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(9.dp)) {
@@ -231,6 +322,9 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             "settings" -> "Phone Settings"
                             "music" -> "Music"
                             "gallery" -> "Gallery"
+                            "notifications" -> "Notifications"
+                            "notes" -> "Notes"
+                            "calendar" -> "Calendar"
                             else -> "Persona’s Phone"
                         })
                     },
@@ -242,7 +336,8 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     },
                     actions = {
                         if (section != "home" || contact != null) IconButton(onClick = {
-                            section = "home"; contactId = null; editContactId = null; galleryShare = null; inboxRevision++
+                            section = "home"; contactId = null; editContactId = null; openGroupId = null
+                            returnToGroupFromGallery = null; galleryShare = null; inboxRevision++
                         }) { Icon(Icons.Default.Home, "Phone home") }
                         IconButton(onClick = onClose, modifier = Modifier.testTag("phone_return_story")) {
                             Icon(Icons.Default.Close, "Return to Story")
@@ -265,6 +360,43 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                     }
                     target == null -> Unit
                     inbox == null -> PhoneNotice(loaded?.exceptionOrNull()?.message ?: "This phone isn't available.")
+                    locked -> PhoneLockScreen(look,
+                        remember(target, lockPhotoRevision) { contactMedia.wallpaper(target, LOCK_SCREEN_APPEARANCE_ID) },
+                        notificationOptions, notificationRows,
+                        onUnlock = { manuallyLocked = false; unlocked = true }, onStory = onClose)
+                    section == "notifications" -> PhoneNotificationCenter(notificationRows,
+                        onOpen = { item ->
+                            updateNotifications { notificationState.markRead(it, item) }
+                            when (item.link.kind) {
+                                PhoneActivityKind.TEXT -> if (inbox.contacts.any { it.id == item.link.destination }) {
+                                    section = "texts"; openGroupId = null; contactId = item.link.destination
+                                }
+                                PhoneActivityKind.GROUP_TEXT -> if (groups.any { it.group.key.groupId == item.link.destination }) {
+                                    showGroup(item.link.destination)
+                                }
+                                PhoneActivityKind.PULSE -> if (look.pulseEnabled) {
+                                    val parts = item.link.destination.split('\u0000', limit = 2)
+                                    if (parts.size == 2) { pulseLocation = parts[0] to parts[1]; section = "pulse" }
+                                }
+                                PhoneActivityKind.CALENDAR -> { calendarEventId = item.link.destination; section = "calendar" }
+                            }
+                        }, onRead = { item -> updateNotifications { notificationState.markRead(it, item) } },
+                        onDismiss = { item -> updateNotifications { notificationState.dismiss(it, item) } },
+                        onClear = { updateNotifications { notificationState.clear(it, recentNotices) } })
+                    visibleGroup != null -> key(target, visibleGroup.id) {
+                        PhoneGroupHost(target, visibleGroup, phone, replyEngine, contactMedia,
+                            groupContacts + visibleGroup.members,
+                            galleryShare?.takeIf { it.first == "group:${visibleGroup.id}" }?.second,
+                            onSharedPhotosAccepted = { galleryShare = null },
+                            onChanged = { inboxRevision++ },
+                            chooseGallery = {
+                                returnToGroupFromGallery = visibleGroup.id
+                                openGroupId = null; section = "gallery"
+                            },
+                            manage = { groupEditor = true })
+                    }
+                    section == "notes" && organizerScope != null -> PhoneNotesPage(organizerScope) { reviewedNote = target to it }
+                    section == "calendar" && organizerScope != null -> PhoneCalendarPage(organizerScope, initialEventId = calendarEventId)
                     editingContact != null -> key(target, editingContact.id) {
                         PhoneContactEditor(editingContact, preferences(editingContact),
                             onSave = { alias, pinned ->
@@ -277,7 +409,12 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                         PhoneThread(target, persona.second, contact, phone, replyEngine, inbox.campaignLinked,
                             displayName = savedName(contact),
                             wallpaper = contactWallpaper,
-                            onReadPosition = { position -> updateContact(contact.id) { it.markRead(position) } },
+                            onReadPosition = { position ->
+                                updateContact(contact.id) { it.markRead(position) }
+                                val visible = recentNotices.filter { it.link.kind == PhoneActivityKind.TEXT &&
+                                    it.link.destination == contact.id }
+                                if (visible.isNotEmpty()) updateNotifications { notificationState.markRead(it, visible) }
+                            },
                             onContactDetails = { editContactId = contact.id },
                             sharedPhotos = galleryShare?.takeIf { it.first == contact.id }?.second,
                             onSharedPhotoAccepted = { galleryShare = null })
@@ -291,6 +428,8 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             trailingIcon = if (search.isNotEmpty()) ({ IconButton(onClick = { search = "" }) {
                                 Icon(Icons.Default.Close, "Clear search")
                             } }) else null)
+                        TextButton(onClick = { openGroupId = null; groupEditor = true },
+                            modifier = Modifier.testTag("phone_create_group")) { Text("New group") }
                         val filtered = inbox.contacts.filter { row ->
                             row.name.contains(search.trim(), ignoreCase = true) ||
                                 savedName(row).contains(search.trim(), ignoreCase = true)
@@ -304,7 +443,14 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                         LazyColumn(Modifier.weight(1f).fillMaxWidth().testTag("phone_contacts"),
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 5.dp, bottom = 18.dp),
                             verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            if (filtered.isEmpty()) item {
+                            val filteredGroups = groups.filter { it.group.name.contains(search.trim(), ignoreCase = true) }
+                            if (filteredGroups.isNotEmpty()) {
+                                item(key = "Group conversations") { Text("Group conversations", Modifier.padding(12.dp)) }
+                                items(filteredGroups, key = { "group:${it.group.key.groupId}" }) { summary ->
+                                    PhoneGroupInboxRow(groupUi(summary)) { showGroup(summary.group.key.groupId) }
+                                }
+                            }
+                            if (filtered.isEmpty() && filteredGroups.isEmpty()) item {
                                 PhoneNotice(if (search.isNotBlank()) "No matching contacts." else "No contacts yet.")
                             }
                             listOf("Pinned" to pinned, "Recent conversations" to recent, "All contacts" to directory)
@@ -365,21 +511,25 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                 }
                         }
                     }
-                    section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider, inbox.pulseCampaignLinked)
+                    section == "pulse" && look.pulseEnabled -> PhonePulse(target, phone, app.pulseModelSettings, app.modelProvider,
+                        inbox.pulseCampaignLinked, initialLocation = pulseLocation)
                     section == "gallery" -> key(target) {
-                        PhoneGalleryPage(target, phone, inbox.contacts.map { it.id to savedName(it) },
+                        PhoneGalleryPage(target, phone, inbox.contacts.map { it.id to savedName(it) } +
+                            groups.map { "group:${it.group.key.groupId}" to it.group.name },
                             onWallpaper = { jpeg ->
                                 val revision = phoneAppearance.setGalleryWallpaper(target.personaId, jpeg)
                                 look = phoneAppearance.read(target.personaId).copy(photoRevision = revision)
                             },
                             onShare = { id, bytes ->
                                 galleryShare = id to listOf(bytes)
-                                section = "texts"
-                                contactId = id
+                                returnToGroupFromGallery = null
+                                if (id.startsWith("group:")) showGroup(id.substringAfter(':'))
+                                else { section = "texts"; contactId = id }
                             }, inboxRevision = inboxRevision, onShareMultiple = { id, images ->
                                 galleryShare = id to images
-                                section = "texts"
-                                contactId = id
+                                returnToGroupFromGallery = null
+                                if (id.startsWith("group:")) showGroup(id.substringAfter(':'))
+                                else { section = "texts"; contactId = id }
                             })
                     }
                     section == "music" && musicConfig.visible -> key(musicWorldId) {
@@ -390,6 +540,10 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             }, controls = musicControls)
                     }
                     section == "settings" -> PhoneAppearancePage(target.personaId, persona.second, look, phoneAppearance, ::updateLook) {
+                        PhoneNotificationSettings(target, notificationOptions, contactMedia,
+                            onOptions = { options -> updateNotifications { notificationState.options(it, options) } },
+                            onPhotoChanged = { lockPhotoRevision++ },
+                            onLock = { manuallyLocked = true })
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
@@ -426,11 +580,33 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             unreadConversations = unreadCount,
                             recentDisplayName = recent?.let(::savedName),
                             recentUnread = recent?.let(::unread) == true,
-                            onGallery = { section = "gallery" }
+                            onGallery = { section = "gallery" },
+                            onNotifications = { section = "notifications"; inboxRevision++ },
+                            unreadNotifications = notificationRows.count(PhoneNoticeRow::unread),
+                            onNotes = { section = "notes" },
+                            onCalendar = { calendarEventId = null; section = "calendar" },
+                            recentGroup = groups.firstOrNull { it.latest != null &&
+                                (it.latest.message.timestamp >= (recent?.latest?.timestamp ?: Long.MIN_VALUE) || it.unread > 0) }
+                                ?.let(::groupUi),
+                            onRecentGroup = ::showGroup
                         )
                     }
                 }
             }
+        }
+    }
+    if (groupEditor && target != null && !locked) PhoneGroupEditorDialog(visibleGroup,
+        groupContacts,
+        onDismiss = { groupEditor = false },
+        onSave = { name, ids ->
+            val id = phone.saveGroup(target, visibleGroup?.id, name, ids)
+            inboxRevision++
+            groupEditor = false
+            showGroup(id)
+        })
+    if (target != null && !locked) reviewedNote?.takeIf { it.first == target }?.let { (_, draft) ->
+        PhoneStoryNoteReview(draft, "Review note for Story", onDismiss = { reviewedNote = null }) {
+            phone.saveReviewedPhoneNote(target, it)
         }
     }
     }
@@ -457,7 +633,13 @@ internal fun PersonaPhoneLauncher(
     unreadConversations: Int = 0,
     recentDisplayName: String? = null,
     recentUnread: Boolean = false,
-    onGallery: (() -> Unit)? = null
+    onGallery: (() -> Unit)? = null,
+    onNotifications: (() -> Unit)? = null,
+    unreadNotifications: Int = 0,
+    onNotes: (() -> Unit)? = null,
+    onCalendar: (() -> Unit)? = null,
+    recentGroup: PhoneGroupUi? = null,
+    onRecentGroup: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val time by produceState(System.currentTimeMillis()) {
@@ -505,7 +687,10 @@ internal fun PersonaPhoneLauncher(
                     LocalNowPlayingCard(localPlaybackState, localTrack, musicControls, compact = true, onOpen = onMusic)
                     Spacer(Modifier.height(20.dp))
                 }
-                if (recent != null && recent.latest != null) {
+                if (recentGroup != null) {
+                    PhoneGroupInboxRow(recentGroup) { onRecentGroup(recentGroup.id) }
+                    Spacer(Modifier.height(20.dp))
+                } else if (recent != null && recent.latest != null) {
                     val latest = recent.latest
                     Surface(
                         onClick = { onRecent(recent.id) },
@@ -538,6 +723,16 @@ internal fun PersonaPhoneLauncher(
                         Modifier.widthIn(max = 100.dp), onContacts)
                     if (onGallery != null) PhoneAppTile("Gallery", Icons.Default.Image, "phone_gallery",
                         Modifier.widthIn(max = 100.dp), onGallery)
+                }
+                if (onNotifications != null || onNotes != null || onCalendar != null) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
+                        if (onNotifications != null) PhoneAppTile("Notifications", Icons.Default.Notifications,
+                            "phone_notifications", Modifier.widthIn(max = 100.dp), onNotifications, unreadNotifications)
+                        if (onNotes != null) PhoneAppTile("Notes", Icons.Default.Edit,
+                            "phone_notes", Modifier.widthIn(max = 100.dp), onNotes)
+                        if (onCalendar != null) PhoneAppTile("Calendar", Icons.Default.DateRange,
+                            "phone_calendar", Modifier.widthIn(max = 100.dp), onCalendar)
+                    }
                 }
                 Spacer(Modifier.height(20.dp))
             }
@@ -1212,7 +1407,7 @@ internal fun PhoneThread(
 }
 
 @Composable
-private fun TextGenerationDetailsDialog(
+internal fun TextGenerationDetailsDialog(
     result: Result<PhoneGenerationDetails?>?,
     dismiss: () -> Unit
 ) {
@@ -1326,482 +1521,4 @@ private fun PhoneReview(
         },
         dismissButton = { TextButton(onClick = onClose, enabled = !busy) { Text(if (options.isEmpty()) "Close" else "Cancel") } }
     )
-}
-
-private data class PulseMenuItem(
-    val post: StoryPhoneActions.FeedPost,
-    val reply: StoryPhoneActions.FeedReply? = null
-) {
-    val text get() = reply?.text ?: post.text
-    val generation get() = if (reply == null) post.generation else reply.generation
-    val details get() = if (reply == null) post.details else reply.details
-    val kind get() = reply?.kind ?: post.kind
-}
-
-@Composable
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-internal fun PhonePulse(
-    target: StoryPhoneActions.Target, phone: StoryPhoneActions, model: PulseModelSettings?,
-    provider: com.example.domain.provider.ModelProvider,
-    campaignLinked: Boolean
-) {
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-    val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
-    val pulseEngine = remember(provider) { PulseReplyEngine(provider) }
-    var actionItem by remember { mutableStateOf<PulseMenuItem?>(null) }
-    var messageAction by remember { mutableStateOf<String?>(null) }
-    var feed by remember { mutableStateOf<List<StoryPhoneActions.FeedPack>>(emptyList()) }
-    var notice by remember { mutableStateOf<String?>(null) }
-    var revision by remember { mutableIntStateOf(0) }
-    var showImport by remember { mutableStateOf(false) }
-    var showRefresh by remember { mutableStateOf(false) }
-    var selectedEvent by remember { mutableStateOf<String?>(null) }
-    var composeKind by remember { mutableStateOf<String?>(null) }
-    var parentPost by remember { mutableStateOf<StoryPhoneActions.FeedPost?>(null) }
-    var saveSelection by remember { mutableStateOf<Pair<StoryPhoneActions.FeedPost, StoryPhoneActions.FeedReply?>?>(null) }
-    var pasted by remember { mutableStateOf("") }
-    var preview by remember { mutableStateOf<StoryPhoneActions.FeedPreview?>(null) }
-    var includePosts by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var packId by rememberSaveable { mutableStateOf<String?>(null) }
-    var channelId by rememberSaveable { mutableStateOf<String?>(null) }
-    var feedView by rememberSaveable { mutableStateOf(PulseFeedView.FOR_YOU) }
-    var manageFollowing by remember { mutableStateOf(false) }
-    var exportJson by remember { mutableStateOf<String?>(null) }
-    val pack = feed.firstOrNull { it.id == packId } ?: feed.firstOrNull()
-    val channel = pack?.channels?.firstOrNull { it.id == channelId } ?: pack?.channels?.firstOrNull()
-    LaunchedEffect(target, revision) {
-        attemptPhone { phone.feed(target) }.onSuccess { feed = it }
-            .onFailure { notice = it.message ?: "The feed could not be opened." }
-    }
-    fun writePulse(block: suspend () -> Unit) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            try {
-                attemptPhone { block() }.onSuccess { revision++ }.onFailure { notice = it.message ?: "Could not update this feed." }
-            } finally { busy = false }
-        }
-    }
-    fun previewFile(bytes: ByteArray) = scope.launch {
-        attemptPhone { phone.previewFeedPack(target, bytes) }
-            .onSuccess { preview = it; includePosts = false; showImport = false; notice = null }
-            .onFailure { notice = it.message ?: "The Feed Pack could not be read." }
-    }
-    val documents = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
-            attemptPhone {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)?.use {
-                        it.readNBytes(PulseFeedPack.MAX_BYTES + 1)
-                    } ?: error("Could not open the selected file.")
-                }
-            }.onSuccess { previewFile(it) }.onFailure { notice = it.message ?: "Could not read the selected file." }
-        }
-    }
-    val exportDocument = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        val json = exportJson
-        exportJson = null
-        if (uri != null && json != null) scope.launch {
-            attemptPhone {
-                withContext(Dispatchers.IO) {
-                    val output = context.contentResolver.openOutputStream(uri, "wt")
-                        ?: error("Could not open the selected export location.")
-                    output.bufferedWriter(Charsets.UTF_8).use { it.write(json) }
-                }
-            }.onSuccess {
-                showImport = false
-                notice = "Feed Pack definition exported."
-            }.onFailure { notice = it.message ?: "The Feed Pack could not be exported." }
-        }
-    }
-    fun loadDefinition(selected: StoryPhoneActions.FeedPack, use: (String) -> Unit) {
-        if (busy) return
-        busy = true
-        scope.launch {
-            try {
-                attemptPhone { phone.exportFeedPack(target, selected.id) }
-                    .onSuccess { notice = null; use(it) }
-                    .onFailure { notice = it.message ?: "The Feed Pack could not be opened." }
-            } finally {
-                busy = false
-            }
-        }
-    }
-    LazyColumn(Modifier.fillMaxSize().testTag("phone_pulse_feeds"),
-        contentPadding = PaddingValues(start = 12.dp, top = 10.dp, end = 12.dp, bottom = 24.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        item(key = "pulse-masthead") {
-            PulseMasthead(pack, channel, campaignLinked) {
-                androidx.compose.foundation.layout.FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(0.dp)
-                ) {
-                    if (channel != null) {
-                        FilledTonalButton(enabled = !busy, onClick = { composeKind = "post" },
-                            modifier = Modifier.testTag("pulse_new_post")) { Text("Post") }
-                        TextButton(enabled = !busy, onClick = { composeKind = "share" },
-                            modifier = Modifier.testTag("pulse_share_story")) { Text("Share publicly") }
-                    }
-                    if (pack == null) FilledTonalButton(enabled = !busy, onClick = {
-                        writePulse { packId = phone.createDefaultFeed(target); channelId = null }
-                    }, modifier = Modifier.testTag("pulse_create_feed")) { Text("Start a feed") }
-                    TextButton(onClick = { notice = null; showImport = true }) { Text("Feed Packs") }
-                    if (model != null && channel?.publicEvents?.isNotEmpty() == true && channel.canGenerate) {
-                        TextButton(onClick = { selectedEvent = null; showRefresh = true }, modifier = Modifier.testTag("pulse_refresh")) {
-                            Text("Generate feed preview")
-                        }
-                    }
-                }
-            }
-        }
-        if (notice != null) item { PhoneNotice(notice.orEmpty()) }
-        if (pack == null) item { PhoneNotice("Start a feed here or import a Feed Pack for custom platforms and accounts.") }
-        if (feed.size > 1) item(key = "pulse-packs") {
-            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                feed.forEach { option ->
-                    FilterChip(selected = option.id == pack?.id, onClick = { packId = option.id; channelId = null },
-                        label = { Text(option.name) })
-                }
-            }
-        }
-        pack?.let { selected ->
-            if (selected.channels.size > 1) item(key = "pulse-channels") {
-                androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    selected.channels.forEach { option ->
-                        FilterChip(selected = option.id == channel?.id, onClick = { channelId = option.id },
-                            label = { Text(option.name) })
-                    }
-                }
-            }
-        }
-        channel?.let { selected ->
-            item(key = "pulse-tabs") { PulseFeedTabs(feedView) { feedView = it } }
-            if (feedView == PulseFeedView.FOLLOWING) item {
-                OutlinedButton(onClick = { manageFollowing = true }, enabled = selected.accounts.isNotEmpty(),
-                    modifier = Modifier.testTag("pulse_manage_following")) { Text("Manage follows") }
-            }
-            val visible = selected.postsFor(feedView)
-            if (visible.isEmpty()) item {
-                PhoneNotice(when (feedView) {
-                    PulseFeedView.FOR_YOU -> "No posts in this feed yet."
-                    PulseFeedView.FOLLOWING -> "No posts from accounts you follow on this platform."
-                    PulseFeedView.TRENDING -> "No posts have likes or replies on this platform yet."
-                })
-            }
-            items(visible, key = { "post:${pack?.id}:${selected.id}:${it.id}" }) { post ->
-                Card(Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(if (selected.style == "photo_feed") 26.dp else 20.dp),
-                    colors = CardDefaults.cardColors(containerColor = if (selected.style == "bulletin")
-                        MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh),
-                    border = elsewhereCardBorder()) {
-                    Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        PulseMessageHeader(post.byline, PulseMenuItem(post), busy,
-                            model != null && selected.publicEvents.any { it.id == post.generation?.eventId },
-                            onCopy = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(it)) },
-                            onAction = { item, action ->
-                                if (action == "save") saveSelection = item.post to item.reply
-                                else { actionItem = item; messageAction = action }
-                            })
-                        if (post.kind == "rumor") Text("Rumor · unverified", color = MaterialTheme.colorScheme.tertiary)
-                        Text(post.text, style = MaterialTheme.typography.bodyLarge)
-                        androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                            TextButton(enabled = !busy, onClick = {
-                                writePulse { phone.togglePulseLike(target, checkNotNull(pack).id, selected.id, post.id) }
-                            }) { Text(if (post.liked) "Unlike · ${post.likes}" else if (post.likes > 0) "Like · ${post.likes}" else "Like") }
-                            TextButton(enabled = !busy, onClick = { parentPost = post; composeKind = "reply" }) {
-                                PulseReplyGlyph()
-                                Spacer(Modifier.width(4.dp))
-                                Text("Reply")
-                            }
-                            TextButton(enabled = !busy, onClick = { saveSelection = post to null },
-                                modifier = Modifier.testTag("pulse_add_to_story_${post.id}")) { Text("Add to Story") }
-                            if (post.sharedEvent && model != null && selected.canGenerate) {
-                                TextButton(enabled = !busy, onClick = { selectedEvent = post.id; showRefresh = true }) {
-                                    Text("Generate reactions")
-                                }
-                            }
-                        }
-                        post.replies.forEach { reply ->
-                            Surface(
-                                modifier = Modifier.fillMaxWidth().padding(start = 13.dp),
-                                shape = RoundedCornerShape(15.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLow
-                            ) {
-                                Column(Modifier.padding(start = 10.dp, end = 3.dp, bottom = 8.dp)) {
-                                    PulseMessageHeader(reply.byline, PulseMenuItem(post, reply), busy,
-                                        model != null && selected.publicEvents.any { it.id == reply.generation?.eventId },
-                                        onCopy = { clipboard.setText(androidx.compose.ui.text.AnnotatedString(it)) },
-                                        onAction = { item, action ->
-                                            if (action == "save") saveSelection = item.post to item.reply
-                                            else { actionItem = item; messageAction = action }
-                                        })
-                                    if (reply.kind == "rumor") Text("Rumor · unverified", color = MaterialTheme.colorScheme.tertiary)
-                                    Text(reply.text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(end = 7.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if (manageFollowing && pack != null && channel != null) {
-        AlertDialog(onDismissRequest = { if (!busy) manageFollowing = false },
-            title = { Text("Follow accounts") },
-            text = {
-                Column(Modifier.heightIn(max = 310.dp).verticalScroll(rememberScrollState())) {
-                    channel.accounts.forEach { account ->
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.weight(1f).padding(end = 6.dp)) { PulseAccountLabel(account.byline, compact = true) }
-                            Switch(checked = account.following, enabled = !busy,
-                                onCheckedChange = { following ->
-                                    writePulse { phone.setPulseFollowing(target, pack.id, channel.id, account.id, following) }
-                                }, modifier = Modifier.testTag("pulse_follow_${account.id}"))
-                        }
-                    }
-                }
-            },
-            confirmButton = { TextButton(enabled = !busy, onClick = { manageFollowing = false }) { Text("Done") } })
-    }
-    actionItem?.let { item ->
-        val action = messageAction.orEmpty()
-        val close = { actionItem = null; messageAction = null }
-        when (action) {
-            "details" -> AlertDialog(onDismissRequest = close, title = { Text("Generation Details") }, text = {
-                Column(Modifier.heightIn(max = 350.dp).verticalScroll(rememberScrollState())) {
-                    if (item.kind == "persona") Text("Written by your Persona. No model request.")
-                    else if (item.details.isEmpty()) Text("Generation details weren’t recorded for this message.")
-                    else item.details.forEach { (label, value) -> Text("$label: $value") }
-                }
-            }, confirmButton = { TextButton(onClick = close) { Text("Done") } })
-            "edit" -> PulseEditMessageDialog(item, busy, close) { value ->
-                writePulse {
-                    phone.editPulseMessage(target, checkNotNull(pack).id, checkNotNull(channel).id,
-                        item.post.id, item.reply?.id, item.text, value)
-                    close()
-                }
-            }
-            "delete" -> AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text("Delete Message") },
-                text = { Text(if (item.reply == null)
-                    "Remove this post and its replies from this feed? Anything separately saved to Story memory stays there."
-                    else "Remove this reply from the feed? Anything separately saved to Story memory stays there.") },
-                confirmButton = { TextButton(enabled = !busy, onClick = {
-                    writePulse {
-                        phone.editPulseMessage(target, checkNotNull(pack).id, checkNotNull(channel).id,
-                            item.post.id, item.reply?.id, item.text, null)
-                        close()
-                    }
-                }) { Text("Delete") } },
-                dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Cancel") } })
-            "regenerate", "continue" -> AlertDialog(onDismissRequest = { if (!busy) close() },
-                title = { Text(if (action == "continue") "Continue" else "Regenerate") },
-                text = { Text(if (action == "continue")
-                    "Generate one new public follow-up with the Pulse model? This may use OpenRouter credits."
-                else "Replace this AI message if a new reaction is generated successfully? This may use OpenRouter credits.") },
-                confirmButton = { TextButton(enabled = !busy && model != null && item.generation != null, onClick = {
-                    writePulse {
-                        val packId = checkNotNull(pack).id
-                        val platformId = checkNotNull(channel).id
-                        val pending = phone.preparePulseFromMessage(target, packId, platformId, checkNotNull(item.generation))
-                        val result = pulseEngine.generateWithDetails(checkNotNull(model).getModel(), pending.request,
-                            continueFrom = item.text.takeIf { action == "continue" })
-                        if (action == "continue") phone.publishPulse(pending, result.posts, result.details)
-                        else phone.editPulseMessage(target, packId, platformId, item.post.id, item.reply?.id, item.text,
-                            result.posts.single().text, result.details + if (
-                                item.kind == "rumor" || result.posts.single().kind == "rumor"
-                            ) mapOf("_rumor" to "true") else emptyMap(), expectedRevision = pending.revision)
-                        close()
-                    }
-                }) { Text(if (action == "continue") "Continue" else "Regenerate") } },
-                dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Cancel") } })
-        }
-    }
-    if (showRefresh && model != null && pack != null && channel != null) {
-        PulseRefreshDialog(target, pack, channel, phone, model, provider, campaignLinked, selectedEvent,
-            onClose = { showRefresh = false },
-            onPublished = { added ->
-                showRefresh = false
-                revision++
-                notice = if (added == 0) "Those posts are already in this feed." else "Added $added reactions to this feed."
-            })
-    }
-    if (composeKind != null && pack != null && channel != null) {
-        val kind = checkNotNull(composeKind)
-        val replyTo = parentPost
-        PulsePersonaComposer(kind, busy, onClose = { composeKind = null; parentPost = null }) { message, reactToIt ->
-            writePulse {
-                if (kind == "reply") phone.replyAsPersona(target, pack.id, channel.id, checkNotNull(replyTo).id, message)
-                else phone.postAsPersona(target, pack.id, channel.id, message, reactToIt)
-                composeKind = null
-                parentPost = null
-                notice = if (kind == "share") "Shared publicly in this feed." else if (kind == "reply") "Reply posted." else "Posted as your Persona."
-            }
-        }
-    }
-    saveSelection?.let { (post, reply) ->
-        AlertDialog(
-            onDismissRequest = { if (!busy) saveSelection = null },
-            title = { Text("Add to Story") },
-            text = {
-                Column(Modifier.heightIn(max = 310.dp).verticalScroll(rememberScrollState())) {
-                    Text(reply?.text ?: post.text)
-                    Spacer(Modifier.height(8.dp))
-                    Text(if ((reply?.kind ?: post.kind) == "rumor")
-                        "This is saved to this Story as an unverified public rumor, not a fact."
-                    else "This Story can refer to this public post or reply. It won't change World Canon.")
-                }
-            },
-            confirmButton = { TextButton(enabled = !busy && pack != null && channel != null, onClick = {
-                writePulse {
-                    phone.savePulseToStory(target, checkNotNull(pack).id, checkNotNull(channel).id, post.id, reply?.id)
-                    saveSelection = null
-                    notice = "Saved to this Story's memory."
-                }
-            }) { Text("Save to Story") } },
-            dismissButton = { TextButton(enabled = !busy, onClick = { saveSelection = null }) { Text("Cancel") } }
-        )
-    }
-    if (showImport) AlertDialog(
-        onDismissRequest = { showImport = false },
-        title = { Text("World Pulse Feed Packs") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { documents.launch(arrayOf("application/json", "text/json", "text/plain")) }) {
-                    Text("Choose JSON file")
-                }
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(enabled = !busy, onClick = { pasted = StoryPhoneActions.customFeedExample }) {
-                        Text("Start from example")
-                    }
-                    if (pack != null) {
-                        TextButton(enabled = !busy, onClick = { loadDefinition(pack) { pasted = it } }) {
-                            Text("Edit a copy")
-                        }
-                        TextButton(enabled = !busy, onClick = {
-                            loadDefinition(pack) {
-                                exportJson = it
-                                exportDocument.launch("world-pulse.feed-pack.json")
-                            }
-                        }) { Text("Export selected definition") }
-                    }
-                }
-                Text("Edited definitions import as separate packs. Export includes authored public material.")
-                ResourceTextField(pasted, { pasted = it }, "Feed Pack JSON", maxLength = PulseFeedPack.MAX_BYTES)
-                notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = pasted.isNotBlank() && pasted.length <= PulseFeedPack.MAX_BYTES,
-                onClick = { previewFile(pasted.toByteArray(Charsets.UTF_8)) }) { Text("Review JSON") }
-        },
-        dismissButton = { TextButton(onClick = { showImport = false }) { Text("Cancel") } }
-    )
-    preview?.let { reviewed ->
-        val counts = reviewed.content
-        AlertDialog(
-            onDismissRequest = { if (!busy) preview = null },
-            title = { Text("Review ${counts.name}") },
-            text = { Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("${counts.platforms} platforms · ${counts.accounts} accounts")
-                Text(if (campaignLinked) "Platform definitions go to this World. Starter posts go only to this playthrough."
-                    else "Platform definitions and starter posts stay in this Story.")
-                var showPublicSource by remember(reviewed) { mutableStateOf(false) }
-                TextButton(onClick = { showPublicSource = !showPublicSource }) {
-                    Text(if (showPublicSource) "Hide public JSON" else "Review public JSON")
-                }
-                if (showPublicSource) {
-                    PulsePackSourceReview(counts.definitionForReview())
-                }
-                if (counts.starterForReview() != null) Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = includePosts, enabled = !busy, onCheckedChange = { includePosts = it })
-                    Text("Also import the starter feed (${counts.posts} posts, ${counts.replies} replies)")
-                }
-                notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            } },
-            confirmButton = { TextButton(enabled = !busy, onClick = {
-                busy = true
-                scope.launch {
-                    attemptPhone { phone.importReviewedPack(reviewed, includePosts) }.onSuccess { receipt ->
-                        preview = null
-                        pasted = ""
-                        packId = receipt.starterId ?: receipt.templateId
-                        channelId = null
-                        revision++
-                        notice = if (receipt.addedTemplate || receipt.addedStarter) "Feed Pack imported." else "This Feed Pack is already here."
-                    }.onFailure { notice = it.message ?: "The Feed Pack could not be imported." }
-                    busy = false
-                }
-            }) { Text("Import here") } },
-            dismissButton = { TextButton(onClick = { preview = null }, enabled = !busy) { Text("Cancel") } }
-        )
-    }
-}
-
-@Composable
-private fun PulsePersonaComposer(
-    kind: String, busy: Boolean, onClose: () -> Unit, onSubmit: (String, Boolean) -> Unit
-) {
-    var draft by rememberSaveable(kind) { mutableStateOf("") }
-    var publicForReactions by rememberSaveable(kind) { mutableStateOf(kind == "share") }
-    val limit = if (kind == "reply") 1000 else if (publicForReactions) 1600 else 2400
-    AlertDialog(
-        onDismissRequest = { if (!busy) onClose() },
-        title = { Text(when (kind) { "share" -> "Share publicly"; "reply" -> "Reply as your Persona"; else -> "Post as your Persona" }) },
-        text = {
-            Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (kind == "share") Text("Write only what people in the Story are allowed to know. Nothing is copied from the RP.")
-                ResourceTextField(draft, { draft = it }, "Public text", maxLength = limit, enabled = !busy)
-                if (kind == "post") Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(checked = publicForReactions, onCheckedChange = { publicForReactions = it }, enabled = !busy)
-                    Text("Allow me to generate reactions to this post later")
-                }
-                Text("Posting does not make a model request.")
-            }
-        },
-        confirmButton = { TextButton(enabled = !busy && draft.isNotBlank() && draft.length <= limit,
-            onClick = { onSubmit(draft, publicForReactions) }) { Text(if (kind == "reply") "Post reply" else "Publish post") } },
-        dismissButton = { TextButton(enabled = !busy, onClick = onClose) { Text("Cancel") } }
-    )
-}
-
-@Composable
-private fun PulseMessageHeader(
-    title: String, item: PulseMenuItem, busy: Boolean, canGenerate: Boolean,
-    onCopy: (String) -> Unit, onAction: (PulseMenuItem, String) -> Unit
-) {
-    var show by remember { mutableStateOf(false) }
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.weight(1f)) { PulseAccountLabel(title, compact = item.reply != null) }
-        Box {
-            IconButton(onClick = { show = true }, modifier = Modifier.size(48.dp).testTag(
-                "pulse_menu_${item.reply?.id ?: item.post.id}"
-            )) { Icon(Icons.Default.MoreVert, "Message options") }
-            com.example.ui.screens.MessageMenu(
-                expanded = show, onDismiss = { show = false },
-                onCopy = { onCopy(item.text) }, onEdit = { onAction(item, "edit") },
-                onDelete = { onAction(item, "delete") },
-                onRegenerate = if (canGenerate && item.generation != null) ({ onAction(item, "regenerate") }) else null,
-                onContinue = if (canGenerate && item.generation != null) ({ onAction(item, "continue") }) else null,
-                onShowMetadata = { onAction(item, "details") },
-                mutationsEnabled = !busy,
-                onSaveMemory = { onAction(item, "save") }
-            )
-        }
-    }
-}
-
-@Composable
-private fun PulseEditMessageDialog(
-    item: PulseMenuItem, busy: Boolean, close: () -> Unit, onSave: (String) -> Unit
-) {
-    var draft by rememberSaveable(item.post.id, item.reply?.id) { mutableStateOf(item.text) }
-    val limit = if (item.reply != null) 1200 else if (item.post.sharedEvent) 1600 else 2400
-    AlertDialog(onDismissRequest = { if (!busy) close() }, title = { Text("Edit Message") },
-        text = { ResourceTextField(draft, { draft = it }, "Message text", maxLength = limit, enabled = !busy) },
-        confirmButton = { TextButton(enabled = !busy && draft.isNotBlank() && draft.length <= limit, onClick = { onSave(draft) }) { Text("Save") } },
-        dismissButton = { TextButton(enabled = !busy, onClick = close) { Text("Cancel") } })
 }

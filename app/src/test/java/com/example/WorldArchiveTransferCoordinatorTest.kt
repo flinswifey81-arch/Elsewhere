@@ -160,6 +160,13 @@ class WorldArchiveTransferCoordinatorTest {
         } finally { incoming.delete() }
         bank.rename(contact, bankId, "Reference portrait")
         val bankBytes = requireNotNull(bank.read(contact, bankId))
+        val appearance = com.example.phone.PhoneContactMediaStore(context)
+        appearance.setJpeg(chosen, contactId, com.example.phone.PhoneContactMediaStore.Kind.WALLPAPER, secondJpeg)
+        appearance.setJpeg(hidden, contactId, com.example.phone.PhoneContactMediaStore.Kind.WALLPAPER, hiddenJpeg)
+        val music = com.example.phone.PhoneMusicStore(context)
+        val track = com.example.phone.LocalAudioTrack(com.example.phone.phoneMusicHash("old-demo"), "content://private/original",
+            "Evening theme")
+        music.write(sourceWorldId, com.example.phone.PhoneMusicConfig(tracks = listOf(track)))
         val sourceKey = com.example.phonelab.systems.ThreadKey(
             com.example.phonelab.systems.PhoneScope(sourceWorldId, selected.campaignId, player), contactId)
         val hiddenKey = com.example.phonelab.systems.ThreadKey(
@@ -194,6 +201,7 @@ class WorldArchiveTransferCoordinatorTest {
             WorldArchiveEncryptedIO(context.cacheDir).inspectEncrypted(archive.inputStream(), password.toCharArray()).use { verified ->
                 val text = verified.assetFiles.getValue(WorldPhoneArchive.PATH).readText()
                 assertFalse(text.contains("Do not export"))
+                assertFalse(text.contains("content://private/original"))
                 assertFalse(text.contains(android.util.Base64.encodeToString(hiddenJpeg, android.util.Base64.NO_WRAP)))
                 val namespace = "offline-phone-failure-$sessionId"
                 val ids = verified.planNewWorldImport(namespace)
@@ -201,6 +209,7 @@ class WorldArchiveTransferCoordinatorTest {
                 val legacy = org.json.JSONObject(text).apply {
                     put("version", 1)
                     remove("media")
+                    remove("extras")
                     val rows = getJSONObject("rows")
                     val photos = rows.getJSONArray("phone_photo")
                     val old = org.json.JSONArray()
@@ -242,6 +251,8 @@ class WorldArchiveTransferCoordinatorTest {
                 )
                 assertTrue(gallery.snapshot(galleryTarget).photos.isEmpty())
                 assertTrue(gallery.snapshot(galleryTarget).albums.isEmpty())
+                assertNull(appearance.wallpaper(galleryTarget, key.contactId))
+                assertNull(music.readOwnedWorld(rolledBackWorld))
                 assertTrue(bank.entries(ids.get(WorldArchiveIdKind.CHARACTER, contact)).isEmpty())
                 assertArrayEquals(secondJpeg, gallery.read(chosen, galleryId))
                 assertArrayEquals(bankBytes, bank.read(contact, bankId))
@@ -259,6 +270,11 @@ class WorldArchiveTransferCoordinatorTest {
                 assertNotEquals(contact, newCharacter)
                 val target = com.example.phone.StoryPhoneActions.Target(newChat, newPersona)
                 val newContact = "character:$newCharacter"
+                assertArrayEquals(secondJpeg, appearance.wallpaper(target, newContact)?.readBytes())
+                val copiedMusic = requireNotNull(music.readOwnedWorld(result.worldId))
+                assertEquals("Evening theme", copiedMusic.tracks.single().title)
+                assertTrue(copiedMusic.tracks.single().uri.isBlank())
+                assertEquals(track.uri, music.read(sourceWorldId).tracks.single().uri)
                 val copiedGallery = gallery.snapshot(target)
                 assertEquals("Snapshots", copiedGallery.albums.single().name)
                 assertEquals(setOf(albumId), copiedGallery.photos.single().albums)
