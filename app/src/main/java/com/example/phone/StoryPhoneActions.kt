@@ -31,6 +31,7 @@ class StoryPhoneActions(
 ) : AutoCloseable {
     private val phone = PhoneStore(context)
     internal val proactiveSettings = ProactivePhoneSettings(context)
+    private val textDrafts = PhoneAttachmentDrafts(context.applicationContext)
     private val photoBank = CharacterPhotoBank(context.applicationContext)
     private val textIdentity = PhoneTextIdentity(database)
     private val narrativeContext = PhoneNarrativeContext(database)
@@ -53,10 +54,10 @@ class StoryPhoneActions(
         internal val thread: ThreadKey, internal val revision: AppDataRevision,
         internal val regeneration: PhoneStore.Regeneration? = null,
         internal val textContext: PhoneTextContext = PhoneTextContext(),
-        internal val outgoingPhoto: ByteArray? = null,
+        internal val outgoingAttachments: List<ByteArray> = emptyList(),
         internal val contactName: String? = null,
         internal val initiation: Initiation? = null,
-        internal val historyPhotos: Map<String, ByteArray> = emptyMap()
+        internal val historicalAttachments: Map<String, List<ByteArray>> = emptyMap()
     ) {
         internal val portrayal: String get() = textContext.identity.joinToString("\n")
     }
@@ -118,32 +119,88 @@ class StoryPhoneActions(
         phone.readPhoto(state.thread(contactId), state.textChapter(contactId), messageId)
     }
 
-    internal data class GalleryAttachment(
-        val contactId: String, val contactName: String, val messageId: String,
-        val speaker: Speaker, val timestamp: Long
-    )
-
-    /** The newest 100 photos per direction across contacts visible in this Story/chapter. */
-    internal suspend fun galleryAttachments(target: Target): List<GalleryAttachment> = local {
+    internal suspend fun messagePhotos(target: Target, contactId: String, messageId: String): List<PhoneStore.Attachment> = local {
         val state = resolve(target)
-        if (!phone.existsOnDisk()) return@local emptyList()
-        Speaker.entries.flatMap { speaker ->
-            state.available.asSequence().flatMap { contact ->
-                phone.visiblePhotos(state.thread(contact.id), state.textChapter(contact.id), speaker, 100)
-                    .asSequence().map { GalleryAttachment(contact.id, contact.name, it.messageId, speaker, it.timestamp) }
-            }.sortedWith(compareByDescending<GalleryAttachment> { it.timestamp }
-                .thenBy { it.contactId }.thenBy { it.messageId }).take(100).toList()
-        }
+        phone.readPhotos(state.thread(contactId), state.textChapter(contactId), messageId)
     }
 
-    /** Persists the exact outgoing message and its picked attachment, but does not invoke a model. */
+    internal suspend fun messagePhoto(target: Target, contactId: String, messageId: String, attachmentId: String): ByteArray? = local {
+        val state = resolve(target)
+        phone.readPhoto(state.thread(contactId), state.textChapter(contactId), messageId, attachmentId)
+    }
+
+    internal data class GalleryAttachment(
+        val contactId: String, val contactName: String, val messageId: String,
+        val speaker: Speaker, val timestamp: Long, val attachmentId: String
+    )
+    internal class GalleryAttachmentCursor internal constructor(
+        internal val target: Target, internal val chapterId: String, internal val speaker: Speaker,
+        internal val cursors: Map<String, PhoneStore.PhotoCursor>, internal val exhausted: Set<String>
+    )
+    internal data class GalleryAttachmentPage(val attachments: List<GalleryAttachment>, val older: GalleryAttachmentCursor?)
+
+    /** Merge per-thread keyset pages; never load bytes just to enumerate the Gallery. */
+    internal suspend fun galleryAttachmentPage(
+        target: Target, received: Boolean, pageSize: Int, before: GalleryAttachmentCursor? = null
+    ): GalleryAttachmentPage = local {
+        require(pageSize in 1..100)
+        val state = resolve(target)
+        val speaker = if (received) Speaker.CONTACT else Speaker.PERSONA
+        require(before == null || (before.target == target && before.chapterId == state.chapterId && before.speaker == speaker))
+        if (!phone.existsOnDisk()) return@local GalleryAttachmentPage(emptyList(), null)
+        data class Candidate(val contact: Contact, val photo: PhoneStore.VisiblePhoto)
+        val cursors = before?.cursors.orEmpty().toMutableMap()
+        val exhausted = before?.exhausted.orEmpty().toMutableSet()
+        val pages = state.available.filterNot { it.id in exhausted }.associateWith {
+            phone.visiblePhotosPage(state.thread(it.id), state.textChapter(it.id), speaker, pageSize, cursors[it.id])
+        }
+        val selected = pages.flatMap { (contact, page) -> page.photos.map { Candidate(contact, it) } }
+            .sortedWith(compareByDescending<Candidate> { it.photo.timestamp }.thenByDescending { it.photo.sequence }
+                .thenBy { it.photo.position }.thenBy { it.contact.id })
+            .take(pageSize)
+        val consumed = selected.groupBy { it.contact.id }
+        for ((contact, page) in pages) {
+            val taken = consumed[contact.id].orEmpty()
+            taken.lastOrNull()?.let { cursors[contact.id] = it.photo.cursorAfter }
+            if (taken.size == page.photos.size && page.older == null) exhausted += contact.id
+        }
+        val older = GalleryAttachmentCursor(target, state.chapterId, speaker, cursors, exhausted)
+            .takeIf { state.available.any { contact -> contact.id !in exhausted } }
+        GalleryAttachmentPage(selected.map { (contact, photo) ->
+            GalleryAttachment(contact.id, contact.name, photo.messageId, speaker, photo.timestamp, photo.attachmentId)
+        }, older)
+    }
+
+    internal suspend fun galleryAttachments(target: Target): List<GalleryAttachment> =
+        galleryAttachmentPage(target, received = false, pageSize = 100).attachments +
+            galleryAttachmentPage(target, received = true, pageSize = 100).attachments
+
+    internal suspend fun draftPhotos(target: Target, contactId: String): List<ByteArray> = local {
+        resolve(target).thread(contactId)
+        textDrafts.read(target, contactId)
+    }
+
+    internal fun draftRevision(): AppDataRevision = dataCoordinator.captureRevision()
+
+    internal suspend fun saveDraftPhotos(
+        target: Target, contactId: String, photos: List<ByteArray>, revision: AppDataRevision = draftRevision()
+    ) = local(revision) {
+        resolve(target).thread(contactId)
+        textDrafts.write(target, contactId, photos)
+    }
+
+    /** Persists the exact outgoing message and its picked attachments, but does not invoke a model. */
     suspend fun prepareText(
         target: Target, contactId: String, messageId: String, text: String, timestamp: Long, photo: ByteArray? = null
+    ): PendingText = prepareText(target, contactId, messageId, text, timestamp, listOfNotNull(photo))
+
+    suspend fun prepareText(
+        target: Target, contactId: String, messageId: String, text: String, timestamp: Long, photos: List<ByteArray>
     ): PendingText = local {
         val state = resolve(target)
         val thread = register(state, contactId)
         val context = assembleTextContext(target, contactId, text, historical = false)
-        phone.savePersonaText(thread, messageId, state.textChapter(contactId), text, timestamp, photo)
+        phone.savePersonaText(thread, messageId, state.textChapter(contactId), text, timestamp, photos)
         prepareExistingReply(state, target, contactId, messageId, timestamp, context)
     }
 
@@ -160,16 +217,21 @@ class StoryPhoneActions(
 
     internal suspend fun previewText(
         target: Target, contactId: String, draft: String, photo: ByteArray? = null
+    ): PhoneTextInput = previewText(target, contactId, draft, listOfNotNull(photo))
+
+    internal suspend fun previewText(
+        target: Target, contactId: String, draft: String, photos: List<ByteArray>
     ): PhoneTextInput = local {
+        require(photos.size <= PhoneStore.MAX_ATTACHMENTS) { "Attach up to four photos per text." }
         val state = resolve(target)
         val thread = state.thread(contactId)
         val displayName = state.available.first { it.id == contactId }.name
-        val storedBody = draft.takeUnless { it.isBlank() && photo != null } ?: PhonePhotoContract.PHOTO_ONLY
+        val storedBody = draft.takeUnless { it.isBlank() && photos.isNotEmpty() } ?: PhonePhotoContract.PHOTO_ONLY
         val ordinal = state.textChapter(contactId)
-        val request = phone.previewReply(thread, ordinal, displayName, storedBody)
+        val request = phone.previewReply(thread, ordinal, displayName, storedBody, attachmentCount = photos.size)
         PhoneTextInput(request, assembleTextContext(target, contactId, draft, historical = false),
-            outgoingPhoto = photo,
-            historyPhotos = priorTextPhotos(thread, ordinal, request, request.history.last().sourceMessageId))
+            outgoingAttachments = photos.map(ByteArray::copyOf),
+            historicalAttachments = priorTextPhotos(thread, ordinal, request, request.history.last().sourceMessageId))
     }
 
     suspend fun editText(target: Target, contactId: String, expectedMessage: PhoneMessage, text: String) = local {
@@ -192,9 +254,9 @@ class StoryPhoneActions(
         PendingText(target, contactId, source.id, source.timestamp, regeneration.request, state.chapterId,
             thread, dataCoordinator.captureRevision(), regeneration,
             assembleTextContext(target, contactId, source.text, historical = true),
-            outgoingPhoto = phone.readPhoto(thread, state.textChapter(contactId), source.id),
+            outgoingAttachments = phone.readPhotos(thread, state.textChapter(contactId), source.id).map { it.jpeg },
             contactName = state.available.first { it.id == contactId }.name,
-            historyPhotos = priorTextPhotos(thread, state.textChapter(contactId), regeneration.request, source.id))
+            historicalAttachments = priorTextPhotos(thread, state.textChapter(contactId), regeneration.request, source.id))
     }
 
     internal suspend fun configureProactive(target: Target, contactId: String, enabled: Boolean) = local {
@@ -234,7 +296,7 @@ class StoryPhoneActions(
                 "Never reveal that a check-in timer or a nudge caused this text.",
             history.map { row ->
                 PhoneTextRequest.Turn(if (row.speaker == Speaker.PERSONA) PhoneTextRequest.Role.USER else PhoneTextRequest.Role.ASSISTANT,
-                    row.text, sourceMessageId = row.id, hasPhoto = row.hasPhoto)
+                    row.text, sourceMessageId = row.id, hasPhoto = row.hasPhoto, attachmentCount = row.attachmentCount)
             } + PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
                 "[APP EVENT, not a Persona message] This contact may send a short check-in of their own. Start the conversation naturally.")
         )
@@ -253,21 +315,21 @@ class StoryPhoneActions(
             request,
             state.chapterId, thread, dataCoordinator.captureRevision(),
             textContext = context,
-            outgoingPhoto = phone.readPhoto(thread, ordinal, messageId),
+            outgoingAttachments = phone.readPhotos(thread, ordinal, messageId).map { it.jpeg },
             contactName = state.available.first { it.id == contactId }.name,
-            historyPhotos = priorTextPhotos(thread, ordinal, request, messageId))
+            historicalAttachments = priorTextPhotos(thread, ordinal, request, messageId))
     }
 
     /** Use request source IDs, not the current live history or a global photo bank. */
     private fun priorTextPhotos(
         thread: ThreadKey, ordinal: Int, request: PhoneTextRequest, currentMessageId: String?
-    ): Map<String, ByteArray> = request.history.asReversed().asSequence()
+    ): Map<String, List<ByteArray>> = request.history.asReversed().asSequence()
         .filter { it.role == PhoneTextRequest.Role.USER && it.hasPhoto }
         .mapNotNull { it.sourceMessageId }
         .filter { it != currentMessageId }
         .distinct()
-        .take(2)
-        .mapNotNull { id -> phone.readPhoto(thread, ordinal, id)?.let { id to it } }
+        .take(PhoneStore.MAX_ATTACHMENTS)
+        .mapNotNull { id -> phone.readPhotos(thread, ordinal, id).map { it.jpeg }.takeIf { it.isNotEmpty() }?.let { id to it } }
         .toMap()
 
     private suspend fun assembleTextContext(

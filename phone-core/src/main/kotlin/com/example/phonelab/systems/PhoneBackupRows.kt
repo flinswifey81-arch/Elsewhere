@@ -13,6 +13,9 @@ internal object PhoneBackupRows {
     private const val MAX_PHOTO_TRANSPORT_BYTES = 20 * 1024 * 1024
     private const val MAX_ENCODED_PHOTO = (PhoneSentPhoto.MAX_BYTES + 2) / 3 * 4
     private const val PHOTO_TABLE = "phone_photo"
+    private const val GENERATION_TABLE = "phone_generation"
+    private val photoAdditions = setOf("attachment", "position")
+    private val generationAdditions = setOf("current_images", "historical_images")
     private const val KEYS = "world campaign persona contact"
     private const val ORDER = "world,campaign,persona,contact"
     private data class Table(val name: String, val columns: List<String>, val order: String)
@@ -23,11 +26,11 @@ internal object PhoneBackupRows {
         table("phone_text", "seq id chapter speaker body stamp", "seq"),
         table("phone_carry", "id dest body chapter", "rowid"),
         table("phone_source", "carry message position"),
-        table("phone_generation", "message requested resolved provider prompt completion total reasoning cached cost finish duration"),
-        table(PHOTO_TABLE, "message jpeg")
+        table(GENERATION_TABLE, "message requested resolved provider prompt completion total reasoning cached cost finish duration current_images historical_images"),
+        table(PHOTO_TABLE, "message attachment position jpeg", "$ORDER,message,position")
     )
-    private val intFields = setOf("seq", "chapter", "stamp", "position", "prompt", "completion", "total", "reasoning", "cached", "duration")
-    private val optional = setOf("requested", "resolved", "provider", "prompt", "completion", "total", "reasoning", "cached", "cost", "finish", "duration")
+    private val intFields = setOf("seq", "chapter", "stamp", "position", "prompt", "completion", "total", "reasoning", "cached", "duration", "current_images", "historical_images")
+    private val optional = setOf("requested", "resolved", "provider", "prompt", "completion", "total", "reasoning", "cached", "cost", "finish", "duration", "current_images", "historical_images")
 
     fun empty() = JSONObject().apply { tables.forEach { put(it.name, JSONArray()) } }
 
@@ -84,12 +87,23 @@ internal object PhoneBackupRows {
             repeat(items.length()) { i ->
                 require(++count <= MAX_ROWS) { "Phone backup has too many saved records." }
                 val row = items.getJSONObject(i)
-                require(row.keys().asSequence().toSet() == table.columns.toSet()) { "Unknown Phone backup field." }
+                val fields = row.keys().asSequence().toSet()
+                val full = table.columns.toSet()
+                val legacyFields = when (table.name) {
+                    PHOTO_TABLE -> full - photoAdditions
+                    GENERATION_TABLE -> full - generationAdditions
+                    else -> full
+                }
+                require(fields == full || fields == legacyFields) { "Unknown Phone backup field." }
                 val key = ThreadKey(PhoneScope(row.typedString("world"), row.typedString("campaign"), row.typedString("persona")), row.typedString("contact"))
                 require(allowed(key)) { "Phone backup refers to an unrelated Story, Campaign or Persona." }
                 val values = ContentValues()
                 table.columns.forEach { field ->
-                    val value = row.get(field)
+                    val value = if (field in fields) row.get(field) else when (field) {
+                        "attachment" -> "legacy-photo"
+                        "position" -> 0
+                        else -> JSONObject.NULL
+                    }
                     when {
                         value == JSONObject.NULL -> {
                             require(field in optional)
@@ -101,7 +115,8 @@ internal object PhoneBackupRows {
                             require(when (field) {
                                 "seq" -> n > 0
                                 "chapter" -> n in 1..Int.MAX_VALUE.toLong()
-                                "position" -> n in 0..31
+                                "position" -> if (table.name == PHOTO_TABLE) n in 0 until PhoneStore.MAX_ATTACHMENTS.toLong() else n in 0..31
+                                "current_images", "historical_images" -> n in 0..PhoneStore.MAX_ATTACHMENTS.toLong()
                                 "stamp", "duration" -> n >= 0
                                 else -> n in 0..Int.MAX_VALUE.toLong()
                             }) { "Invalid Phone number." }
@@ -121,7 +136,7 @@ internal object PhoneBackupRows {
                             values.put(field, value.toDouble())
                         }
                         else -> {
-                            val text = row.typedString(field)
+                            val text = value as? String ?: throw IllegalArgumentException("Invalid Phone backup string.")
                             require('\u0000' !in text)
                             when (field) {
                                 "name" -> boundedText(text, 120)
@@ -137,6 +152,13 @@ internal object PhoneBackupRows {
                         }
                     }
                 }
+                if (table.name == GENERATION_TABLE) {
+                    val current = values.getAsInteger("current_images")
+                    val historical = values.getAsInteger("historical_images")
+                    require((current ?: 0) + (historical ?: 0) <= PhoneStore.MAX_ATTACHMENTS) {
+                        "Invalid Phone generation image total."
+                    }
+                }
                 if (table.name == PHOTO_TABLE) {
                     val live = db.rawQuery(
                         "SELECT 1 FROM phone_text WHERE world=? AND campaign=? AND persona=? AND contact=? AND id=? AND body<>''",
@@ -147,6 +169,11 @@ internal object PhoneBackupRows {
                 db.insertOrThrow(table.name, null, values)
             }
         }
+        require(!db.rawQuery(
+            "SELECT 1 FROM phone_photo GROUP BY world,campaign,persona,contact,message " +
+                "HAVING min(position)<>0 OR max(position)<>count(*)-1 LIMIT 1",
+            null
+        ).use { it.moveToFirst() }) { "Invalid Phone attachment order." }
     }
 
     private fun JSONObject.typedString(name: String): String = get(name) as? String

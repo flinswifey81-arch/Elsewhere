@@ -5,6 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.net.Uri
+import com.example.domain.provider.ProviderImageLimits
 import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.AppDataRevision
 import kotlinx.coroutines.Dispatchers
@@ -98,44 +99,81 @@ internal class PhoneGalleryStore(context: Context) {
     suspend fun saveCopy(target: StoryPhoneActions.Target, jpeg: ByteArray, title: String): String =
         save(target, jpeg.copyOf(), title, coordinator.captureRevision())
 
+    /** Save independent Gallery copies as one transaction, preserving input order. */
+    suspend fun saveCopies(target: StoryPhoneActions.Target, images: List<ByteArray>, title: String): List<String> {
+        require(images.size in 1..ProviderImageLimits.MAX_IMAGES) { "Choose up to four photos." }
+        val revision = coordinator.captureRevision()
+        val copies = images.map { it.copyOf().also(::requireJpeg) }
+        val key = owner(target)
+        val label = photoLabel(title)
+        return disk(revision) { db -> db.atomic { copies.map { db.savePhoto(key, it, label) } } }
+    }
+
     private suspend fun save(target: StoryPhoneActions.Target, jpeg: ByteArray, title: String, revision: AppDataRevision): String {
+        requireJpeg(jpeg)
+        val key = owner(target)
+        val label = photoLabel(title)
+        return disk(revision) { db -> db.atomic { db.savePhoto(key, jpeg, label) } }
+    }
+
+    private fun requireJpeg(jpeg: ByteArray) {
         require(jpeg.size in 4..CharacterPhotoBank.MAX_JPEG_BYTES &&
             jpeg[0] == 0xff.toByte() && jpeg[1] == 0xd8.toByte() &&
             jpeg[jpeg.size - 2] == 0xff.toByte() && jpeg.last() == 0xd9.toByte()) { "Choose a valid Phone photo." }
-        val key = owner(target)
+    }
+
+    private fun photoLabel(title: String): String =
+        title.filterNot(Char::isISOControl).trim().take(80).ifBlank { "Photo" }
+
+    private fun SQLiteDatabase.savePhoto(key: String, jpeg: ByteArray, label: String): String {
         val digest = hash(jpeg)
-        val label = title.filterNot(Char::isISOControl).trim().take(80).ifBlank { "Photo" }
-        return disk(revision) { db ->
-            db.atomic {
-                val existing = db.rawQuery("SELECT id FROM photo WHERE owner=? AND digest=?", arrayOf(key,digest)).use {
-                    if (it.moveToFirst()) it.getString(0) else null
-                }
-                if (existing != null) existing else {
-                    require(db.count("SELECT count(*) FROM photo WHERE owner=?", arrayOf(key)) < MAX_PHOTOS) {
-                        "This phone can save up to $MAX_PHOTOS photos. Remove a saved copy first."
-                    }
-                    require(db.count("SELECT count(*) FROM photo") < MAX_TOTAL_PHOTOS) {
-                        "Phone Gallery storage is full across your phones."
-                    }
-                    val id = UUID.randomUUID().toString()
-                    db.insertOrThrow("photo", null, ContentValues().apply {
-                        put("owner", key); put("id", id); put("digest", digest); put("title", label)
-                        put("stamp", System.currentTimeMillis()); put("jpeg", jpeg)
-                    })
-                    id
-                }
-            }
+        rawQuery("SELECT id FROM photo WHERE owner=? AND digest=?", arrayOf(key, digest)).use {
+            if (it.moveToFirst()) return it.getString(0)
+        }
+        require(count("SELECT count(*) FROM photo WHERE owner=?", arrayOf(key)) < MAX_PHOTOS) {
+            "This phone can save up to $MAX_PHOTOS photos. Remove a saved copy first."
+        }
+        require(count("SELECT count(*) FROM photo") < MAX_TOTAL_PHOTOS) {
+            "Phone Gallery storage is full across your phones."
+        }
+        return UUID.randomUUID().toString().also { id ->
+            insertOrThrow("photo", null, ContentValues().apply {
+                put("owner", key); put("id", id); put("digest", digest); put("title", label)
+                put("stamp", System.currentTimeMillis()); put("jpeg", jpeg)
+            })
         }
     }
 
-    suspend fun favorite(target: StoryPhoneActions.Target, id: String, value: Boolean) = disk { db ->
-        check(db.update("photo", ContentValues().apply { put("favorite", if (value) 1 else 0) },
-            "owner=? AND id=?", arrayOf(owner(target), id)) == 1) { "This photo is no longer saved." }
-    }
+    suspend fun favorite(target: StoryPhoneActions.Target, id: String, value: Boolean) =
+        favorite(target, listOf(id), value)
+
+    suspend fun favorite(target: StoryPhoneActions.Target, ids: Collection<String>, value: Boolean) =
+        editSelected(target, ids) { db, key, id ->
+            check(db.update("photo", ContentValues().apply { put("favorite", if (value) 1 else 0) },
+                "owner=? AND id=?", arrayOf(key, id)) == 1) { "This photo is no longer saved." }
+        }
 
     suspend fun remove(target: StoryPhoneActions.Target, id: String) = disk { db ->
         db.delete("photo", "owner=? AND id=?", arrayOf(owner(target), id))
         Unit
+    }
+
+    suspend fun remove(target: StoryPhoneActions.Target, ids: Collection<String>) =
+        editSelected(target, ids) { db, key, id ->
+            check(db.delete("photo", "owner=? AND id=?", arrayOf(key, id)) == 1) { "This photo is no longer saved." }
+        }
+
+    private suspend fun editSelected(
+        target: StoryPhoneActions.Target,
+        ids: Collection<String>,
+        action: (SQLiteDatabase, String, String) -> Unit
+    ) {
+        val selected = ids.distinct()
+        require(selected.size in 1..MAX_PHOTOS) { "Select saved photos first." }
+        disk { db ->
+            val key = owner(target)
+            db.atomic { selected.forEach { id -> action(db, key, id) } }
+        }
     }
 
     suspend fun createAlbum(target: StoryPhoneActions.Target, name: String): String {
@@ -176,32 +214,51 @@ internal class PhoneGalleryStore(context: Context) {
         Unit
     }
 
-    suspend fun setMembership(target: StoryPhoneActions.Target, photo: String, album: String, include: Boolean) = disk { db ->
-        val key = owner(target)
-        db.atomic {
-            require(db.count("SELECT count(*) FROM photo WHERE owner=? AND id=?", arrayOf(key,photo)) == 1 &&
-                db.count("SELECT count(*) FROM album WHERE owner=? AND id=?", arrayOf(key,album)) == 1) { "Photo or album is unavailable on this phone." }
-            if (include) db.insertWithOnConflict("membership", null, ContentValues().apply {
-                put("owner", key); put("photo", photo); put("album", album)
-            }, SQLiteDatabase.CONFLICT_IGNORE)
-            else db.delete("membership", "owner=? AND photo=? AND album=?", arrayOf(key,photo,album))
-            Unit
+    suspend fun setMembership(target: StoryPhoneActions.Target, photo: String, album: String, include: Boolean) =
+        setMembership(target, listOf(photo), album, include)
+
+    suspend fun setMembership(
+        target: StoryPhoneActions.Target, photos: Collection<String>, album: String, include: Boolean
+    ) = editSelected(target, photos) { db, key, photo ->
+        require(db.count("SELECT count(*) FROM photo WHERE owner=? AND id=?", arrayOf(key, photo)) == 1 &&
+            db.count("SELECT count(*) FROM album WHERE owner=? AND id=?", arrayOf(key, album)) == 1) {
+            "Photo or album is unavailable on this phone."
         }
+        if (include) db.insertWithOnConflict("membership", null, ContentValues().apply {
+            put("owner", key); put("photo", photo); put("album", album)
+        }, SQLiteDatabase.CONFLICT_IGNORE)
+        else db.delete("membership", "owner=? AND photo=? AND album=?", arrayOf(key, photo, album))
+        Unit
     }
 
     /** Opaque owner keys are the existing exact Story-and-Persona namespace, including dormant phones. */
-    suspend fun archive(saveImage: (ArchivedPhoto, ByteArray) -> Unit): Archive = disk { db ->
+    fun ownerFor(target: StoryPhoneActions.Target): String = owner(target)
+
+    suspend fun archive(saveImage: (ArchivedPhoto, ByteArray) -> Unit): Archive = archiveScope(null, saveImage)
+
+    suspend fun archiveScope(allowedOwners: Set<String>?, saveImage: (ArchivedPhoto, ByteArray) -> Unit): Archive = disk { db ->
         val albums = db.rawQuery("SELECT owner,id,name FROM album ORDER BY owner,id", null).use { rows ->
-            buildList { while (rows.moveToNext()) add(ArchivedAlbum(rows.getString(0), Album(rows.getString(1), rows.getString(2)))) }
+            buildList {
+                while (rows.moveToNext()) {
+                    val key = rows.getString(0)
+                    if (allowedOwners == null || key in allowedOwners) add(ArchivedAlbum(key, Album(rows.getString(1), rows.getString(2))))
+                }
+            }
         }
         val memberships = mutableMapOf<Pair<String, String>, MutableSet<String>>()
         db.rawQuery("SELECT owner,photo,album FROM membership ORDER BY owner,photo,album", null).use { rows ->
-            while (rows.moveToNext()) memberships.getOrPut(rows.getString(0) to rows.getString(1)) { linkedSetOf() }.add(rows.getString(2))
+            while (rows.moveToNext()) {
+                val key = rows.getString(0)
+                if (allowedOwners == null || key in allowedOwners) {
+                    memberships.getOrPut(key to rows.getString(1)) { linkedSetOf() }.add(rows.getString(2))
+                }
+            }
         }
         val photos = db.rawQuery("SELECT owner,id,title,stamp,favorite,jpeg FROM photo ORDER BY owner,id", null).use { rows ->
             buildList {
                 while (rows.moveToNext()) {
                     val owner = rows.getString(0)
+                    if (allowedOwners != null && owner !in allowedOwners) continue
                     val id = rows.getString(1)
                     val photo = ArchivedPhoto(owner, Photo(id, rows.getString(2), rows.getLong(3),
                         rows.getInt(4) != 0, memberships[owner to id].orEmpty()))
@@ -213,10 +270,43 @@ internal class PhoneGalleryStore(context: Context) {
         Archive(albums, photos)
     }
 
-    suspend fun replaceArchive(archive: Archive, image: (ArchivedPhoto) -> ByteArray) = disk { db ->
+    suspend fun replaceArchive(archive: Archive, image: (ArchivedPhoto) -> ByteArray) =
+        writeArchive(archive, image, replace = true)
+
+    suspend fun appendArchive(archive: Archive, image: (ArchivedPhoto) -> ByteArray) =
+        writeArchive(archive, image, replace = false)
+
+    suspend fun hasArchiveOwners(owners: Set<String>): Boolean = disk { db ->
+        owners.any {
+            db.count("SELECT count(*) FROM photo WHERE owner=?", arrayOf(it)) != 0 ||
+                db.count("SELECT count(*) FROM album WHERE owner=?", arrayOf(it)) != 0
+        }
+    }
+
+    suspend fun removeArchiveOwners(owners: Set<String>) = disk { db ->
         db.atomic {
-            db.delete("photo", null, null)
-            db.delete("album", null, null)
+            owners.forEach {
+                db.delete("photo", "owner=?", arrayOf(it))
+                db.delete("album", "owner=?", arrayOf(it))
+            }
+        }
+    }
+
+    private suspend fun writeArchive(archive: Archive, image: (ArchivedPhoto) -> ByteArray, replace: Boolean) = disk { db ->
+        db.atomic {
+            if (replace) {
+                db.delete("photo", null, null)
+                db.delete("album", null, null)
+            } else {
+                val owners = (archive.albums.map { it.owner } + archive.photos.map { it.owner }).toSet()
+                require(owners.none {
+                    db.count("SELECT count(*) FROM photo WHERE owner=?", arrayOf(it)) != 0 ||
+                        db.count("SELECT count(*) FROM album WHERE owner=?", arrayOf(it)) != 0
+                }) { "A selected World Gallery would overwrite existing photos or albums." }
+                require(db.count("SELECT count(*) FROM photo") + archive.photos.size <= MAX_TOTAL_PHOTOS) {
+                    "Free space in Gallery before importing this World."
+                }
+            }
             for ((owner, album) in archive.albums) db.insertOrThrow("album", null, ContentValues().apply {
                 put("owner", owner); put("id", album.id); put("name", album.name)
             })

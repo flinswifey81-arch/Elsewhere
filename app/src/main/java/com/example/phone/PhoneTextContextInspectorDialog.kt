@@ -64,6 +64,9 @@ internal fun PhoneTextContextInspectorDialog(
                                 if (routing.preferredEndpoints.isNotEmpty()) {
                                     Text("Preferred: ${routing.preferredEndpoints.joinToString()}")
                                 }
+                                if (result.currentImageCount + result.historicalImageCount > 0) {
+                                    Text("Image input: ${result.currentImageCount} current, ${result.historicalImageCount} earlier")
+                                }
                                 Text("Estimated input: ${result.estimatedInputTokens} tokens")
                                 result.inputCeilingTokens?.let { Text("Input budget: $it tokens") }
                                 result.options.maxTokens?.let { Text("Reply limit: $it tokens") }

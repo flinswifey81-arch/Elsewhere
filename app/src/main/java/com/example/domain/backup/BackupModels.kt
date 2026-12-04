@@ -41,7 +41,8 @@ enum class BackupFileKind {
     PHONE_PULSE,
     PHONE_WALLPAPER,
     PHONE_GALLERY_PHOTO,
-    CHARACTER_PHOTO_BANK
+    CHARACTER_PHOTO_BANK,
+    PHONE_CONTACT_MEDIA
 }
 
 @JsonClass(generateAdapter = true)

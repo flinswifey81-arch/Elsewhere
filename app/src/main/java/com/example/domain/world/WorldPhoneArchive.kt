@@ -19,7 +19,7 @@ internal object WorldPhoneArchive {
     private val identityFields = setOf("world", "campaign", "persona", "contact")
     private val rowTables = listOf("phone_contact", "phone_text", "phone_carry", "phone_source", "phone_generation", "phone_photo")
 
-    fun capture(context: Context, state: WorldArchiveStateV1): String? {
+    suspend fun capture(context: Context, state: WorldArchiveStateV1): String? {
         val scope = Scopes(state)
         val rows = PhoneStore(context).use { it.exportBackupRows { thread -> scope.accepts(thread) } }
         filterPhotos(rows, scope, strict = false)
@@ -33,11 +33,16 @@ internal object WorldPhoneArchive {
                 if (sliced != "{}") pulse.put(oldWorld, sliced)
             }
         }
-        if (rows.getJSONArray("phone_contact").length() == 0 && pulse.length() == 0) return null
-        return JSONObject().put("version", 1).put("rows", rows).put("pulse", pulse).toString()
+        val media = WorldPhoneMediaArchive.capture(context, state)
+        if (rows.getJSONArray("phone_contact").length() == 0 && pulse.length() == 0 && media == null) return null
+        return JSONObject().put("version", 2).put("rows", rows).put("pulse", pulse)
+            .put("media", media ?: JSONObject.NULL).toString()
     }
 
-    data class Projection(val rows: JSONObject, val keys: Set<ThreadKey>, val pulse: Map<String, String>)
+    data class Projection(
+        val rows: JSONObject, val keys: Set<ThreadKey>, val pulse: Map<String, String>,
+        val media: WorldPhoneMediaArchive.Projection?
+    )
 
     fun validateAndRemap(
         context: Context,
@@ -48,8 +53,13 @@ internal object WorldPhoneArchive {
     ): Projection {
         require(PulseJson.parse(raw) is Map<*, *>) { "Invalid World Phone history." }
         val payload = JSONObject(raw)
-        require(payload.keys().asSequence().toSet() == setOf("version", "rows", "pulse") &&
-            payload.get("version") == 1) { "Unsupported World Phone archive version." }
+        val version = payload.get("version")
+        val fields = setOf("version", "rows", "pulse")
+        require(when (version) {
+            1 -> payload.keys().asSequence().toSet() == fields
+            2 -> payload.keys().asSequence().toSet() == fields + "media"
+            else -> false
+        }) { "Unsupported World Phone archive version." }
         val scopes = Scopes(source)
         val oldRows = payload.getJSONObject("rows")
         PhoneStore(context).use { it.validateBackupRows(oldRows) { key -> scopes.accepts(key) } }
@@ -96,7 +106,8 @@ internal object WorldPhoneArchive {
             }
             newScope to projectPulse(archivedPulse.get(oldScope) as String, newCampaigns, personaMap, strictScope = true)
         }
-        return Projection(remapped, keys, pulse)
+        val media = if (version == 2 && !payload.isNull("media")) WorldPhoneMediaArchive.remap(context, source, plan, payload.getJSONObject("media")) else null
+        return Projection(remapped, keys, pulse, media)
     }
 
     /** A matching contact alone does not admit pictures sent in an unselected/deleted chapter. */

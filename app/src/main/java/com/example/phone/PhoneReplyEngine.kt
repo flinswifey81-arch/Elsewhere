@@ -19,6 +19,10 @@ internal class PhoneReplyEngine(
         target: StoryPhoneActions.Target, contactId: String, text: String, photo: ByteArray? = null
     ): PhoneTextInspection = inspect(target, phone.previewText(target, contactId, text, photo))
 
+    suspend fun inspectDraft(
+        target: StoryPhoneActions.Target, contactId: String, text: String, photos: List<ByteArray>
+    ): PhoneTextInspection = inspect(target, phone.previewText(target, contactId, text, photos))
+
     suspend fun inspectRetry(target: StoryPhoneActions.Target, contactId: String, pendingId: String): PhoneTextInspection =
         inspectPending(phone.retryText(target, contactId, pendingId))
 
@@ -28,9 +32,9 @@ internal class PhoneReplyEngine(
 
     private suspend fun inspectPending(pending: StoryPhoneActions.PendingText): PhoneTextInspection =
         inspect(pending.target, PhoneTextInput(pending.request, pending.textContext,
-            pending.regeneration?.continuation == true, pending.outgoingPhoto,
+            pending.regeneration?.continuation == true,
             doubleText = !pending.textContext.historical, initiating = pending.initiation != null,
-            historyPhotos = pending.historyPhotos))
+            outgoingAttachments = pending.outgoingAttachments, historicalAttachments = pending.historicalAttachments))
 
     private suspend fun inspect(target: StoryPhoneActions.Target, input: PhoneTextInput): PhoneTextInspection {
         val settings = requireNotNull(chats.getEffectiveChatSettings(target.chatId)) {
@@ -41,12 +45,12 @@ internal class PhoneReplyEngine(
         }
         val model = settings.selectedModelId ?: "openrouter/auto"
         val outgoingIndex = input.request.history.lastIndex - if (input.continuation) 2 else 0
-        val attached = input.outgoingPhoto != null
-        val expectedPhoto = !input.initiating && input.request.history.getOrNull(outgoingIndex)?.hasPhoto == true
-        check(!expectedPhoto || attached) {
-            "The saved photo could not be read. No reply request was sent. Check the attachment before retrying."
+        val attached = input.currentImages.isNotEmpty()
+        val expectedCount = if (input.initiating) 0 else input.request.history.getOrNull(outgoingIndex)?.attachmentCount ?: 0
+        check(expectedCount == input.currentImages.size) {
+            "One or more saved photos could not be read. No reply request was sent. Check the attachments before retrying."
         }
-        val capability = if (attached || input.historyPhotos.isNotEmpty()) provider.supportsImageInput(model) else null
+        val capability = if (attached || input.hasHistoricalImages) provider.supportsImageInput(model) else null
         if (attached) when (capability) {
             true -> Unit
             false -> throw UnsupportedImageModelException(model)
@@ -124,7 +128,9 @@ internal class PhoneReplyEngine(
                 cachedTokens = metadata?.cachedTokens,
                 reportedCost = metadata?.reportedCost,
                 finishReason = finishReason,
-                durationMs = metadata?.generationTimeMs ?: (SystemClock.elapsedRealtime() - started)
+                durationMs = metadata?.generationTimeMs ?: (SystemClock.elapsedRealtime() - started),
+                currentImageCount = assembled.currentImageCount,
+                historicalImageCount = assembled.historicalImageCount
             ), photoSelection = result.selection, secondText = result.secondText
         )
         return replyId

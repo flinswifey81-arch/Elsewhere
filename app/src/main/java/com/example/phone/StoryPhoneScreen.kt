@@ -107,7 +107,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     }
     val persona = candidates.orEmpty().singleOrNull() ?: candidates.orEmpty().find { it.first == personaId }
     val target = persona?.let { StoryPhoneActions.Target(chatId, it.first) }
-    var galleryShare by remember(target) { mutableStateOf<Pair<String, ByteArray>?>(null) }
+    var galleryShare by remember(target) { mutableStateOf<Pair<String, List<ByteArray>>?>(null) }
     val appearanceScope = rememberCoroutineScope()
     var look by remember(target?.personaId) { mutableStateOf(target?.let { phoneAppearance.read(it.personaId) } ?: PhoneLook()) }
     fun updateLook(newLook: PhoneLook) {
@@ -123,6 +123,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
     val contact = inbox?.contacts?.find { it.id == contactId }
     val editingContact = inbox?.contacts?.find { it.id == editContactId }
     val contactStore = remember(context.applicationContext) { PhoneContactPreferencesStore(context.applicationContext) }
+    val contactMedia = remember(context.applicationContext) { PhoneContactMediaStore(context.applicationContext) }
     var preferencesRevision by remember { mutableIntStateOf(0) }
     val contactPreferences = remember(target, inbox, preferencesRevision) {
         if (target == null) emptyMap()
@@ -183,13 +184,21 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
         }
     }
     val portraitRepo = app.profileImageRepository
-    fun portrait(row: StoryPhoneActions.Contact): File? = when {
-        row.id.startsWith("character:") -> portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, row.id.substringAfter(':'))
-        row.id.startsWith("npc:") -> portraitRepo?.resolveImage(ProfileImageKind.NPC, row.id.substringAfter(':'))
-        row.linkedPortraitId != null -> portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, row.linkedPortraitId)
-        else -> null
+    fun portrait(row: StoryPhoneActions.Contact): File? {
+        target?.let { contactMedia.portrait(it, row.id) }?.let { return it }
+        val portrait = when {
+            row.id.startsWith("character:") -> portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, row.id.substringAfter(':'))
+            row.id.startsWith("npc:") -> portraitRepo?.resolveImage(ProfileImageKind.NPC, row.id.substringAfter(':'))
+            else -> null
+        }
+        return portrait ?: row.linkedPortraitId?.let { portraitRepo?.resolveImage(ProfileImageKind.CHARACTER, it) }
     }
-    val contactPortrait = remember(contact?.id, contact?.linkedPortraitId, inboxRevision) { contact?.let(::portrait) }
+    val contactPortrait = remember(target, contact?.id, contact?.linkedPortraitId, inboxRevision, preferencesRevision) {
+        contact?.let(::portrait)
+    }
+    val contactWallpaper = remember(target, contact?.id, preferencesRevision) {
+        if (target != null && contact != null) contactMedia.wallpaper(target, contact.id) else null
+    }
     val drafts = rememberSaveableStateHolder()
     val replyEngine = remember(app, phone) { PhoneReplyEngine(app.chatRepository, app.modelProvider, phone) }
     fun back() {
@@ -261,14 +270,16 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                             onSave = { alias, pinned ->
                                 updateContact(editingContact.id) { it.copy(alias = alias, pinned = pinned) }
                                 editContactId = null
-                            }, onCancel = { editContactId = null })
+                            }, onCancel = { editContactId = null }, target = target, mediaStore = contactMedia,
+                            onMediaChanged = { preferencesRevision++ })
                     }
                     contact != null -> drafts.SaveableStateProvider("${target.personaId}:${contact.id}") {
                         PhoneThread(target, persona.second, contact, phone, replyEngine, inbox.campaignLinked,
                             displayName = savedName(contact),
+                            wallpaper = contactWallpaper,
                             onReadPosition = { position -> updateContact(contact.id) { it.markRead(position) } },
                             onContactDetails = { editContactId = contact.id },
-                            sharedPhoto = galleryShare?.takeIf { it.first == contact.id }?.second,
+                            sharedPhotos = galleryShare?.takeIf { it.first == contact.id }?.second,
                             onSharedPhotoAccepted = { galleryShare = null })
                     }
                     section == "texts" || section == "contacts" -> Column(Modifier.fillMaxSize()) {
@@ -304,7 +315,7 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                     items(contacts, key = { it.id }) { row ->
-                                        val image = remember(row.id, row.linkedPortraitId, inboxRevision) { portrait(row) }
+                                        val image = remember(target, row.id, row.linkedPortraitId, inboxRevision, preferencesRevision) { portrait(row) }
                                         Surface(onClick = { contactId = row.id }, shape = RoundedCornerShape(20.dp),
                                             color = MaterialTheme.colorScheme.surface,
                                             modifier = Modifier.fillMaxWidth().testTag("phone_contact_${row.id}")) {
@@ -321,7 +332,11 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                                                     } else if (!directoryOnly) row.latest?.let { latest ->
                                                         Text((if (latest.speaker == Speaker.PERSONA) "You: " else "") +
-                                                            (if (latest.hasPhoto && latest.text == PhonePhotoContract.PHOTO_ONLY) "Photo" else latest.text),
+                                                            (when {
+                                                                latest.text != PhonePhotoContract.PHOTO_ONLY || !latest.hasPhoto -> latest.text
+                                                                latest.attachmentCount == 1 -> "Photo"
+                                                                else -> "${latest.attachmentCount} photos"
+                                                            }),
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                             maxLines = 1, overflow = TextOverflow.Ellipsis,
                                                             fontWeight = if (unread(row)) FontWeight.SemiBold else FontWeight.Normal,
@@ -358,10 +373,14 @@ internal fun StoryPhoneScreen(chatId: String, app: AppContainer, phone: StoryPho
                                 look = phoneAppearance.read(target.personaId).copy(photoRevision = revision)
                             },
                             onShare = { id, bytes ->
-                                galleryShare = id to bytes
+                                galleryShare = id to listOf(bytes)
                                 section = "texts"
                                 contactId = id
-                            }, inboxRevision = inboxRevision)
+                            }, inboxRevision = inboxRevision, onShareMultiple = { id, images ->
+                                galleryShare = id to images
+                                section = "texts"
+                                contactId = id
+                            })
                     }
                     section == "music" && musicConfig.visible -> key(musicWorldId) {
                         PhoneMusicPage(musicConfig, playbackState, ::updateMusic,
@@ -584,7 +603,7 @@ private fun PhoneAvatar(name: String, image: File?, size: Dp = 46.dp, header: Bo
     Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = modifier) {
         Box(contentAlignment = Alignment.Center) {
             Text(name.firstOrNull()?.uppercase().orEmpty(), color = MaterialTheme.colorScheme.onPrimaryContainer)
-            if (image != null) PhoneLocalImage(image, Modifier.fillMaxSize().clip(CircleShape))
+            if (image != null) PhoneLocalImage(image, Modifier.fillMaxSize().clip(CircleShape), image.lastModified())
         }
     }
 }
@@ -625,7 +644,7 @@ private fun PhoneNotice(text: String) {
 }
 
 private sealed interface PhoneTextPreview {
-    data class Draft(val text: String, val photo: ByteArray? = null) : PhoneTextPreview
+    data class Draft(val text: String, val photos: List<ByteArray>) : PhoneTextPreview
     data class Retry(val id: String) : PhoneTextPreview
     data class History(val replyId: String, val continueReply: Boolean = false) : PhoneTextPreview
 }
@@ -641,8 +660,9 @@ internal fun PhoneThread(
     displayName: String = contact.name,
     onReadPosition: (PhoneStore.MessagePosition) -> Unit = {},
     onContactDetails: (() -> Unit)? = null,
-    sharedPhoto: ByteArray? = null,
-    onSharedPhotoAccepted: () -> Unit = {}
+    sharedPhotos: List<ByteArray>? = null,
+    onSharedPhotoAccepted: () -> Unit = {},
+    wallpaper: File? = null
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -670,28 +690,58 @@ internal fun PhoneThread(
     var mutationRunning by remember { mutableStateOf(false) }
     var detailsFor by remember { mutableStateOf<PhoneMessage?>(null) }
     var inspection by remember(target, contact.id) { mutableStateOf<PhoneTextPreview?>(null) }
-    var pickedPhoto by remember(target, contact.id) { mutableStateOf<ByteArray?>(null) }
-    var viewingPhoto by remember(target, contact.id) { mutableStateOf<ByteArray?>(null) }
+    var pickedPhotos by remember(target, contact.id) { mutableStateOf<List<ByteArray>>(emptyList()) }
+    var draftLoaded by remember(target, contact.id) { mutableStateOf(false) }
+    data class ViewingPhoto(val index: Int, val group: List<PhoneStore.Attachment>)
+    var viewingPhoto by remember(target, contact.id) { mutableStateOf<ViewingPhoto?>(null) }
     var savingGalleryPhoto by remember { mutableStateOf(false) }
     var gallerySaveError by remember { mutableStateOf<String?>(null) }
     val galleryStore = remember(context.applicationContext) { PhoneGalleryStore(context.applicationContext) }
     var preparingPhoto by remember { mutableStateOf(false) }
     val consumeSharedPhoto by rememberUpdatedState(onSharedPhotoAccepted)
-    LaunchedEffect(sharedPhoto) {
-        if (sharedPhoto != null) {
-            pickedPhoto = sharedPhoto
-            consumeSharedPhoto()
+    suspend fun replacePhotos(
+        images: List<ByteArray>,
+        revision: com.example.domain.repository.AppDataRevision = phone.draftRevision()
+    ) {
+        require(images.size <= PhoneStore.MAX_ATTACHMENTS) {
+            "A text can have up to four photos. Remove a photo or choose fewer."
+        }
+        phone.saveDraftPhotos(target, contact.id, images, revision)
+        pickedPhotos = images
+    }
+    LaunchedEffect(target, contact.id) {
+        attemptPhone { phone.draftPhotos(target, contact.id) }
+            .onSuccess { pickedPhotos = it }
+            .onFailure { notice = it.message ?: "This draft could not be reopened." }
+        draftLoaded = true
+    }
+    LaunchedEffect(sharedPhotos, draftLoaded) {
+        if (draftLoaded && sharedPhotos != null) {
+            preparingPhoto = true
+            try {
+                attemptPhone { replacePhotos(pickedPhotos + sharedPhotos) }
+                    .onFailure { notice = it.message ?: "These Gallery photos could not be attached." }
+            } finally {
+                preparingPhoto = false
+                consumeSharedPhoto()
+            }
         }
     }
-    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
-        if (uri != null && !requestRunning) {
+    val pickPhoto = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(PhoneStore.MAX_ATTACHMENTS)
+    ) { uris ->
+        if (uris.isNotEmpty() && draftLoaded && !requestRunning && !preparingPhoto) {
             preparingPhoto = true
             notice = null
+            val revision = phone.draftRevision()
             scope.launch {
                 try {
-                    attemptPhone { CharacterPhotoBank.prepareJpeg(context, uri) }
-                        .onSuccess { pickedPhoto = it }
-                        .onFailure { notice = it.message ?: "This photo could not be attached." }
+                    attemptPhone {
+                        require(uris.size + pickedPhotos.size <= PhoneStore.MAX_ATTACHMENTS) {
+                            "A text can have up to four photos. Remove a photo or choose fewer."
+                        }
+                        replacePhotos(pickedPhotos + uris.map { CharacterPhotoBank.prepareJpeg(context, it) }, revision)
+                    }.onFailure { notice = it.message ?: "The selected photos could not be attached." }
                 } finally { preparingPhoto = false }
             }
         }
@@ -762,11 +812,11 @@ internal fun PhoneThread(
         }
     }
     fun send(retryId: String? = null, regenerateId: String? = null, continuation: Boolean = false, initiate: Boolean = false) {
-        if (!ready || requestRunning || mutationRunning || loadingOlder || preparingPhoto ||
+        if (!ready || !draftLoaded || requestRunning || mutationRunning || loadingOlder || preparingPhoto ||
             (!initiate && retryId == null && regenerateId == null &&
-                ((draft.isBlank() && pickedPhoto == null) || draft.length > 4000))) return
+                ((draft.isBlank() && pickedPhotos.isEmpty()) || draft.length > 4000))) return
         val sent = draft
-        val sentPhoto = pickedPhoto
+        val sentPhotos = pickedPhotos
         requestRunning = true
         notice = null
         scope.launch {
@@ -777,13 +827,18 @@ internal fun PhoneThread(
                     }
                     regenerateId != null -> phone.prepareRegeneration(target, contact.id, regenerateId, continuation)
                     retryId != null -> phone.retryText(target, contact.id, retryId)
-                    else -> phone.prepareText(target, contact.id, UUID.randomUUID().toString(), sent,
-                        System.currentTimeMillis(), sentPhoto)
-                        .also {
+                    else -> withContext(NonCancellable) {
+                        phone.prepareText(target, contact.id, UUID.randomUUID().toString(), sent,
+                            System.currentTimeMillis(), sentPhotos).also {
                             if (draft == sent) draft = ""
-                            if (pickedPhoto === sentPhoto) pickedPhoto = null
                             updateVisible(it.messageId, phone.message(target, contact.id, it.messageId))
+                            if (pickedPhotos === sentPhotos && sentPhotos.isNotEmpty()) {
+                                attemptPhone { replacePhotos(emptyList()) }.onFailure {
+                                    notice = "The text was saved, but its draft copies could not be cleared."
+                                }
+                            }
                         }
+                    }
                 }
                 val replyId = engine.reply(pending)
                 val reply = phone.message(target, contact.id, replyId)
@@ -812,9 +867,11 @@ internal fun PhoneThread(
     }
     val latest = messages.lastOrNull()
     val canSelectTexts = messages.isNotEmpty() && (contact.role == ContactRole.LEAD || campaignLinked)
-    val canInspect = ready && !requestRunning && !mutationRunning && !loadingOlder && !preparingPhoto &&
-        (((draft.isNotBlank() || pickedPhoto != null) && draft.length <= 4000) ||
-            (draft.isBlank() && pickedPhoto == null && latest?.speaker == Speaker.PERSONA))
+    val canInspect = ready && draftLoaded && !requestRunning && !mutationRunning && !loadingOlder && !preparingPhoto &&
+        (((draft.isNotBlank() || pickedPhotos.isNotEmpty()) && draft.length <= 4000) ||
+            (draft.isBlank() && pickedPhotos.isEmpty() && latest?.speaker == Speaker.PERSONA))
+    Box(Modifier.fillMaxSize()) {
+        wallpaper?.let { PhoneConversationBackdrop(it, Modifier.matchParentSize()) }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (selecting) {
@@ -830,7 +887,7 @@ internal fun PhoneThread(
                     }
                     DropdownMenu(expanded = authorMenu, onDismissRequest = { authorMenu = false }) {
                         if (onContactDetails != null) DropdownMenuItem(text = { Text("Contact details") },
-                            enabled = !requestRunning && !mutationRunning && !loadingOlder && !preparingPhoto && pickedPhoto == null,
+                            enabled = !requestRunning && !mutationRunning && !loadingOlder && !preparingPhoto,
                             onClick = {
                             authorMenu = false; onContactDetails()
                         }, modifier = Modifier.testTag("phone_thread_contact_details"))
@@ -845,7 +902,7 @@ internal fun PhoneThread(
                         }, modifier = Modifier.testTag("phone_proactive_settings"))
                         DropdownMenuItem(text = { Text("Context Inspector") }, enabled = canInspect, onClick = {
                             authorMenu = false
-                            inspection = if (draft.isNotBlank() || pickedPhoto != null) PhoneTextPreview.Draft(draft, pickedPhoto)
+                            inspection = if (draft.isNotBlank() || pickedPhotos.isNotEmpty()) PhoneTextPreview.Draft(draft, pickedPhotos)
                                 else latest?.let { PhoneTextPreview.Retry(it.id) }
                         }, modifier = Modifier.testTag("phone_text_inspect_context"))
                     }
@@ -880,15 +937,23 @@ internal fun PhoneThread(
                                 if (selecting) Text(if (message.id in selected) "✓ Selected" else "Tap to select",
                                     style = MaterialTheme.typography.labelSmall)
                                 if (message.hasPhoto) {
-                                    val photo by produceState<ByteArray?>(null, target, contact.id, message.id, message.text) {
-                                        value = attemptPhone { phone.messagePhoto(target, contact.id, message.id) }.getOrNull()
+                                    val photos by produceState<List<PhoneStore.Attachment>?>(null, target, contact.id, message) {
+                                        value = attemptPhone { phone.messagePhotos(target, contact.id, message.id) }.getOrNull()
                                     }
-                                    photo?.let { bytes ->
-                                        val canView = !selecting && !requestRunning
-                                        PhonePhotoView(bytes, if (persona) "Persona photo" else "Photo from $displayName",
-                                            Modifier.fillMaxWidth().height(146.dp).testTag("phone_inline_photo")
-                                                .clickable(enabled = canView, onClickLabel = "View photo") { gallerySaveError = null; viewingPhoto = bytes })
-                                    } ?: Text("Photo attachment", style = MaterialTheme.typography.labelMedium)
+                                    val attachments = photos.orEmpty()
+                                    attachments.forEachIndexed { index, attachment ->
+                                        val canView = !selecting
+                                        PhonePhotoView(attachment.jpeg, if (persona) "Persona photo ${index + 1}" else "Photo ${index + 1} from $displayName",
+                                            Modifier.fillMaxWidth().height(if (attachments.size > 1) 110.dp else 146.dp).testTag("phone_inline_photo")
+                                                .clickable(enabled = canView, onClickLabel = "View photo ${index + 1}") {
+                                                    gallerySaveError = null
+                                                    viewingPhoto = ViewingPhoto(index, attachments)
+                                                })
+                                    }
+                                    if (attachments.size < message.attachmentCount) {
+                                        Text(if (photos == null) "Photo attachments" else "One or more photos could not be opened.",
+                                            style = MaterialTheme.typography.labelMedium)
+                                    }
                                 }
                                 if (!message.hasPhoto || message.text != PhonePhotoContract.PHOTO_ONLY) {
                                     Text(message.text, style = MaterialTheme.typography.bodyLarge)
@@ -940,31 +1005,40 @@ internal fun PhoneThread(
             TextButton(onClick = { send(latest.id) }) { Text("Retry reply") }
         }
         if (preparingPhoto) Text("Preparing photo…", Modifier.padding(horizontal = 14.dp), style = MaterialTheme.typography.bodySmall)
-        pickedPhoto?.let { photo ->
-            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                PhonePhotoView(photo, "Selected photo", Modifier.size(52.dp))
-                Text("If your Story model can see images, Send shares this photo with it. A caption can work without vision.",
-                    Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                IconButton(enabled = !requestRunning, onClick = { pickedPhoto = null }) {
-                    Icon(Icons.Default.Close, "Remove photo")
+        if (pickedPhotos.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                pickedPhotos.forEachIndexed { index, photo ->
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                        PhonePhotoView(photo, "Selected photo ${index + 1}", Modifier.size(48.dp))
+                        IconButton(enabled = !requestRunning && !preparingPhoto, onClick = {
+                            preparingPhoto = true
+                            scope.launch {
+                                try {
+                                    attemptPhone { replacePhotos(pickedPhotos.filterIndexed { i, _ -> i != index }) }
+                                        .onFailure { notice = it.message ?: "Could not remove this draft photo." }
+                                } finally { preparingPhoto = false }
+                            }
+                        }) { Icon(Icons.Default.Close, "Remove photo ${index + 1}") }
+                    }
                 }
             }
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            IconButton(enabled = ready && !requestRunning && !loadingOlder && !preparingPhoto, onClick = {
+            IconButton(enabled = ready && draftLoaded && !requestRunning && !loadingOlder && !preparingPhoto &&
+                pickedPhotos.size < PhoneStore.MAX_ATTACHMENTS, onClick = {
                 pickPhoto.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             }, modifier = Modifier.testTag("phone_attach_photo")) { Icon(Icons.Default.Image, "Attach photo") }
             OutlinedTextField(draft, { draft = it }, modifier = Modifier.weight(1f).testTag("phone_text_composer"),
                 shape = RoundedCornerShape(26.dp),
                 label = { Text("Text $displayName") }, maxLines = 4,
                 isError = draft.length > 4000, enabled = ready && !requestRunning && !loadingOlder)
-            Button(onClick = { send() }, enabled = ready && !requestRunning && !loadingOlder && !preparingPhoto &&
-                (draft.isNotBlank() || pickedPhoto != null) && draft.length <= 4000) {
+            Button(onClick = { send() }, enabled = ready && draftLoaded && !requestRunning && !loadingOlder && !preparingPhoto &&
+                (draft.isNotBlank() || pickedPhotos.isNotEmpty()) && draft.length <= 4000) {
                 Text("Send")
             }
         }
+    }
     }
     if (proactiveDialog) {
         val enabled = rule?.matches(target, contact.id) == true
@@ -999,30 +1073,43 @@ internal fun PhoneThread(
             confirmButton = { TextButton(enabled = !changingRule, onClick = { proactiveDialog = false }) { Text("Done") } }
         )
     }
-    viewingPhoto?.let { photo ->
-        AlertDialog(onDismissRequest = { if (!savingGalleryPhoto) viewingPhoto = null }, title = { Text("Photo") },
+    viewingPhoto?.let { viewed ->
+        fun saveToCameraRoll(images: List<ByteArray>) {
+            savingGalleryPhoto = true
+            gallerySaveError = null
+            scope.launch {
+                try {
+                    galleryStore.saveCopies(target, images, "Photo from conversation with $displayName")
+                    viewingPhoto = null
+                    savedNotice = if (images.size == 1) "Saved to camera roll." else "Saved ${images.size} photos to camera roll."
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { gallerySaveError = e.message ?: "Could not save these photos." }
+                finally { savingGalleryPhoto = false }
+            }
+        }
+        AlertDialog(onDismissRequest = { if (!savingGalleryPhoto) viewingPhoto = null },
+            title = { Text("Photo ${viewed.index + 1} of ${viewed.group.size}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PhonePhotoView(photo, "Full photo", Modifier.fillMaxWidth().height(280.dp))
+                    PhonePhotoView(viewed.group[viewed.index].jpeg, "Full photo", Modifier.fillMaxWidth().height(280.dp))
+                    if (viewed.group.size > 1) {
+                        Row {
+                            TextButton(enabled = viewed.index > 0 && !savingGalleryPhoto,
+                                onClick = { viewingPhoto = viewed.copy(index = viewed.index - 1) }) { Text("Previous") }
+                            TextButton(enabled = viewed.index < viewed.group.lastIndex && !savingGalleryPhoto,
+                                onClick = { viewingPhoto = viewed.copy(index = viewed.index + 1) }) { Text("Next") }
+                        }
+                        TextButton(enabled = !savingGalleryPhoto, onClick = { saveToCameraRoll(viewed.group.map { it.jpeg }) }) {
+                            Text("Save all to Gallery")
+                        }
+                    }
                     gallerySaveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     if (savingGalleryPhoto) LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
             },
             confirmButton = {
                 TextButton(enabled = !savingGalleryPhoto, modifier = Modifier.testTag("phone_save_message_photo"),
-                    onClick = {
-                        savingGalleryPhoto = true
-                        gallerySaveError = null
-                        scope.launch {
-                            try {
-                                galleryStore.saveCopy(target, photo, "Photo from conversation with $displayName")
-                                viewingPhoto = null
-                                savedNotice = "Saved to camera roll."
-                            } catch (e: CancellationException) { throw e }
-                            catch (e: Exception) { gallerySaveError = e.message ?: "Could not save this photo." }
-                            finally { savingGalleryPhoto = false }
-                        }
-                    }) { Text("Save to Gallery") }
+                    onClick = { saveToCameraRoll(listOf(viewed.group[viewed.index].jpeg)) }) { Text("Save to Gallery") }
             },
             dismissButton = { TextButton(enabled = !savingGalleryPhoto, onClick = { viewingPhoto = null }) { Text("Done") } })
     }
@@ -1031,7 +1118,7 @@ internal fun PhoneThread(
             value = null
             value = attemptPhone {
                 when (operation) {
-                    is PhoneTextPreview.Draft -> engine.inspectDraft(target, contact.id, operation.text, operation.photo)
+                    is PhoneTextPreview.Draft -> engine.inspectDraft(target, contact.id, operation.text, operation.photos)
                     is PhoneTextPreview.Retry -> engine.inspectRetry(target, contact.id, operation.id)
                     is PhoneTextPreview.History -> engine.inspectHistorical(target, contact.id, operation.replyId, operation.continueReply)
                 }
@@ -1058,7 +1145,9 @@ internal fun PhoneThread(
         TextGenerationDetailsDialog(result) { detailsFor = null }
     }
     editing?.let { message ->
-        var replacement by remember(message.id) { mutableStateOf(message.text) }
+        var replacement by remember(message.id) {
+            mutableStateOf(message.text.takeUnless { message.hasPhoto && it == PhonePhotoContract.PHOTO_ONLY }.orEmpty())
+        }
         AlertDialog(
             onDismissRequest = { editing = null },
             title = { Text("Edit text") },
@@ -1072,7 +1161,7 @@ internal fun PhoneThread(
                         editing = null
                         mutate(message.id) { phone.editText(target, contact.id, message, replacement) }
                     },
-                    enabled = replacement.isNotBlank() && replacement.length <= 4000,
+                    enabled = (message.hasPhoto || replacement.isNotBlank()) && replacement.length <= 4000,
                     modifier = Modifier.testTag("phone_text_confirm_edit")
                 ) { Text("Save") }
             },
@@ -1149,7 +1238,9 @@ private fun TextGenerationDetailsDialog(
                         "Cached tokens" to details.cachedTokens,
                         "Reported cost" to details.reportedCost?.let { "$" + it },
                         "Finish reason" to details.finishReason,
-                        "Generation time" to details.durationMs?.let { "$it ms" }
+                        "Generation time" to details.durationMs?.let { "$it ms" },
+                        "Current images sent" to details.currentImageCount,
+                        "Earlier images sent" to details.historicalImageCount
                     ).forEach { (label, value) -> Text("$label: ${value ?: "Not reported"}") }
                 }
             }

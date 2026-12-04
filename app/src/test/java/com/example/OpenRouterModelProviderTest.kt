@@ -281,6 +281,30 @@ class OpenRouterModelProviderTest {
     }
 
     @Test
+    fun oneHttpGenerationKeepsAllFourImagePartsInOrder() = runBlocking {
+        val interceptor = RoutingStreamingInterceptor()
+        val provider = OpenRouterModelProvider(
+            OkHttpClient.Builder().addInterceptor(interceptor).build(), Moshi.Builder().build()
+        ) { "mock-openrouter-key" }
+        val images = (1..4).map { ProviderImage("image/jpeg", byteArrayOf(it.toByte()), "sha-$it") }
+        val events = provider.streamResponse(
+            listOf(RoleplayMessage(Role.USER, "One shared caption", images = images)),
+            GenerationOptions(modelId = "mock/model")
+        ).toList()
+        assertTrue(events.none { it is StreamEvent.Error })
+        assertEquals(1, interceptor.catalogRequests)
+        assertEquals(1, interceptor.generationRequests)
+        val body = Buffer().also { interceptor.request.body!!.writeTo(it) }.readUtf8()
+        val parsed = Moshi.Builder().build().adapter(Any::class.java).fromJson(body) as Map<*, *>
+        val message = (parsed["messages"] as List<*>).single() as Map<*, *>
+        val parts = (message["content"] as List<*>).map { it as Map<*, *> }
+        assertEquals(listOf("text", "image_url", "image_url", "image_url", "image_url"), parts.map { it["type"] })
+        assertEquals("One shared caption", parts.first()["text"])
+        assertEquals(listOf("AQ==", "Ag==", "Aw==", "BA==").map { "data:image/jpeg;base64,$it" },
+            parts.drop(1).map { (it["image_url"] as Map<*, *>)["url"] })
+    }
+
+    @Test
     fun modelCatalogParsesImageInputCapability() = runBlocking {
         val interceptor = RecordingInterceptor(
             """{"data":[{"id":"vision/model","name":"Vision","context_length":1000,"pricing":{},"architecture":{"input_modalities":["text","image"]}},{"id":"text/model","name":"Text","context_length":1000,"pricing":{},"architecture":{"input_modalities":["text"]}}]}"""

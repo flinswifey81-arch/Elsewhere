@@ -26,8 +26,15 @@ internal data class PhoneTextInput(
     val outgoingPhoto: ByteArray? = null,
     val doubleText: Boolean = !context.historical,
     val initiating: Boolean = false,
-    val historyPhotos: Map<String, ByteArray> = emptyMap()
-)
+    val historyPhotos: Map<String, ByteArray> = emptyMap(),
+    val outgoingAttachments: List<ByteArray> = emptyList(),
+    val historicalAttachments: Map<String, List<ByteArray>> = emptyMap()
+) {
+    val currentImages: List<ByteArray> get() = outgoingAttachments.ifEmpty { listOfNotNull(outgoingPhoto) }
+    fun earlierImages(id: String): List<ByteArray> =
+        historicalAttachments[id] ?: listOfNotNull(historyPhotos[id])
+    val hasHistoricalImages: Boolean get() = historicalAttachments.isNotEmpty() || historyPhotos.isNotEmpty()
+}
 
 internal data class PhoneTextInspection(
     val messages: List<RoleplayMessage>,
@@ -37,7 +44,9 @@ internal data class PhoneTextInspection(
     val omitted: List<String>,
     val scope: List<String>,
     val allowed: Boolean,
-    val offeredPhotos: Set<Int> = emptySet()
+    val offeredPhotos: Set<Int> = emptySet(),
+    val currentImageCount: Int = 0,
+    val historicalImageCount: Int = 0
 )
 
 /** Uses exactly the same immutable request and model-aware preflight for Send and Inspector. */
@@ -58,30 +67,26 @@ internal object PhoneTextContextAssembler {
             "Use the contact’s How to text section for their wording, habits and length, ahead of their Story prose style. " +
             "That section is style guidance, not a source of events or knowledge; text-only rules always win. " +
             "Honor the labels on memories: a belief or rumor is not an established fact."
-        val attached = input.outgoingPhoto
+        val attached = input.currentImages
         val outgoingIndex = request.history.lastIndex - if (input.continuation) 2 else 0
         fun providerPhoto(bytes: ByteArray) = ProviderImage(
             "image/jpeg", bytes, MessageDigest.getInstance("SHA-256").digest(bytes)
                 .joinToString("") { "%02x".format(it) }
         )
-        check(attached == null || canSeePhoto) { "Image input is unavailable. No reply request was sent." }
-        val image = attached?.let(::providerPhoto)
+        check(attached.isEmpty() || canSeePhoto) { "Image input is unavailable. No reply request was sent." }
+        val images = attached.map(::providerPhoto).also(ProviderImageLimits::validate)
         val sourceTurns = request.history.mapNotNull { turn ->
             turn.sourceMessageId?.let { it to turn }
         }.toMap()
         val history = request.history.mapIndexed { index, turn ->
             val role = if (turn.role == PhoneTextRequest.Role.USER) Role.USER else Role.ASSISTANT
             val current = index == outgoingIndex && role == Role.USER && !input.initiating
-            check(!current || !turn.hasPhoto || image != null) {
-                "The saved photo could not be read. No reply request was sent."
+            check(!current || turn.attachmentCount == 0 || turn.attachmentCount == images.size) {
+                "One or more saved photos could not be read. No reply request was sent."
             }
-            val includedImage = image.takeIf { current }
-            val content = if (turn.hasPhoto && includedImage == null) {
-                val caption = if (turn.text == PhonePhotoContract.PHOTO_ONLY) "" else "\nCaption: ${turn.text}"
-                "[An earlier text included a photo; its image data is not included in this request. Do not invent visual details.]$caption"
-            } else turn.text
-            RoleplayMessage(role, content, sourceMessageId = turn.sourceMessageId,
-                images = listOfNotNull(includedImage))
+            val includedImages = if (current) images else emptyList()
+            val content = textForImageCoverage(turn, includedImages.size, current)
+            RoleplayMessage(role, content, sourceMessageId = turn.sourceMessageId, images = includedImages)
         }
         // The original outgoing message is mandatory even when Continue appends a reply and a director turn.
         val protected = if (input.continuation) 3 else 1
@@ -164,25 +169,35 @@ internal object PhoneTextContextAssembler {
         var historicalIncluded = 0
         if (canSeePhoto && !input.initiating) {
             for (index in privateTexts.indices.reversed()) {
-                if (historicalIncluded >= 2) break
+                if (historicalIncluded + images.size >= ProviderImageLimits.MAX_IMAGES) break
                 val item = privateTexts[index]
                 val id = item.sourceMessageId ?: continue
-                if (item.role != Role.USER || item.images.isNotEmpty()) continue
-                val source = sourceTurns[id]?.takeIf { it.hasPhoto } ?: continue
-                val bytes = input.historyPhotos[id] ?: continue
-                val previous = privateTexts
-                privateTexts = privateTexts.toMutableList().apply {
-                    this[index] = item.copy(content = source.text, images = listOf(providerPhoto(bytes)))
+                if (item.role != Role.USER || item.images.isNotEmpty() || id == request.history.getOrNull(outgoingIndex)?.sourceMessageId) continue
+                val source = sourceTurns[id]?.takeIf { it.attachmentCount > 0 } ?: continue
+                val candidates = input.earlierImages(id)
+                    .take(minOf(source.attachmentCount, ProviderImageLimits.MAX_IMAGES - images.size - historicalIncluded))
+                for (bytes in candidates) {
+                    val previous = privateTexts
+                    val admittedImages = privateTexts[index].images + providerPhoto(bytes)
+                    privateTexts = privateTexts.toMutableList().apply {
+                        this[index] = item.copy(
+                            content = textForImageCoverage(source, admittedImages.size),
+                            images = admittedImages
+                        )
+                    }
+                    val withinImageLimits = runCatching {
+                        ProviderImageLimits.validate(payload().flatMap { it.images })
+                    }.isSuccess
+                    if (!withinImageLimits || !decision().allowed) {
+                        privateTexts = previous
+                        break
+                    }
+                    historicalIncluded++
                 }
-                val withinImageLimits = runCatching {
-                    ProviderImageLimits.validate(payload().flatMap { it.images })
-                }.isSuccess
-                if (!withinImageLimits || !decision().allowed) privateTexts = previous
-                else historicalIncluded++
             }
         }
-        val historicalPhotos = request.history.withIndex().count { (index, turn) ->
-            index != outgoingIndex && turn.hasPhoto
+        val historicalPhotos = request.history.withIndex().sumOf { (index, turn) ->
+            if (index == outgoingIndex) 0 else turn.attachmentCount
         }
         val fit = decision()
         val options = GenerationOptions(
@@ -204,11 +219,18 @@ internal object PhoneTextContextAssembler {
             ) + (if (context.historical) listOf(
                 "Historical operation: current Story circumstances and current character card, including How to text, are withheld when the original snapshot cannot be verified."
             ) else emptyList()) + listOfNotNull(
-                attached?.let { "Includes one Persona photo for this contact’s current exchange." },
+                images.size.takeIf { it > 0 }?.let { "Includes $it Persona photo(s) for this contact’s current exchange." },
                 historicalIncluded.takeIf { it > 0 }?.let { "Includes $it earlier Persona photo(s) from this private thread." }
             ) + context.scope.distinct(),
-            fit.allowed, selected.mapNotNull { it.photoIndex }.toSet()
+            fit.allowed, selected.mapNotNull { it.photoIndex }.toSet(), images.size, historicalIncluded
         )
     }
 
+    private fun textForImageCoverage(turn: PhoneTextRequest.Turn, included: Int, current: Boolean = false): String {
+        val missing = turn.attachmentCount - included
+        if (current || missing <= 0) return turn.text
+        val caption = if (turn.text == PhonePhotoContract.PHOTO_ONLY) "" else "\nCaption: ${turn.text}"
+        return "[An earlier text included $missing photo(s) whose image data is not included in this request. " +
+            "Do not invent visual details for missing attachments.]$caption"
+    }
 }

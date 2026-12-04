@@ -60,11 +60,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.GraphicsMode
 import org.xmlpull.v1.XmlPullParser
 
 @RunWith(RobolectricTestRunner::class)
@@ -1423,6 +1425,8 @@ class BackupRepositoryTest {
         } finally { fixtureJpeg.delete() }
     }
 
+    // The archived bytes must be real JPEGs with decoded dimensions and MIME.
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test
     fun phoneMediaRoundTripsOpaqueOwnersAlbumsAndTrackIdsWithoutExportingAudioPermissions() = runBlocking<Unit> {
         val from = environment(phoneBackup = true)
@@ -1440,6 +1444,24 @@ class BackupRepositoryTest {
                 bitmap.recycle()
             }
             val bytes = jpeg.readBytes()
+            val otherBytes = ByteArrayOutputStream().also { output ->
+                Bitmap.createBitmap(8, 7, Bitmap.Config.ARGB_8888).also { bitmap ->
+                    bitmap.eraseColor(Color.BLUE)
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output))
+                    bitmap.recycle()
+                }
+            }.toByteArray()
+            val storyScope = "story-only:" + phoneMusicHash(CHAT_ID)
+            val phoneKey = com.example.phonelab.systems.ThreadKey(
+                com.example.phonelab.systems.PhoneScope(storyScope, storyScope, PERSONA_ID), "character:$CHARACTER_ID")
+            com.example.phonelab.systems.PhoneStore(context).use { phone ->
+                phone.registerContact(phoneKey, com.example.phonelab.systems.ContactRole.LEAD, "Lead")
+                phone.savePersonaText(phoneKey, "multi-image", 1, "Trip", 22, photos = listOf(otherBytes, bytes))
+            }
+            val appearance = com.example.phone.PhoneContactMediaStore(context)
+            val contact = "character:$CHARACTER_ID"
+            appearance.setJpeg(owner, contact, com.example.phone.PhoneContactMediaStore.Kind.PORTRAIT, bytes)
+            appearance.setJpeg(owner, contact, com.example.phone.PhoneContactMediaStore.Kind.WALLPAPER, otherBytes)
             val id = gallery.saveCopy(owner, bytes, "Trip")
             val siblingId = gallery.saveCopy(sibling, bytes, "Other phone")
             val first = gallery.createAlbum(owner, "Travel")
@@ -1500,11 +1522,14 @@ class BackupRepositoryTest {
             failure.insert(completePayload().copy(messageAttachments = emptyList()))
             gallery.favorite(owner, id, false)
             bank.rename(CHARACTER_ID, entry.id, "Rollback label")
+            appearance.reset(owner, contact, com.example.phone.PhoneContactMediaStore.Kind.PORTRAIT)
             val rollbackError = runCatching {
                 failure.repository.restoreEncrypted(ByteArrayInputStream(encrypted), PASSPHRASE.toCharArray())
             }.exceptionOrNull()
             assertTrue(rollbackError?.message.orEmpty().contains("previous local data was recovered"))
             assertFalse(gallery.snapshot(owner).photos.single().favorite)
+            assertNull(appearance.portrait(owner, contact))
+            assertArrayEquals(otherBytes, appearance.wallpaper(owner, contact)?.readBytes())
             assertEquals("Rollback label", bank.entries(CHARACTER_ID).single().label)
             assertEquals(actualMusic, music.read(CHAT_ID))
 
@@ -1528,6 +1553,15 @@ class BackupRepositoryTest {
             val oldMusicRevision = AppDataMaintenanceCoordinator.Global.captureRevision()
             to.repository.restoreEncrypted(ByteArrayInputStream(encrypted), PASSPHRASE.toCharArray())
             assertEquals(expectedGallery, gallery.snapshot(owner))
+            assertArrayEquals(bytes, appearance.portrait(owner, contact)?.readBytes())
+            assertArrayEquals(otherBytes, appearance.wallpaper(owner, contact)?.readBytes())
+            assertNull(appearance.portrait(sibling, contact))
+            com.example.phonelab.systems.PhoneStore(context).use { phone ->
+                val attachments = phone.readPhotos(phoneKey, 1, "multi-image")
+                assertEquals(listOf(0, 1), attachments.map { it.position })
+                assertArrayEquals(otherBytes, attachments[0].jpeg)
+                assertArrayEquals(bytes, attachments[1].jpeg)
+            }
             assertArrayEquals(bytes, gallery.read(owner, id))
             assertArrayEquals(bytes, gallery.read(sibling, siblingId))
             assertEquals(null, gallery.read(sibling, id))
@@ -1562,6 +1596,7 @@ class BackupRepositoryTest {
                 put("version", 1)
                 remove("contactPreferences")
                 remove("media")
+                remove("contactMedia")
             }
             source.file.writeText(legacy.toString())
             val state = source.manifest.copy(byteSize = source.file.length(), sha256 = BackupArchiveIO.sha256(source.file))

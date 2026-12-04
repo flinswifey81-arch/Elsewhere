@@ -626,7 +626,7 @@ class BackupRepository internal constructor(
 
     private fun BackupFileKind.profileKind(): ProfileImageKind? = when (this) {
         BackupFileKind.MESSAGE_ATTACHMENT, BackupFileKind.PHONE_STATE, BackupFileKind.PHONE_PULSE,
-        BackupFileKind.PHONE_WALLPAPER, BackupFileKind.PHONE_GALLERY_PHOTO, BackupFileKind.CHARACTER_PHOTO_BANK -> null
+        BackupFileKind.PHONE_WALLPAPER, BackupFileKind.PHONE_GALLERY_PHOTO, BackupFileKind.CHARACTER_PHOTO_BANK, BackupFileKind.PHONE_CONTACT_MEDIA -> null
         BackupFileKind.SCENARIO_AVATAR -> ProfileImageKind.SCENARIO
         BackupFileKind.CHARACTER_AVATAR -> ProfileImageKind.CHARACTER
         BackupFileKind.PERSONA_AVATAR -> ProfileImageKind.PERSONA
@@ -1107,7 +1107,8 @@ class BackupRepository internal constructor(
                     detectedMime == "image/jpeg" && bounds.outWidth <= 3000 && bounds.outHeight <= 3000 &&
                         bounds.outWidth.toLong() * bounds.outHeight <= 9_000_000L
                 ) { "Invalid Phone wallpaper image." }
-                BackupFileKind.PHONE_GALLERY_PHOTO, BackupFileKind.CHARACTER_PHOTO_BANK -> require(
+                BackupFileKind.PHONE_GALLERY_PHOTO, BackupFileKind.CHARACTER_PHOTO_BANK,
+                BackupFileKind.PHONE_CONTACT_MEDIA -> require(
                     detectedMime == "image/jpeg" && bounds.outWidth <= 2048 && bounds.outHeight <= 2048 &&
                         RandomAccessFile(file, "r").use {
                             it.length() >= 4 && it.readUnsignedShort() == 0xFFD8 && run {

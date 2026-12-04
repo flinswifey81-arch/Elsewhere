@@ -26,7 +26,8 @@ import kotlinx.coroutines.withContext
 class MessageAttachmentRepository(
     private val context: Context,
     private val database: AppDatabase,
-    private val dataCoordinator: AppDataMaintenanceCoordinator = AppDataMaintenanceCoordinator.Global
+    private val dataCoordinator: AppDataMaintenanceCoordinator = AppDataMaintenanceCoordinator.Global,
+    private val onStoryDeleted: (suspend (String) -> Unit)? = null
 ) {
     private val dao: MessageAttachmentDao get() = database.messageAttachmentDao()
     private val storageMutex = Mutex()
@@ -243,6 +244,7 @@ class MessageAttachmentRepository(
                 withContext(Dispatchers.IO) {
                     val attachments = dao.getForChat(chatId)
                     database.chatDao().deleteChatAndOwnedData(chatId)
+                    onStoryDeleted?.invoke(chatId)
                     deleteFilesLocked(attachments)
                     reconcileOrphanFilesLocked()
                 }

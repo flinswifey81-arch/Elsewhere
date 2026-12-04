@@ -32,6 +32,9 @@ fi
   --tests 'com.example.MessageAttachmentRepositoryTest' \
   --tests 'com.example.domain.backup.BackupRepositoryTest' \
   --tests 'com.example.domain.backup.BackupCryptoTest' \
+  --tests 'com.example.OpenRouterModelProviderTest.oneHttpGenerationKeepsAllFourImagePartsInOrder' \
+  --tests 'com.example.OpenRouterModelProviderTest.coldStartImageRequestRefreshesCatalogAndSendsActualImage' \
+  --tests 'com.example.OpenRouterModelProviderTest.missingAndUnsupportedCapabilitiesNeverSendCaptionOnly' \
   --tests 'com.example.domain.PromptOptionalContextFitterTest' \
   --tests 'com.example.AppDatabaseMigrationTest.migrationFrom27To28OpensExistingRoomDatabaseAndKeepsStory' \
   --tests 'com.example.AppDatabaseMigrationTest.migrationFrom28To29KeepsExistingStoryAndCreatesOnlyAnEmptyImportReceiptTable' \

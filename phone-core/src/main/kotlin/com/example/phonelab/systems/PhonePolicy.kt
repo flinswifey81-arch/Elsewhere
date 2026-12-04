@@ -13,7 +13,8 @@ data class ThreadKey(val scope: PhoneScope, val contactId: String) {
 }
 data class PhoneMessage(
     val id: String, val chapter: Int, val speaker: Speaker, val text: String, val timestamp: Long,
-    val hasPhoto: Boolean = false
+    val hasPhoto: Boolean = false,
+    val attachmentCount: Int = if (hasPhoto) 1 else 0
 )
 /** The actual most recent successful request for this reply; null fields weren't reported. */
 data class PhoneGenerationDetails(
@@ -27,7 +28,9 @@ data class PhoneGenerationDetails(
     val cachedTokens: Int? = null,
     val reportedCost: Double? = null,
     val finishReason: String? = null,
-    val durationMs: Long? = null
+    val durationMs: Long? = null,
+    val currentImageCount: Int? = null,
+    val historicalImageCount: Int? = null
 )
 
 data class PhoneCarry(

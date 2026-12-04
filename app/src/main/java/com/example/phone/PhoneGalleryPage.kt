@@ -25,10 +25,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.domain.provider.ProviderImageLimits
 import com.example.phonelab.systems.Speaker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +40,7 @@ import kotlinx.coroutines.withContext
 
 private data class GalleryContent(
     val saved: PhoneGalleryStore.Snapshot,
-    val attachments: List<StoryPhoneActions.GalleryAttachment>
+    val attachmentPage: StoryPhoneActions.GalleryAttachmentPage?
 )
 
 private sealed interface GalleryItem {
@@ -50,7 +53,7 @@ private sealed interface GalleryItem {
     }
 
     data class Message(val attachment: StoryPhoneActions.GalleryAttachment) : GalleryItem {
-        override val key = "message:" + attachment.contactId + "\u0000" + attachment.messageId
+        override val key = "message:" + attachment.contactId + "\u0000" + attachment.messageId + "\u0000" + attachment.attachmentId
         override val title = if (attachment.speaker == Speaker.PERSONA) "Sent to ${attachment.contactName}"
             else "From ${attachment.contactName}"
     }
@@ -60,7 +63,7 @@ private suspend fun GalleryItem.read(
     store: PhoneGalleryStore, phone: StoryPhoneActions, target: StoryPhoneActions.Target
 ): ByteArray? = when (this) {
     is GalleryItem.Saved -> store.read(target, photo.id)
-    is GalleryItem.Message -> phone.messagePhoto(target, attachment.contactId, attachment.messageId)
+    is GalleryItem.Message -> phone.messagePhoto(target, attachment.contactId, attachment.messageId, attachment.attachmentId)
 }
 
 @Composable
@@ -70,40 +73,58 @@ internal fun PhoneGalleryPage(
     contacts: List<Pair<String, String>>,
     onWallpaper: suspend (ByteArray) -> Unit,
     onShare: (String, ByteArray) -> Unit,
-    inboxRevision: Int = 0
+    inboxRevision: Int = 0,
+    onShareMultiple: ((String, List<ByteArray>) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val store = remember(context.applicationContext) { PhoneGalleryStore(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var revision by remember { mutableIntStateOf(0) }
     var filter by rememberSaveable { mutableStateOf("roll") }
-    var selectedKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var selectedKey by rememberSaveable(target) { mutableStateOf<String?>(null) }
+    var selectedIds by remember(target, filter) { mutableStateOf<List<String>>(emptyList()) }
+    var selecting by remember(target, filter) { mutableStateOf(false) }
+    var fullPhotoKey by remember(target, filter) { mutableStateOf<String?>(null) }
+    var bulkDelete by remember { mutableStateOf<List<String>?>(null) }
+    var bulkAlbum by remember { mutableStateOf<List<String>?>(null) }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     var albumDialogId by remember { mutableStateOf<String?>(null) }
     var albumName by remember { mutableStateOf("") }
     var deletePhoto by remember { mutableStateOf<PhoneGalleryStore.Photo?>(null) }
     var deleteAlbum by remember { mutableStateOf<PhoneGalleryStore.Album?>(null) }
-    var shareBytes by remember { mutableStateOf<ByteArray?>(null) }
-    val loaded by produceState<Result<GalleryContent>?>(null, target, revision, inboxRevision) {
-        value = try {
-            Result.success(GalleryContent(store.snapshot(target), phone.galleryAttachments(target)))
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { Result.failure(e) }
+    var shareBytes by remember(target) { mutableStateOf<List<ByteArray>?>(null) }
+    val messageFilter = filter == "sent" || filter == "received"
+    val received = filter == "received"
+    val loadedState = key(target, revision, inboxRevision, received, messageFilter) {
+        produceState<Result<GalleryContent>?>(null) {
+            value = try {
+                val initial = if (messageFilter) phone.galleryAttachmentPage(target, received, MESSAGE_PAGE_SIZE) else null
+                Result.success(GalleryContent(store.snapshot(target), initial))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { Result.failure(e) }
+        }
     }
+    val loaded by loadedState
     val data = loaded?.getOrNull()
     val saved = data?.saved ?: PhoneGalleryStore.Snapshot()
-    val messages = data?.attachments.orEmpty().map { GalleryItem.Message(it) }
+    var olderPages by remember(target, revision, inboxRevision, received, messageFilter) {
+        mutableStateOf<List<StoryPhoneActions.GalleryAttachmentPage>>(emptyList())
+    }
+    val firstPage = data?.attachmentPage
+    val older = (olderPages.lastOrNull() ?: firstPage)?.older
+    val messages = (firstPage?.attachments.orEmpty() + olderPages.flatMap { it.attachments })
+        .map { GalleryItem.Message(it) }.distinctBy { it.key }
     val all = saved.photos.map { GalleryItem.Saved(it) } + messages
     val selected = all.find { it.key == selectedKey }
     val currentAlbum = saved.albums.find { filter == "album:" + it.id }
 
-    fun change(success: String? = null, action: suspend () -> Unit) {
+    fun change(success: String? = null, reload: Boolean = true, action: suspend () -> Unit) {
         if (busy) return
         busy = true
         notice = null
         scope.launch {
-            try { action(); if (success != null) notice = success; revision++ }
+            try { action(); if (success != null) notice = success; if (reload) revision++ }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { notice = e.message ?: "Gallery could not save that change." }
             finally { busy = false }
@@ -124,13 +145,17 @@ internal fun PhoneGalleryPage(
         }
     }
 
-    val shown = when (filter) {
+    val shown: List<GalleryItem> = when (filter) {
         "sent" -> messages.filter { it.attachment.speaker == Speaker.PERSONA }
         "received" -> messages.filter { it.attachment.speaker == Speaker.CONTACT }
         "favorites" -> saved.photos.filter { it.favorite }.map { GalleryItem.Saved(it) }
         "roll" -> saved.photos.map { GalleryItem.Saved(it) }
         else -> currentAlbum?.let { album -> saved.photos.filter { album.id in it.albums }.map { GalleryItem.Saved(it) } }.orEmpty()
     }
+
+    val selectedPhotos = selectedIds.toSet()
+    val selectedItems = selectedIds.mapNotNull { id -> saved.photos.find { it.id == id } }
+    fun endSelection() { selecting = false; selectedIds = emptyList() }
 
     Column(Modifier.fillMaxSize().testTag("phone_gallery_page")) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
@@ -150,7 +175,11 @@ internal fun PhoneGalleryPage(
         }
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("${shown.size} photos", color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-            if (currentAlbum != null) {
+            if (!messageFilter && shown.isNotEmpty()) TextButton(
+                onClick = { if (selecting) endSelection() else selecting = true },
+                enabled = !busy, modifier = Modifier.testTag("phone_gallery_select")
+            ) { Text(if (selecting) "Done" else "Select") }
+            if (currentAlbum != null && !selecting) {
                 TextButton(onClick = {
                     notice = null
                     albumName = currentAlbum.name
@@ -160,6 +189,33 @@ internal fun PhoneGalleryPage(
             }
             if (filter == "sent" || filter == "received") TextButton(onClick = { revision++ }, enabled = !busy) { Text("Refresh") }
         }
+        if (selecting) {
+            Text("${selectedItems.size} selected", Modifier.padding(horizontal = 16.dp))
+            val ids = selectedItems.map { it.id }
+            val allFavorites = selectedItems.isNotEmpty() && selectedItems.all { it.favorite }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp)) {
+                TextButton(onClick = { change { store.favorite(target, ids, !allFavorites); endSelection() } },
+                    enabled = ids.isNotEmpty() && !busy, modifier = Modifier.testTag("phone_gallery_bulk_favorite")) {
+                    Text(if (allFavorites) "Unfavorite" else "Favorite")
+                }
+                TextButton(onClick = { bulkAlbum = ids }, enabled = ids.isNotEmpty() && saved.albums.isNotEmpty() && !busy,
+                    modifier = Modifier.testTag("phone_gallery_bulk_album")) { Text("Add to album") }
+                TextButton(onClick = { bulkDelete = ids }, enabled = ids.isNotEmpty() && !busy,
+                    modifier = Modifier.testTag("phone_gallery_bulk_delete")) { Text("Delete") }
+                if (onShareMultiple != null) TextButton(onClick = {
+                    change(reload = false) {
+                        shareBytes = ids.map { requireNotNull(store.read(target, it)) { "A selected photo is unavailable." } }
+                    }
+                }, enabled = ids.size in 1..ProviderImageLimits.MAX_IMAGES && contacts.isNotEmpty() && !busy,
+                    modifier = Modifier.testTag("phone_gallery_multi_share")) { Text("Attach to text") }
+            }
+            if (onShareMultiple != null && ids.size > ProviderImageLimits.MAX_IMAGES)
+                Text("Select up to ${ProviderImageLimits.MAX_IMAGES} photos to attach to one text.",
+                    Modifier.padding(horizontal = 16.dp))
+        }
+        if (older != null) TextButton(onClick = {
+            change(reload = false) { olderPages = olderPages + phone.galleryAttachmentPage(target, received, MESSAGE_PAGE_SIZE, older) }
+        }, enabled = !busy, modifier = Modifier.testTag("phone_gallery_load_older")) { Text("Load older photos") }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         notice?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.bodySmall) }
         if (loaded == null) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
@@ -179,8 +235,14 @@ internal fun PhoneGalleryPage(
             contentPadding = PaddingValues(8.dp), horizontalArrangement = Arrangement.spacedBy(5.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)) {
             items(shown, key = { it.key }) { item ->
-                Surface(onClick = { selectedKey = item.key }, shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.aspectRatio(1f).testTag("phone_gallery_item_${item.key}"),
+                val id = (item as? GalleryItem.Saved)?.photo?.id
+                val chosen = id != null && id in selectedPhotos
+                Surface(onClick = {
+                    if (selecting && id != null) selectedIds = if (chosen) selectedIds - id else selectedIds + id
+                    else selectedKey = item.key
+                }, shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.aspectRatio(1f).testTag("phone_gallery_item_${item.key}")
+                        .then(if (selecting) Modifier.semantics { this.selected = chosen } else Modifier),
                     color = MaterialTheme.colorScheme.surfaceContainerHigh) {
                     Box {
                         val image by produceState<ImageBitmap?>(null, target, item.key, revision, inboxRevision) {
@@ -195,6 +257,8 @@ internal fun PhoneGalleryPage(
                         }
                         if (image != null) Image(requireNotNull(image), item.title, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                         else Icon(Icons.Default.Image, item.title, Modifier.align(Alignment.Center).size(30.dp))
+                        if (selecting) Checkbox(checked = chosen, onCheckedChange = null,
+                            modifier = Modifier.align(Alignment.TopStart).padding(4.dp))
                         if (item is GalleryItem.Saved && item.photo.favorite) Icon(Icons.Default.Favorite,
                             "Favorite", Modifier.align(Alignment.TopEnd).padding(6.dp).size(18.dp),
                             tint = MaterialTheme.colorScheme.primary)
@@ -225,7 +289,7 @@ internal fun PhoneGalleryPage(
             dismissButton = { TextButton(enabled = !busy, onClick = { albumDialogId = null }) { Text("Cancel") } })
     }
 
-    if (selected != null && shareBytes == null) key(selected.key) {
+    if (selected != null && shareBytes == null && fullPhotoKey == null) key(selected.key) {
         val bytes by produceState<ByteArray?>(null, target, selected.key, inboxRevision) {
             value = try { selected.read(store, phone, target) }
             catch (e: CancellationException) { throw e }
@@ -240,6 +304,8 @@ internal fun PhoneGalleryPage(
                     if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     bytes?.let { PhonePhotoView(it, selected.title, Modifier.fillMaxWidth().height(220.dp)) }
                         ?: Text("Photo is loading or unavailable.")
+                    TextButton(onClick = { fullPhotoKey = selected.key }, enabled = bytes != null,
+                        modifier = Modifier.testTag("phone_gallery_fullscreen")) { Text("Open full screen") }
                     if (photo == null) Button(onClick = {
                         bytes?.let { image -> change("Saved to camera roll.") {
                             selectedKey = "saved:" + store.saveCopy(target, image, selected.title)
@@ -262,24 +328,76 @@ internal fun PhoneGalleryPage(
                     }
                     OutlinedButton(onClick = { bytes?.let { image -> change("Wallpaper updated.") { onWallpaper(image); selectedKey = null } } },
                         enabled = bytes != null && !busy, modifier = Modifier.fillMaxWidth()) { Text("Set as wallpaper") }
-                    OutlinedButton(onClick = { shareBytes = bytes }, enabled = bytes != null && !busy && contacts.isNotEmpty(),
+                    OutlinedButton(onClick = { shareBytes = bytes?.let { listOf(it) } }, enabled = bytes != null && !busy && contacts.isNotEmpty(),
                         modifier = Modifier.fillMaxWidth()) { Text("Share in Messages") }
                     if (photo != null) TextButton(onClick = { deletePhoto = photo; selectedKey = null }, enabled = !busy) { Text("Delete saved copy") }
                 }
             }, confirmButton = { TextButton(onClick = { selectedKey = null }, enabled = !busy) { Text("Done") } })
     }
 
-    shareBytes?.let { image ->
+    fullPhotoKey?.let { photoKey ->
+        val photos = if (shown.any { it.key == photoKey }) shown else listOfNotNull(selected)
+        val initial = photos.indexOfFirst { it.key == photoKey }
+        if (initial >= 0) {
+            PhoneGalleryViewer(
+                descriptions = photos.map { it.title },
+                initialPage = initial,
+                read = { index -> photos[index].read(store, phone, target) },
+                onDismiss = { index ->
+                    selectedKey = photos.getOrNull(index)?.key
+                    fullPhotoKey = null
+                }
+            )
+        }
+    }
+
+    shareBytes?.let { images ->
         AlertDialog(onDismissRequest = { shareBytes = null }, title = { Text("Share with…") },
             text = {
                 Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
-                    Text("The photo will be attached to a draft. Nothing is sent until you tap Send.")
+                    Text(if (images.size == 1) "The photo will be attached to a draft. Nothing is sent until you tap Send."
+                        else "${images.size} photos will be attached to a draft. Nothing is sent until you tap Send.")
                     contacts.forEach { (id, name) ->
-                        TextButton(onClick = { shareBytes = null; selectedKey = null; onShare(id, image) },
+                        TextButton(onClick = {
+                            shareBytes = null
+                            selectedKey = null
+                            endSelection()
+                            if (onShareMultiple != null) onShareMultiple(id, images) else onShare(id, images.single())
+                        },
                             modifier = Modifier.fillMaxWidth()) { Text(name) }
                     }
                 }
             }, confirmButton = { TextButton(onClick = { shareBytes = null }) { Text("Cancel") } })
+    }
+
+    bulkAlbum?.let { ids ->
+        AlertDialog(onDismissRequest = { if (!busy) bulkAlbum = null }, title = { Text("Add ${ids.size} photos to album") },
+            text = {
+                Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                    saved.albums.forEach { album ->
+                        TextButton(onClick = {
+                            change("Added to ${album.name}.") {
+                                store.setMembership(target, ids, album.id, true)
+                                bulkAlbum = null
+                                endSelection()
+                            }
+                        }, enabled = !busy, modifier = Modifier.fillMaxWidth()) { Text(album.name) }
+                    }
+                }
+            }, confirmButton = { TextButton(onClick = { bulkAlbum = null }, enabled = !busy) { Text("Cancel") } })
+    }
+
+    bulkDelete?.let { ids ->
+        AlertDialog(onDismissRequest = { if (!busy) bulkDelete = null }, title = { Text("Delete ${ids.size} saved photos?") },
+            text = { Text("Only the Gallery copies will be removed. Photos saved elsewhere will not change.") },
+            confirmButton = { TextButton(onClick = {
+                change("Deleted ${ids.size} saved photos.") {
+                    store.remove(target, ids)
+                    bulkDelete = null
+                    endSelection()
+                }
+            }, enabled = !busy, modifier = Modifier.testTag("phone_gallery_confirm_bulk_delete")) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { bulkDelete = null }, enabled = !busy) { Text("Cancel") } })
     }
 
     deletePhoto?.let { photo ->
@@ -296,3 +414,5 @@ internal fun PhoneGalleryPage(
             dismissButton = { TextButton(onClick = { deleteAlbum = null }) { Text("Cancel") } })
     }
 }
+
+private const val MESSAGE_PAGE_SIZE = 48

@@ -139,4 +139,91 @@ class PhonePhotoIntegrationTest {
             other.delete()
         }
     }
+
+    @Test fun sendsOneRequestWithOrderedPhotosAndRetriesWithoutDuplicatingAttachments() = runBlocking<Unit> {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val app = DefaultAppContainer(context)
+        val lead = app.characterRepository.createManualCharacter(ManualCharacterFields(name = "Ari"))
+        val persona = app.personaRepository.createManualPersona(ManualPersonaFields(name = "Morgan"))
+        val chat = app.chatRepository.createSoloChat("Multi-photo test", persona, lead, "Ari", "")
+        val contact = "character:$lead"
+        val target = StoryPhoneActions.Target(chat, persona)
+        app.chatRepository.saveEngineDefaults(EngineDefaultsEntity(selectedModelId = "mock/vision"))
+        val images = listOf(Color.RED, Color.GREEN, Color.BLUE, Color.MAGENTA).map { color ->
+            val file = File.createTempFile("photo-", ".png", context.cacheDir)
+            val bitmap = Bitmap.createBitmap(36, 29, Bitmap.Config.ARGB_8888)
+            try {
+                bitmap.eraseColor(color)
+                file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                CharacterPhotoBank.prepareJpeg(context, Uri.fromFile(file))
+            } finally {
+                bitmap.recycle()
+                file.delete()
+            }
+        }
+        val requests = mutableListOf<List<RoleplayMessage>>()
+        var fail = false
+        val provider = object : ModelProvider {
+            override suspend fun getModels() = emptyList<OpenRouterModel>()
+            override suspend fun getEndpoints(modelId: String) = emptyList<ProviderEndpoint>()
+            override suspend fun supportsImageInput(modelId: String) = true
+            override fun cachedContextLength(modelId: String): Int = 32_000
+            override fun streamResponse(messages: List<RoleplayMessage>, options: GenerationOptions) =
+                (if (fail) flowOf(StreamEvent.Error(IllegalStateException("HTTP 429: fixture")))
+                else flowOf(StreamEvent.Content("I've got them."), StreamEvent.Done(null))).also { requests.add(messages) }
+        }
+        val phone = checkNotNull(app.storyPhone)
+        val engine = PhoneReplyEngine(app.chatRepository, provider, phone)
+        phone.saveDraftPhotos(target, contact, images)
+        PhoneAttachmentDrafts(context).let { reopened ->
+            assertEquals(images.map { it.toList() }, reopened.read(target, contact).map { it.toList() })
+            reopened.write(target, contact, images.filterIndexed { index, _ -> index != 1 })
+        }
+        assertEquals(listOf(images[0], images[2], images[3]).map { it.toList() },
+            phone.draftPhotos(target, contact).map { it.toList() })
+        val secondChat = app.chatRepository.createSoloChat("Other", persona, lead, "Ari", "")
+        assertTrue(phone.draftPhotos(StoryPhoneActions.Target(secondChat, persona), contact).isEmpty())
+        phone.saveDraftPhotos(target, contact, emptyList())
+        var originalReply = ""
+        for (count in 1..4) {
+            val caption = if (count == 4) "" else "Caption $count"
+            val messageId = "set-$count"
+            val preview = engine.inspectDraft(target, contact, caption, images.take(count))
+            val previousNumber = requests.size
+            val replyId = engine.reply(phone.prepareText(target, contact, messageId, caption, count.toLong(), images.take(count)))
+            if (count == 3) originalReply = replyId
+            assertEquals(previousNumber + 1, requests.size)
+            assertEquals(count, preview.currentImageCount)
+            assertEquals(images.take(count).map { it.toList() }, requests.last().last().images.map { it.bytes.toList() })
+            assertEquals(preview.messages.map { it.images.map(ProviderImage::sha256) },
+                requests.last().map { it.images.map(ProviderImage::sha256) })
+            assertTrue(requests.last().sumOf { it.images.size } <= 4)
+            assertEquals(count, phone.textGenerationDetails(target, contact, replyId)?.currentImageCount)
+            assertEquals(preview.historicalImageCount, phone.textGenerationDetails(target, contact, replyId)?.historicalImageCount)
+            if (caption.isBlank()) assertEquals(PhonePhotoContract.PHOTO_ONLY, phone.message(target, contact, messageId)?.text)
+        }
+        assertEquals(0, engine.inspectHistorical(target, contact, originalReply, continuation = true)
+            .messages.count { it.sourceMessageId == "set-4" })
+        assertEquals(3, engine.inspectHistorical(target, contact, originalReply).currentImageCount)
+
+        val saved = requireNotNull(phone.message(target, contact, "set-4"))
+        val originals = phone.messagePhotos(target, contact, saved.id).map { it.id }
+        phone.editText(target, contact, saved, "Shared caption")
+        assertEquals(originals, phone.messagePhotos(target, contact, saved.id).map { it.id })
+        fail = true
+        assertTrue(runCatching { engine.reply(phone.prepareText(target, contact, "retry-set", "", 8, images)) }.isFailure)
+        val beforeRetry = phone.messagePhotos(target, contact, "retry-set").map { it.id }
+        assertEquals(4, beforeRetry.size)
+        fail = false
+        engine.reply(phone.retryText(target, contact, "retry-set"))
+        assertEquals(beforeRetry, phone.messagePhotos(target, contact, "retry-set").map { it.id })
+        assertEquals(1, phone.messages(target, contact).count { it.id == "retry-set" })
+        val a = phone.galleryAttachmentPage(target, false, 3)
+        val b = phone.galleryAttachmentPage(target, false, 3, checkNotNull(a.older))
+        assertEquals(6, (a.attachments + b.attachments).map { it.messageId to it.attachmentId }.distinct().size)
+        phone.deleteText(target, contact, requireNotNull(phone.message(target, contact, "retry-set")))
+        assertTrue(phone.messagePhotos(target, contact, "retry-set").isEmpty())
+        assertEquals(originals, phone.messagePhotos(target, contact, "set-4").map { it.id })
+    }
+
 }

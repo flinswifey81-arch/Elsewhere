@@ -5,10 +5,11 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import java.util.UUID
 
 /** Private Lab store. No access to the production database or model provider. */
 class PhoneStore(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, 3) {
+    SQLiteOpenHelper(context.applicationContext, DATABASE_NAME, null, 4) {
     private val databaseFile = context.applicationContext.getDatabasePath(DATABASE_NAME)
 
     fun existsOnDisk(): Boolean = databaseFile.isFile
@@ -24,9 +25,19 @@ class PhoneStore(context: Context) :
     override fun onConfigure(db: SQLiteDatabase) { db.setForeignKeyConstraintsEnabled(true) }
     override fun onCreate(db: SQLiteDatabase) { SCHEMA.forEach { db.execSQL(it) } }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        require(oldVersion in 1..2 && newVersion == 3) { "No Phone Lab migration from $oldVersion to $newVersion" }
+        require(oldVersion in 1..3 && newVersion == 4) { "No Phone Lab migration from $oldVersion to $newVersion" }
         if (oldVersion == 1) db.execSQL(SCHEMA_DETAILS)
+        else {
+            db.execSQL("ALTER TABLE phone_generation ADD COLUMN current_images INTEGER CHECK(current_images BETWEEN 0 AND 4)")
+            db.execSQL("ALTER TABLE phone_generation ADD COLUMN historical_images INTEGER CHECK(historical_images BETWEEN 0 AND 4)")
+        }
+        if (oldVersion == 3) db.execSQL("ALTER TABLE phone_photo RENAME TO phone_photo_v3")
         db.execSQL(SCHEMA_PHOTOS)
+        if (oldVersion == 3) {
+            db.execSQL("INSERT INTO phone_photo(world,campaign,persona,contact,message,attachment,position,jpeg) " +
+                "SELECT world,campaign,persona,contact,message,'legacy-photo',0,jpeg FROM phone_photo_v3")
+            db.execSQL("DROP TABLE phone_photo_v3")
+        }
     }
 
     fun registerContact(key: ThreadKey, role: ContactRole, name: String) {
@@ -47,9 +58,14 @@ class PhoneStore(context: Context) :
     fun savePersonaText(
         key: ThreadKey, messageId: String, ordinal: Int, text: String, timestamp: Long,
         photo: ByteArray? = null,
+    ) = savePersonaText(key, messageId, ordinal, text, timestamp, listOfNotNull(photo))
+
+    fun savePersonaText(
+        key: ThreadKey, messageId: String, ordinal: Int, text: String, timestamp: Long,
+        photos: List<ByteArray>,
     ) {
         append(key, messageId, ordinal, Speaker.PERSONA,
-            if (photo != null && text.isBlank()) PHOTO_ONLY_TEXT else text, timestamp, photo)
+            if (photos.isNotEmpty() && text.isBlank()) PHOTO_ONLY_TEXT else text, timestamp, photos)
     }
     fun saveContactReply(key: ThreadKey, messageId: String, ordinal: Int, text: String, timestamp: Long) {
         append(key, messageId, ordinal, Speaker.CONTACT, text, timestamp)
@@ -82,8 +98,8 @@ class PhoneStore(context: Context) :
                 val paired = adjacentMessage(key, row, before = false)?.takeIf { sameGeneration(row, it) }
                 val source = adjacentMessage(key, row, before = true)
                 require(source != null && source.id == stableId(sourceId) && source.speaker == Speaker.PERSONA &&
-                    existing == row && samePhoto(key, row.id, bytes) && paired == second &&
-                    (second == null || samePhoto(key, second.id, null))) { "Reply ID already used" }
+                    existing == row && samePhotos(key, row.id, listOfNotNull(bytes)) && paired == second &&
+                    (second == null || samePhotos(key, second.id, emptyList()))) { "Reply ID already used" }
             } else {
                 val current = history(key, ordinal, 1).singleOrNull()
                 require(current != null && current.id == stableId(sourceId) && current.speaker == Speaker.PERSONA) {
@@ -127,7 +143,7 @@ class PhoneStore(context: Context) :
         require((text == null) == (id == null)) { "A second reply needs both text and a stable ID." }
         if (id == null) return null
         require(stableId(id) != first.id) { "A second reply needs its own message ID." }
-        return first.copy(id = id, text = boundedText(requireNotNull(text), 4000), hasPhoto = false)
+        return first.copy(id = id, text = boundedText(requireNotNull(text), 4000), hasPhoto = false, attachmentCount = 0)
     }
 
     private fun SQLiteDatabase.insertContactGeneration(
@@ -137,56 +153,76 @@ class PhoneStore(context: Context) :
         require(find(key, first.id) == null && (second == null || find(key, second.id) == null)) {
             "Reply ID already used"
         }
-        insertMessage(key, first, photo)
+        insertMessage(key, first, listOfNotNull(photo))
         if (details != null) putDetails(key, first.id, details)
         if (second != null) {
-            insertMessage(key, second, null)
+            insertMessage(key, second, emptyList())
             if (details != null) putDetails(key, second.id, details)
         }
     }
 
     private fun append(
         key: ThreadKey, messageId: String, ordinal: Int, speaker: Speaker, text: String, stamp: Long,
-        photo: ByteArray? = null,
+        photos: List<ByteArray> = emptyList(),
     ) {
-        val bytes = photo?.let(PhoneSentPhoto::copyValidated)
+        require(photos.size <= MAX_ATTACHMENTS) { "A text can contain up to four photos." }
+        val bytes = photos.map(PhoneSentPhoto::copyValidated)
         val candidate = PhoneMessage(stableId(messageId), chapter(ordinal), speaker, boundedText(text, 4000),
-            stamp, hasPhoto = bytes != null)
+            stamp, hasPhoto = bytes.isNotEmpty(), attachmentCount = bytes.size)
         writableDatabase.inTransaction {
             val previous = find(key, candidate.id)
             if (previous == null) insertMessage(key, candidate, bytes)
-            else require(previous == candidate && samePhoto(key, candidate.id, bytes)) { "Message ID already used" }
+            else require(previous == candidate && samePhotos(key, candidate.id, bytes)) { "Message ID already used" }
         }
     }
 
-    private fun SQLiteDatabase.insertMessage(key: ThreadKey, row: PhoneMessage, photo: ByteArray?) {
+    private fun SQLiteDatabase.insertMessage(key: ThreadKey, row: PhoneMessage, photos: List<ByteArray>) {
         insertOrThrow("phone_text", null, key.values().apply {
             put("id", row.id); put("chapter", row.chapter); put("speaker", row.speaker.name)
             put("body", row.text); put("stamp", row.timestamp)
         })
-        if (photo != null) insertOrThrow("phone_photo", null, key.values().apply {
-            put("message", row.id); put("jpeg", photo)
-        })
+        photos.forEachIndexed { position, jpeg ->
+            insertOrThrow("phone_photo", null, key.values().apply {
+                put("message", row.id)
+                put("attachment", UUID.randomUUID().toString())
+                put("position", position)
+                put("jpeg", jpeg)
+            })
+        }
     }
 
-    private fun SQLiteDatabase.samePhoto(key: ThreadKey, id: String, expected: ByteArray?): Boolean {
-        val actual = queryList("SELECT jpeg FROM phone_photo WHERE $THREAD AND message=?", key.args(id)) {
+    private fun SQLiteDatabase.samePhotos(key: ThreadKey, id: String, expected: List<ByteArray>): Boolean {
+        val actual = queryList("SELECT jpeg FROM phone_photo WHERE $THREAD AND message=? ORDER BY position", key.args(id)) {
             getBlob(0)
-        }.singleOrNull()
-        return if (expected == null) actual == null else actual != null && actual.contentEquals(expected)
+        }
+        return actual.size == expected.size && actual.indices.all { actual[it].contentEquals(expected[it]) }
     }
 
-    /** Read only the selected visible message's photo; byte arrays do not alias stored data. */
-    fun readPhoto(key: ThreadKey, cutoff: Int, messageId: String): ByteArray? {
+    class Attachment internal constructor(val id: String, val position: Int, val jpeg: ByteArray)
+
+    /** Read only the selected visible message's photos; bytes never alias stored data. */
+    fun readPhotos(key: ThreadKey, cutoff: Int, messageId: String): List<Attachment> =
+        readAttachments(key, cutoff, messageId, null)
+
+    /** Compatibility for a single-photo consumer. */
+    fun readPhoto(key: ThreadKey, cutoff: Int, messageId: String): ByteArray? =
+        readPhotos(key, cutoff, messageId).firstOrNull()?.jpeg
+
+    fun readPhoto(key: ThreadKey, cutoff: Int, messageId: String, attachmentId: String): ByteArray? =
+        readAttachments(key, cutoff, messageId, stableId(attachmentId)).singleOrNull()?.jpeg
+
+    private fun readAttachments(
+        key: ThreadKey, cutoff: Int, messageId: String, attachmentId: String?
+    ): List<Attachment> {
         val visibleCutoff = chapter(cutoff).toString()
         val id = stableId(messageId)
-        if (!existsOnDisk()) return null
+        if (!existsOnDisk()) return emptyList()
         return readableDatabase.queryList(
-            "SELECT p.jpeg FROM phone_photo p JOIN phone_text t ON " +
-                "t.world=p.world AND t.campaign=p.campaign AND t.persona=p.persona AND t.contact=p.contact AND t.id=p.message " +
-                "WHERE p.world=? AND p.campaign=? AND p.persona=? AND p.contact=? AND p.message=? AND t.chapter<=? AND t.body<>''",
-            key.args(id, visibleCutoff)
-        ) { getBlob(0) }.singleOrNull()
+            "SELECT p.attachment,p.position,p.jpeg FROM phone_photo p JOIN phone_text t ON $PHOTO_JOIN " +
+                "WHERE $PHOTO_THREAD AND p.message=? AND t.chapter<=? AND t.body<>''" +
+                (if (attachmentId == null) "" else " AND p.attachment=?") + " ORDER BY p.position",
+            if (attachmentId == null) key.args(id, visibleCutoff) else key.args(id, visibleCutoff, attachmentId)
+        ) { Attachment(getString(0), getInt(1), getBlob(2)) }
     }
 
     fun prepareReply(key: ThreadKey, ordinal: Int, pendingPersonaMessageId: String): PhoneTextRequest =
@@ -196,32 +232,39 @@ class PhoneStore(context: Context) :
         }
 
     /** Build the same chronological text window as Send without creating a contact or text row. */
-    fun previewReply(key: ThreadKey, ordinal: Int, displayName: String, draft: String): PhoneTextRequest {
+    fun previewReply(
+        key: ThreadKey, ordinal: Int, displayName: String, draft: String, attachmentCount: Int = 0
+    ): PhoneTextRequest {
+        require(attachmentCount in 0..MAX_ATTACHMENTS)
+        val text = if (attachmentCount > 0 && draft.isBlank()) PHOTO_ONLY_TEXT else draft
         val pending = PhoneMessage("inspected-unsent-draft", chapter(ordinal), Speaker.PERSONA,
-            boundedText(draft, 4000), timestamp = 0L)
+            boundedText(text, 4000), timestamp = 0L, hasPhoto = attachmentCount > 0, attachmentCount = attachmentCount)
         val saved = if (existsOnDisk()) history(key, ordinal, PhoneTextRequest.MAX_ITEMS - 1) else emptyList()
         return PhoneTextRequest.compile(displayName, pending.id, saved + pending)
     }
 
-    fun editMessage(key: ThreadKey, cutoff: Int, expectedMessage: PhoneMessage, text: String) =
-        writeMessageBody(key, cutoff, expectedMessage, boundedText(text, 4000))
+    /** A blank caption removes only the descriptive text when the message has photos. */
+    fun editMessage(key: ThreadKey, cutoff: Int, expectedMessage: PhoneMessage, text: String) {
+        val body = boundedText(
+            if (expectedMessage.hasPhoto && text.isBlank()) PHOTO_ONLY_TEXT else text, 4000
+        )
+        writableDatabase.inTransaction {
+            requireEditableMessage(key, cutoff, expectedMessage)
+            replaceBody(key, expectedMessage.id, body)
+        }
+    }
 
     /**
      * Remove the body and hide the text from all threads and future provider requests. An empty
      * row retains only identity/order/provenance, so accepted notes keep their stable source ID
      * and regeneration cannot silently substitute a different earlier Persona text after deletion.
      */
-    fun deleteMessage(key: ThreadKey, cutoff: Int, expectedMessage: PhoneMessage) =
-        writeMessageBody(key, cutoff, expectedMessage, body = "")
-
-    private fun writeMessageBody(key: ThreadKey, cutoff: Int, expected: PhoneMessage, body: String) {
+    fun deleteMessage(key: ThreadKey, cutoff: Int, expectedMessage: PhoneMessage) {
         writableDatabase.inTransaction {
-            requireEditableMessage(key, cutoff, expected)
-            replaceBody(key, expected.id, body)
-            if (body.isEmpty()) {
-                delete("phone_photo", "$THREAD AND message=?", key.args(expected.id))
-                delete("phone_generation", "$THREAD AND message=?", key.args(expected.id))
-            }
+            requireEditableMessage(key, cutoff, expectedMessage)
+            replaceBody(key, expectedMessage.id, "")
+            delete("phone_photo", "$THREAD AND message=?", key.args(expectedMessage.id))
+            delete("phone_generation", "$THREAD AND message=?", key.args(expectedMessage.id))
         }
     }
 
@@ -283,7 +326,7 @@ class PhoneStore(context: Context) :
         val request = PhoneTextRequest.compile(name, source.id, prefix)
         val continuationRequest = if (!continuation) request else request.copy(history = request.history +
             PhoneTextRequest.Turn(PhoneTextRequest.Role.ASSISTANT, reply.text,
-                sourceMessageId = reply.id, hasPhoto = reply.hasPhoto) +
+                sourceMessageId = reply.id, hasPhoto = reply.hasPhoto, attachmentCount = reply.attachmentCount) +
             PhoneTextRequest.Turn(PhoneTextRequest.Role.USER,
                 "[APP DIRECTION] Continue your last text. Only write the new words, without repeating it."))
         return Regeneration(reply, source, continuationRequest, continuation)
@@ -327,25 +370,32 @@ class PhoneStore(context: Context) :
             if (row == null || row.chapter > chapter(cutoff) || row.speaker != Speaker.CONTACT || row.text.isBlank()) {
                 return@inTransaction null
             }
-            queryList("SELECT requested,resolved,provider,prompt,completion,total,reasoning,cached,cost,finish,duration" +
+            queryList("SELECT requested,resolved,provider,prompt,completion,total,reasoning,cached,cost,finish,duration,current_images,historical_images" +
                 " FROM phone_generation WHERE $THREAD AND message=?", key.args(id)) {
                 PhoneGenerationDetails(
                     requestedModel = getString(0), resolvedModel = getString(1), provider = getString(2),
                     promptTokens = nullableInt(3), completionTokens = nullableInt(4), totalTokens = nullableInt(5),
                     reasoningTokens = nullableInt(6), cachedTokens = nullableInt(7),
                     reportedCost = if (isNull(8)) null else getDouble(8), finishReason = getString(9),
-                    durationMs = if (isNull(10)) null else getLong(10)
+                    durationMs = if (isNull(10)) null else getLong(10),
+                    currentImageCount = nullableInt(11), historicalImageCount = nullableInt(12)
                 )
             }.singleOrNull()
         }
 
     private fun SQLiteDatabase.putDetails(key: ThreadKey, messageId: String, details: PhoneGenerationDetails) {
+        val current = details.currentImageCount ?: 0
+        val historical = details.historicalImageCount ?: 0
+        require(current in 0..MAX_ATTACHMENTS && historical in 0..(MAX_ATTACHMENTS - current)) {
+            "Invalid Phone generation image total."
+        }
         check(insertWithOnConflict("phone_generation", null, key.values().apply {
             put("message", messageId)
             put("requested", details.requestedModel); put("resolved", details.resolvedModel); put("provider", details.provider)
             put("prompt", details.promptTokens); put("completion", details.completionTokens); put("total", details.totalTokens)
             put("reasoning", details.reasoningTokens); put("cached", details.cachedTokens)
             put("cost", details.reportedCost); put("finish", details.finishReason); put("duration", details.durationMs)
+            put("current_images", details.currentImageCount); put("historical_images", details.historicalImageCount)
         }, SQLiteDatabase.CONFLICT_REPLACE) != -1L) { "Could not save generation details." }
     }
 
@@ -358,19 +408,47 @@ class PhoneStore(context: Context) :
         ).asReversed()
     }
 
-    data class VisiblePhoto(val messageId: String, val timestamp: Long)
+    data class VisiblePhoto(
+        val messageId: String, val timestamp: Long, val attachmentId: String, val position: Int,
+        val sequence: Long, val cursorAfter: PhotoCursor
+    )
 
-    /** Read only attachment metadata, within the same chapter window and exact thread. */
-    fun visiblePhotos(key: ThreadKey, cutoff: Int, speaker: Speaker, limit: Int): List<VisiblePhoto> {
-        require(limit in 1..200)
-        if (!existsOnDisk()) return emptyList()
-        return readableDatabase.queryList(
-            "SELECT id,stamp FROM phone_text WHERE $THREAD AND chapter<=? AND speaker=? AND body<>'' " +
-                "AND EXISTS(SELECT 1 FROM phone_photo p WHERE p.world=phone_text.world AND p.campaign=phone_text.campaign AND p.persona=phone_text.persona AND p.contact=phone_text.contact AND p.message=phone_text.id) " +
-                "ORDER BY stamp DESC,seq DESC LIMIT ?",
-            key.args(chapter(cutoff).toString(), speaker.name, limit.toString())
-        ) { VisiblePhoto(getString(0), getLong(1)) }
+    class PhotoCursor internal constructor(
+        internal val key: ThreadKey, internal val cutoff: Int, internal val speaker: Speaker,
+        internal val timestamp: Long, internal val sequence: Long, internal val position: Int
+    )
+
+    data class PhotoPage(val photos: List<VisiblePhoto>, val older: PhotoCursor?)
+
+    /** Metadata only. Keyset ordering is stable even if the boundary attachment is deleted. */
+    fun visiblePhotosPage(
+        key: ThreadKey, cutoff: Int, speaker: Speaker, pageSize: Int, before: PhotoCursor? = null
+    ): PhotoPage {
+        require(pageSize in 1..200) { "Invalid photo page size." }
+        val ordinal = chapter(cutoff)
+        require(before == null || (before.key == key && before.cutoff == ordinal && before.speaker == speaker)) {
+            "The thread, chapter or attachment view changed. Reopen it before loading older photos."
+        }
+        if (!existsOnDisk()) return PhotoPage(emptyList(), null)
+        val clause = if (before == null) "" else
+            " AND (t.stamp < ? OR (t.stamp = ? AND (t.seq < ? OR (t.seq = ? AND p.position > ?))))"
+        val args = if (before == null) key.args(ordinal.toString(), speaker.name, (pageSize + 1).toString())
+        else key.args(ordinal.toString(), speaker.name, before.timestamp.toString(), before.timestamp.toString(),
+            before.sequence.toString(), before.sequence.toString(), before.position.toString(), (pageSize + 1).toString())
+        val rows = readableDatabase.queryList(
+            "SELECT t.id,t.stamp,p.attachment,p.position,t.seq FROM phone_photo p JOIN phone_text t ON $PHOTO_JOIN " +
+                "WHERE $PHOTO_THREAD AND t.chapter<=? AND t.speaker=? AND t.body<>''" +
+                clause + " ORDER BY t.stamp DESC,t.seq DESC,p.position ASC LIMIT ?", args
+        ) {
+            val cursor = PhotoCursor(key, ordinal, speaker, getLong(1), getLong(4), getInt(3))
+            VisiblePhoto(getString(0), cursor.timestamp, getString(2), cursor.position, cursor.sequence, cursor)
+        }
+        val selected = rows.take(pageSize)
+        return PhotoPage(selected, selected.lastOrNull()?.cursorAfter?.takeIf { rows.size > pageSize })
     }
+
+    fun visiblePhotos(key: ThreadKey, cutoff: Int, speaker: Speaker, limit: Int): List<VisiblePhoto> =
+        visiblePhotosPage(key, cutoff, speaker, limit).photos
 
     /** A UI read watermark uses stored chapter/sequence order, never device-clock order. */
     data class MessagePosition(val chapter: Int, val sequence: Long) : Comparable<MessagePosition> {
@@ -530,17 +608,20 @@ class PhoneStore(context: Context) :
     companion object {
         const val PHOTO_ONLY_TEXT = "Photo"
         const val MAX_PHOTO_BYTES = PhoneSentPhoto.MAX_BYTES
+        const val MAX_ATTACHMENTS = 4
         private const val DATABASE_NAME = "elsewhere-phone-lab-private.db"
         private const val THREAD = "world=? AND campaign=? AND persona=? AND contact=?"
+        private const val PHOTO_THREAD = "p.world=? AND p.campaign=? AND p.persona=? AND p.contact=?"
+        private const val PHOTO_JOIN = "t.world=p.world AND t.campaign=p.campaign AND t.persona=p.persona AND t.contact=p.contact AND t.id=p.message"
         private const val SCHEMA_CONTACTS = "CREATE TABLE phone_contact (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN ('LEAD','NPC')),name TEXT NOT NULL,PRIMARY KEY(world,campaign,persona,contact))"
         private const val SCHEMA_TEXTS = "CREATE TABLE phone_text (seq INTEGER PRIMARY KEY AUTOINCREMENT,world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,id TEXT NOT NULL,chapter INTEGER NOT NULL CHECK(chapter >= 1),speaker TEXT NOT NULL CHECK(speaker IN ('PERSONA','CONTACT')),body TEXT NOT NULL,stamp INTEGER NOT NULL,UNIQUE(world,campaign,persona,contact,id),FOREIGN KEY(world,campaign,persona,contact) REFERENCES phone_contact(world,campaign,persona,contact) ON DELETE CASCADE)"
         private const val SCHEMA_CARRY = "CREATE TABLE phone_carry (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,id TEXT NOT NULL,dest TEXT NOT NULL CHECK(dest IN ('STORY_MEMORY','PLAYTHROUGH_LORE','WORLD_CANON_DRAFT')),body TEXT NOT NULL,chapter INTEGER NOT NULL CHECK(chapter >= 1),PRIMARY KEY(world,campaign,persona,contact,id),FOREIGN KEY(world,campaign,persona,contact) REFERENCES phone_contact(world,campaign,persona,contact) ON DELETE CASCADE)"
         private const val SCHEMA_SOURCE = "CREATE TABLE phone_source (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,carry TEXT NOT NULL,message TEXT NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(world,campaign,persona,contact,carry,message),FOREIGN KEY(world,campaign,persona,contact,carry) REFERENCES phone_carry(world,campaign,persona,contact,id) ON DELETE CASCADE,FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id))"
         private const val SCHEMA_TIMELINE = "CREATE INDEX phone_timeline ON phone_text(world,campaign,persona,contact,chapter,seq)"
         private const val SCHEMA_PROJECTION = "CREATE INDEX phone_projection ON phone_carry(world,campaign,dest,chapter,persona,contact)"
-        private const val SCHEMA_DETAILS = "CREATE TABLE phone_generation (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,message TEXT NOT NULL,requested TEXT,resolved TEXT,provider TEXT,prompt INTEGER,completion INTEGER,total INTEGER,reasoning INTEGER,cached INTEGER,cost REAL,finish TEXT,duration INTEGER,PRIMARY KEY(world,campaign,persona,contact,message),FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)"
-        private const val SCHEMA_PHOTOS = "CREATE TABLE phone_photo (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,message TEXT NOT NULL,jpeg BLOB NOT NULL CHECK(length(jpeg) BETWEEN 1 AND 262144),PRIMARY KEY(world,campaign,persona,contact,message),FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)"
-        private const val MESSAGE_COLUMNS = "id,chapter,speaker,body,stamp,EXISTS(SELECT 1 FROM phone_photo p WHERE p.world=phone_text.world AND p.campaign=phone_text.campaign AND p.persona=phone_text.persona AND p.contact=phone_text.contact AND p.message=phone_text.id)"
+        private const val SCHEMA_DETAILS = "CREATE TABLE phone_generation (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,message TEXT NOT NULL,requested TEXT,resolved TEXT,provider TEXT,prompt INTEGER,completion INTEGER,total INTEGER,reasoning INTEGER,cached INTEGER,cost REAL,finish TEXT,duration INTEGER,current_images INTEGER CHECK(current_images BETWEEN 0 AND 4),historical_images INTEGER CHECK(historical_images BETWEEN 0 AND 4),PRIMARY KEY(world,campaign,persona,contact,message),FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)"
+        private const val SCHEMA_PHOTOS = "CREATE TABLE phone_photo (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL,contact TEXT NOT NULL,message TEXT NOT NULL,attachment TEXT NOT NULL,position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 3),jpeg BLOB NOT NULL CHECK(length(jpeg) BETWEEN 1 AND 262144),PRIMARY KEY(world,campaign,persona,contact,message,attachment),UNIQUE(world,campaign,persona,contact,message,position),FOREIGN KEY(world,campaign,persona,contact,message) REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)"
+        private const val MESSAGE_COLUMNS = "id,chapter,speaker,body,stamp,(SELECT count(*) FROM phone_photo p WHERE p.world=phone_text.world AND p.campaign=phone_text.campaign AND p.persona=phone_text.persona AND p.contact=phone_text.contact AND p.message=phone_text.id)"
         private val SCHEMA = listOf(SCHEMA_CONTACTS, SCHEMA_TEXTS, SCHEMA_CARRY, SCHEMA_SOURCE, SCHEMA_TIMELINE, SCHEMA_PROJECTION, SCHEMA_DETAILS, SCHEMA_PHOTOS)
         private fun Cursor.nullableInt(index: Int): Int? = if (isNull(index)) null else getInt(index)
 
@@ -549,7 +630,7 @@ class PhoneStore(context: Context) :
             put("world", scope.worldId); put("campaign", scope.campaignId); put("persona", scope.personaId); put("contact", contactId)
         }
         private fun Cursor.message() = PhoneMessage(getString(0), getInt(1), Speaker.valueOf(getString(2)), getString(3),
-            getLong(4), hasPhoto = getInt(5) != 0)
+            getLong(4), hasPhoto = getInt(5) > 0, attachmentCount = getInt(5))
         private fun SQLiteDatabase.find(key: ThreadKey, id: String) = queryList(
             "SELECT $MESSAGE_COLUMNS FROM phone_text WHERE $THREAD AND id=?", key.args(id), { message() }
         ).singleOrNull()

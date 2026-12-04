@@ -7,7 +7,8 @@ data class PhoneTextRequest(val instructions: String, val history: List<Turn>) {
         val role: Role,
         val text: String,
         val sourceMessageId: String? = null,
-        val hasPhoto: Boolean = false
+        val hasPhoto: Boolean = false,
+        val attachmentCount: Int = if (hasPhoto) 1 else 0
     )
     internal companion object {
         const val MAX_ITEMS = 24
@@ -19,7 +20,7 @@ data class PhoneTextRequest(val instructions: String, val history: List<Turn>) {
             }
             val included = ordered.takeLast(MAX_ITEMS).map { m ->
                 Turn(if (m.speaker == Speaker.PERSONA) Role.USER else Role.ASSISTANT,
-                    m.text, sourceMessageId = m.id, hasPhoto = m.hasPhoto)
+                    m.text, sourceMessageId = m.id, hasPhoto = m.hasPhoto, attachmentCount = m.attachmentCount)
             }
             return PhoneTextRequest(
                 "Reply only with the text your contact sends in this one-to-one conversation. " +

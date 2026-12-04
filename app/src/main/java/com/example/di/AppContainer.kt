@@ -171,8 +171,15 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
         AppearanceRepository(context, dataCoordinator)
     }
 
+    private val phoneStoryMediaCleanup: (suspend (String) -> Unit)? by lazy {
+        if (com.example.BuildConfig.BUILD_TYPE == "phoneIntegration") {
+            val cleanup = com.example.phone.PhoneStoryMediaCleanup(context, database.personaDao())
+            cleanup::afterStoryDeleted
+        } else null
+    }
+
     override val chatRepository: ChatRepository by lazy {
-        ChatRepository(database.chatDao(), database.messageDao(), dataCoordinator, profileImageRepository)
+        ChatRepository(database.chatDao(), database.messageDao(), dataCoordinator, profileImageRepository, phoneStoryMediaCleanup)
     }
 
     override val modelProvider: com.example.domain.provider.ModelProvider by lazy {
@@ -194,7 +201,7 @@ class DefaultAppContainer(private val context: Context) : AppContainer {
     }
 
     override val messageAttachmentRepository: MessageAttachmentRepository by lazy {
-        MessageAttachmentRepository(context, database, dataCoordinator)
+        MessageAttachmentRepository(context, database, dataCoordinator, phoneStoryMediaCleanup)
     }
 
     override val profileImageRepository: ProfileImageRepository by lazy {

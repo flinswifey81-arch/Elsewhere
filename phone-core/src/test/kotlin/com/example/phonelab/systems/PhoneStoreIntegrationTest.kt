@@ -1,6 +1,7 @@
 package com.example.phonelab.systems
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import android.util.Base64
 import org.json.JSONObject
 import androidx.test.core.app.ApplicationProvider
@@ -243,6 +244,7 @@ class PhoneStoreIntegrationTest {
             phone.registerContact(thread, ContactRole.LEAD, "Camera")
             phone.savePersonaText(thread, "legacy", 1, "Existing V2 text", 1)
             phone.writableDatabase.execSQL("DROP TABLE phone_photo")
+            phone.writableDatabase.makeLegacyGenerationSchema()
             phone.writableDatabase.version = 2
         }
         PhoneStore(context).use { phone ->
@@ -368,6 +370,178 @@ class PhoneStoreIntegrationTest {
             assertFalse(phone.canRegenerate(key, 2, "follow-up"))
             assertEquals("This belongs to a different contact.", phone.history(sibling, 2, 1).single().text)
         }
+    }
+
+    @Test fun v3AttachmentMigrationPreservesScopedMessageAndGenerationIdentity() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val thread = ThreadKey(PhoneScope("photo-v3", "campaign", "player"), "lead")
+        val photos = listOf(PHOTO_A, PHOTO_B).map { Base64.decode(it, Base64.NO_WRAP) }
+        val details = PhoneGenerationDetails(requestedModel = "fixture/model", totalTokens = 31)
+        PhoneStore(context).use { phone ->
+            phone.registerContact(thread, ContactRole.LEAD, "Lead")
+            phone.savePersonaText(thread, "out", 2, "", 70, photos[0])
+            phone.commitContactReply(thread, "out", "in", 2, "Old reply", 71, details = details, photo = photos[1])
+            phone.writableDatabase.apply {
+                makeLegacyGenerationSchema()
+                execSQL("ALTER TABLE phone_photo RENAME TO photo_fixture_v4")
+                execSQL("CREATE TABLE phone_photo (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL," +
+                    "contact TEXT NOT NULL,message TEXT NOT NULL,jpeg BLOB NOT NULL CHECK(length(jpeg) BETWEEN 1 AND 262144)," +
+                    "PRIMARY KEY(world,campaign,persona,contact,message),FOREIGN KEY(world,campaign,persona,contact,message) " +
+                    "REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)")
+                execSQL("INSERT INTO phone_photo SELECT world,campaign,persona,contact,message,jpeg FROM photo_fixture_v4")
+                execSQL("DROP TABLE photo_fixture_v4")
+                version = 3
+            }
+        }
+        PhoneStore(context).use { phone ->
+            assertEquals(4, phone.writableDatabase.version)
+            assertEquals(emptyList<PhoneMessage>(), phone.history(thread, 1, 100))
+            val messages = phone.history(thread, 2, 100)
+            assertEquals(listOf("out", "in"), messages.map { it.id })
+            assertEquals(listOf(Speaker.PERSONA, Speaker.CONTACT), messages.map { it.speaker })
+            assertEquals(listOf(70L, 71L), messages.map { it.timestamp })
+            assertEquals(listOf(1, 1), messages.map { it.attachmentCount })
+            assertEquals(details, phone.generationDetails(thread, 2, "in"))
+            for ((index, message) in messages.withIndex()) {
+                val attachment = phone.readPhotos(thread, 2, message.id).single()
+                assertEquals(0, attachment.position)
+                assertArrayEquals(photos[index], phone.readPhoto(thread, 2, message.id, attachment.id))
+            }
+            val legacy = phone.exportBackupRows { it == thread }.apply {
+                getJSONArray("phone_photo").let { rows -> repeat(rows.length()) { index ->
+                    rows.getJSONObject(index).apply { remove("attachment"); remove("position") }
+                } }
+                getJSONArray("phone_generation").getJSONObject(0).apply {
+                    remove("current_images"); remove("historical_images")
+                }
+            }
+            phone.replaceBackupRows(legacy) { it == thread }
+            assertArrayEquals(photos[0], phone.readPhotos(thread, 2, "out").single().jpeg)
+            assertEquals(details, phone.generationDetails(thread, 2, "in"))
+        }
+    }
+
+    @Test fun multiPhotoRowsKeepOrderAcrossIdempotentRetryReopenEditAndReplay() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val thread = ThreadKey(PhoneScope("multi-photo", "campaign", "player"), "lead")
+        val siblings = listOf(
+            thread.copy(contactId = "other-lead"),
+            thread.copy(scope = thread.scope.copy(personaId = "other-persona")),
+            thread.copy(scope = thread.scope.copy(campaignId = "other-story"))
+        )
+        val a = Base64.decode(PHOTO_A, Base64.NO_WRAP)
+        val b = Base64.decode(PHOTO_B, Base64.NO_WRAP)
+        val ordered = listOf(a, b, b, a)
+        lateinit var ids: List<String>
+        PhoneStore(context).use { phone ->
+            (siblings + thread).forEach { phone.registerContact(it, ContactRole.LEAD, "Same name") }
+            for (count in 1..4) {
+                val body = if (count % 2 == 0) "" else "Shared caption #${count}"
+                phone.savePersonaText(thread, "out-$count", 2, body, count.toLong(), ordered.take(count))
+                val current = phone.prepareReply(thread, 2, "out-$count").history.last()
+                assertEquals(count, current.attachmentCount)
+                assertEquals(if (body.isEmpty()) "Photo" else body, current.text)
+            }
+            assertEquals(4, phone.previewReply(thread, 2, "Lead", "", 4).history.last().attachmentCount)
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.savePersonaText(thread, "too-many", 2, "", 5, ordered + b)
+            }
+            assertNull(phone.visibleMessage(thread, 2, "too-many"))
+            ids = phone.readPhotos(thread, 2, "out-4").map { it.id }
+            phone.savePersonaText(thread, "out-4", 2, "", 4, ordered.map { it.copyOf() })
+            assertEquals(ids, phone.readPhotos(thread, 2, "out-4").map { it.id })
+            assertEquals(4, ids.distinct().size)
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.savePersonaText(thread, "out-4", 2, "", 4, ordered.reversed().drop(1) + b)
+            }
+            phone.readPhotos(thread, 2, "out-4").first().jpeg.fill(0)
+            assertArrayEquals(a, phone.readPhoto(thread, 2, "out-4", ids[0]))
+            assertTrue(phone.readPhotos(thread, 1, "out-4").isEmpty())
+            assertTrue(siblings.all { phone.readPhoto(it, 2, "out-4", ids[0]) == null })
+            phone.commitContactReply(thread, "out-4", "reply", 2, "Got them.", 5,
+                details = PhoneGenerationDetails(currentImageCount = 4, historicalImageCount = 0))
+            phone.savePersonaText(thread, "future", 3, "", 6, listOf(b))
+        }
+        PhoneStore(context).use { phone ->
+            val saved = phone.readPhotos(thread, 2, "out-4")
+            assertEquals(ids, saved.map { it.id })
+            assertEquals((0..3).toList(), saved.map { it.position })
+            saved.forEachIndexed { index, attachment -> assertArrayEquals(ordered[index], attachment.jpeg) }
+            phone.editMessage(thread, 2, phone.visibleMessage(thread, 2, "out-4")!!, "A new caption")
+            assertEquals(ids, phone.readPhotos(thread, 2, "out-4").map { it.id })
+            phone.editMessage(thread, 2, phone.visibleMessage(thread, 2, "out-4")!!, " ")
+            assertEquals(PhoneStore.PHOTO_ONLY_TEXT, phone.visibleMessage(thread, 2, "out-4")!!.text)
+            assertEquals(ids, phone.readPhotos(thread, 2, "out-4").map { it.id })
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.editMessage(thread, 2, phone.visibleMessage(thread, 2, "reply")!!, "")
+            }
+            assertEquals("Got them.", phone.visibleMessage(thread, 2, "reply")!!.text)
+            assertEquals(4, phone.generationDetails(thread, 2, "reply")!!.currentImageCount)
+            val replay = phone.prepareRegeneration(thread, 3, "reply")
+            assertEquals("out-4", replay.request.history.last().sourceMessageId)
+            assertEquals(4, replay.request.history.last().attachmentCount)
+            assertFalse(replay.request.history.any { it.sourceMessageId == "future" })
+            phone.commitRegeneration(thread, 3, replay, "Replayed")
+            val continuation = phone.prepareRegeneration(thread, 3, "reply", continuation = true)
+            assertTrue(continuation.request.history.any { it.sourceMessageId == "out-4" && it.attachmentCount == 4 })
+            assertFalse(continuation.request.history.any { it.sourceMessageId == "future" })
+            phone.commitRegeneration(thread, 3, continuation, "Continued")
+            assertEquals(ids, phone.readPhotos(thread, 2, "out-4").map { it.id })
+            phone.deleteMessage(thread, 2, phone.visibleMessage(thread, 2, "out-4")!!)
+            assertTrue(phone.readPhotos(thread, 2, "out-4").isEmpty())
+            assertEquals(3, phone.readPhotos(thread, 2, "out-3").size)
+        }
+    }
+
+    @Test fun attachmentPagingAndArchivePreserveEachPhotoAndRejectOrderGapsAtomically() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val thread = ThreadKey(PhoneScope("multi-archive", "campaign", "player"), "lead")
+        val photo = Base64.decode(PHOTO_A, Base64.NO_WRAP)
+        PhoneStore(context).use { phone ->
+            phone.registerContact(thread, ContactRole.LEAD, "Lead")
+            phone.savePersonaText(thread, "older", 1, "", 12, List(4) { photo })
+            phone.savePersonaText(thread, "newer", 2, "", 12, List(3) { photo })
+            val first = phone.visiblePhotosPage(thread, 2, Speaker.PERSONA, 2)
+            val expected = listOf("newer:0", "newer:1", "newer:2", "older:0", "older:1", "older:2", "older:3")
+            fun label(p: PhoneStore.VisiblePhoto) = "${p.messageId}:${p.position}"
+            assertEquals(expected.take(2), first.photos.map(::label))
+            assertEquals(expected.drop(1), phone.visiblePhotosPage(thread, 2, Speaker.PERSONA, 10,
+                first.photos.first().cursorAfter).photos.map(::label))
+            assertThrows(IllegalArgumentException::class.java) {
+                phone.visiblePhotosPage(thread, 1, Speaker.PERSONA, 2, first.older)
+            }
+            val archive = phone.exportBackupRows { it == thread }
+            val ids = phone.visiblePhotos(thread, 2, Speaker.PERSONA, 10).map { it.attachmentId }
+            phone.replaceBackupRows(archive) { it == thread }
+            val restored = phone.visiblePhotos(thread, 2, Speaker.PERSONA, 10)
+            assertEquals(expected, restored.map(::label))
+            assertEquals(ids, restored.map { it.attachmentId })
+            val broken = JSONObject(archive.toString()).apply {
+                val rows = getJSONArray("phone_photo")
+                val missing = (0 until rows.length()).first {
+                    val row = rows.getJSONObject(it)
+                    row.getString("message") == "newer" && row.getInt("position") == 0
+                }
+                rows.remove(missing)
+            }
+            assertThrows(IllegalArgumentException::class.java) { phone.replaceBackupRows(broken) { true } }
+            assertEquals(ids, phone.visiblePhotos(thread, 2, Speaker.PERSONA, 10).map { it.attachmentId })
+            phone.deleteMessage(thread, 2, phone.visibleMessage(thread, 2, "newer")!!)
+            assertEquals(expected.drop(3), phone.visiblePhotosPage(thread, 2, Speaker.PERSONA, 10,
+                first.older).photos.map(::label))
+        }
+    }
+
+    private fun SQLiteDatabase.makeLegacyGenerationSchema() {
+        execSQL("ALTER TABLE phone_generation RENAME TO generation_fixture_v4")
+        execSQL("CREATE TABLE phone_generation (world TEXT NOT NULL,campaign TEXT NOT NULL,persona TEXT NOT NULL," +
+            "contact TEXT NOT NULL,message TEXT NOT NULL,requested TEXT,resolved TEXT,provider TEXT,prompt INTEGER,completion INTEGER," +
+            "total INTEGER,reasoning INTEGER,cached INTEGER,cost REAL,finish TEXT,duration INTEGER," +
+            "PRIMARY KEY(world,campaign,persona,contact,message),FOREIGN KEY(world,campaign,persona,contact,message) " +
+            "REFERENCES phone_text(world,campaign,persona,contact,id) ON DELETE CASCADE)")
+        execSQL("INSERT INTO phone_generation SELECT world,campaign,persona,contact,message,requested,resolved,provider," +
+            "prompt,completion,total,reasoning,cached,cost,finish,duration FROM generation_fixture_v4")
+        execSQL("DROP TABLE generation_fixture_v4")
     }
 
     private companion object {

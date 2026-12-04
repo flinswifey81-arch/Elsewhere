@@ -2,6 +2,7 @@ package com.example.domain.backup
 
 import android.content.Context
 import com.example.phone.PhoneAppearanceStore
+import com.example.phone.PhoneContactMediaStore
 import com.example.phone.PhoneContactPreferences
 import com.example.phone.PhoneContactPreferencesStore
 import com.example.phone.PhoneLook
@@ -51,10 +52,21 @@ internal class PhoneBackupSection(private val context: Context) {
         }
         val rows = PhoneStore(context).use { it.exportBackupRows { true } }
         val mediaSnapshot = media.snapshot(payload, staging, includeDeviceSources)
-        val snapshot = JSONObject().put("version", 3).put("looks", looks).put("rows", rows)
+        val contactAssets = mutableListOf<BackupBinarySource>()
+        val contactRows = JSONArray()
+        val owners = contactMediaOwners(payload)
+        PhoneContactMediaStore(context).archive({ it.storyId to it.personaId in owners }) { scope, kind, original ->
+            val owner = contactMediaOwner(scope, kind)
+            val copy = original.copyTo(File(staging, "phone-contact-$owner.jpg"))
+            contactAssets += source(copy, contactMediaName(owner), BackupFileKind.PHONE_CONTACT_MEDIA, owner, "image/jpeg")
+            contactRows.put(JSONObject().put("story", scope.storyId).put("persona", scope.personaId)
+                .put("contact", scope.contactId).put("kind", kind.name))
+        }
+        val snapshot = JSONObject().put("version", 4).put("looks", looks).put("rows", rows)
             .put("pulseModel", PulseModelSettings(context).getModel() ?: JSONObject.NULL)
             .put("contactPreferences", contactPreferences.backupSnapshot())
             .put("media", mediaSnapshot.metadata)
+            .put("contactMedia", contactRows)
         // Keep dormant scopes too: removing a cast member or a Campaign must
         // not silently remove their saved phone history from a full backup.
         val pulseFiles = pulseDirectory.listFiles().orEmpty().filter { it.isFile && PULSE_FILENAME.matches(it.name) }
@@ -66,7 +78,7 @@ internal class PhoneBackupSection(private val context: Context) {
             }
         val state = File(staging, "phone-state.json").apply { writeText(snapshot.toString()) }
         return listOf(source(state, STATE_PATH, BackupFileKind.PHONE_STATE, STATE_OWNER, "application/json")) +
-            wallpapers + pulseFiles + mediaSnapshot.files
+            wallpapers + pulseFiles + mediaSnapshot.files + contactAssets
     }
 
     fun validateManifest(payload: BackupPayload, manifest: BackupManifest) {
@@ -86,6 +98,10 @@ internal class PhoneBackupSection(private val context: Context) {
             BackupFileKind.PHONE_GALLERY_PHOTO, BackupFileKind.CHARACTER_PHOTO_BANK -> require(
                 file.mimeType == "image/jpeg" && file.byteSize in 4..com.example.phone.CharacterPhotoBank.MAX_JPEG_BYTES.toLong()
             ) { "Invalid Phone media image metadata." }
+            BackupFileKind.PHONE_CONTACT_MEDIA -> require(PULSE_OWNER.matches(file.ownerId) &&
+                file.entryName == contactMediaName(file.ownerId) && file.mimeType == "image/jpeg" &&
+                file.byteSize in 4..com.example.phone.CharacterPhotoBank.MAX_JPEG_BYTES.toLong()
+            ) { "Invalid Phone contact media metadata." }
             else -> Unit
         }
     }
@@ -124,6 +140,11 @@ internal class PhoneBackupSection(private val context: Context) {
         PulseModelSettings(context).replaceBackupModel(state.pulseModel.orEmpty())
         state.contacts?.let(contactPreferences::replaceBackup)
         state.media?.let { media.apply(it, backup, replacedCharacterIds) }
+        state.contactMedia?.let { records ->
+            PhoneContactMediaStore(context).replaceArchive(records) {
+                backup.extractedFiles.getValue(contactMediaName(contactMediaOwner(it.scope, it.kind))).readBytes()
+            }
+        }
     }
 
     private fun replaceFiles(
@@ -152,6 +173,7 @@ internal class PhoneBackupSection(private val context: Context) {
         val pulseModel: String?,
         val contacts: Map<String, PhoneContactPreferences>?,
         val media: PhoneMediaBackupSection.Media?,
+        val contactMedia: List<PhoneContactMediaStore.Archived>?,
     )
 
     private fun readState(backup: ValidatedBackup, allowDeviceSources: Boolean): SavedState? {
@@ -173,6 +195,12 @@ internal class PhoneBackupSection(private val context: Context) {
             }
             3 -> {
                 require(actualFields == fields + setOf("contactPreferences", "media")) { "Invalid Phone backup fields." }
+                contactPreferences.validateBackup(state.getJSONObject("contactPreferences"))
+            }
+            4 -> {
+                require(actualFields == fields + setOf("contactPreferences", "media", "contactMedia")) {
+                    "Invalid Phone backup fields."
+                }
                 contactPreferences.validateBackup(state.getJSONObject("contactPreferences"))
             }
             else -> error("Unsupported Phone backup version.")
@@ -205,11 +233,47 @@ internal class PhoneBackupSection(private val context: Context) {
             )
         }
         require(looks.keys.containsAll(wallpapers)) { "Phone wallpaper has no saved owner." }
-        val savedMedia = if (version == 3) media.read(state.getJSONObject("media"), backup, allowDeviceSources) else {
+        val savedMedia = if (version == 3 || version == 4) media.read(state.getJSONObject("media"), backup, allowDeviceSources) else {
             require(backup.manifest.files.none { it.kind.isPhoneMedia() }) { "Phone media has no compatible metadata." }
             null
         }
-        return SavedState(state.getJSONObject("rows"), looks, pulseModel, contacts, savedMedia)
+        val contactAssets = backup.manifest.files.filter { it.kind == BackupFileKind.PHONE_CONTACT_MEDIA }
+            .associateBy { it.entryName }.toMutableMap()
+        val savedContactMedia = if (version == 4) {
+            val records = state.getJSONArray("contactMedia")
+            require(records.length() <= minOf(BackupArchiveIO.MAX_ENTRY_COUNT, PhoneContactMediaStore.MAX_ARCHIVE_IMAGES)) { "Too many Phone contact images." }
+            val owners = contactMediaOwners(backup.payload)
+            List(records.length()) { index ->
+                val row = records.getJSONObject(index)
+                require(row.keys().asSequence().toSet() == setOf("story", "persona", "contact", "kind")) {
+                    "Invalid Phone contact image fields."
+                }
+                val scope = PhoneContactMediaStore.Scope(row.get("story") as String, row.get("persona") as String,
+                    row.get("contact") as String)
+                require(scope.storyId to scope.personaId in owners) { "Phone contact image has an unknown owner." }
+                val kind = PhoneContactMediaStore.Kind.valueOf(row.get("kind") as String)
+                val owner = contactMediaOwner(scope, kind)
+                val path = contactMediaName(owner)
+                val asset = requireNotNull(contactAssets.remove(path)) { "Missing or duplicate Phone contact image." }
+                require(asset.ownerId == owner && asset.mimeType == "image/jpeg" &&
+                    asset.byteSize in 4..com.example.phone.CharacterPhotoBank.MAX_JPEG_BYTES.toLong()) {
+                    "Invalid Phone contact image metadata."
+                }
+                val jpeg = backup.extractedFiles.getValue(path)
+                require(jpeg.length() == asset.byteSize) { "Phone contact image size does not match." }
+                PhoneContactMediaStore.validateJpeg(jpeg.readBytes())
+                PhoneContactMediaStore.Archived(scope, kind)
+            }
+        } else null
+        require(contactAssets.isEmpty()) { "Unexpected Phone contact image." }
+        return SavedState(state.getJSONObject("rows"), looks, pulseModel, contacts, savedMedia, savedContactMedia)
+    }
+
+    private fun contactMediaOwners(payload: BackupPayload): Set<Pair<String, String>> {
+        val stories = payload.chats.mapTo(hashSetOf()) { it.chatId }
+        val personas = payload.personas.mapTo(hashSetOf()) { it.personaId }
+        return payload.chatPersonaParticipants.filter { it.chatId in stories && it.personaId in personas }
+            .mapTo(hashSetOf()) { it.chatId to it.personaId }
     }
 
     private fun validThread(key: ThreadKey): Boolean {
@@ -236,11 +300,14 @@ internal class PhoneBackupSection(private val context: Context) {
         const val MAX_STATE_BYTES = 32L * 1024L * 1024L
         const val MAX_PULSE_BYTES = 16L * 1024L * 1024L
         fun BackupFileKind.isPhone(): Boolean = isPhoneMedia() || this in setOf(
-            BackupFileKind.PHONE_STATE, BackupFileKind.PHONE_PULSE, BackupFileKind.PHONE_WALLPAPER
+            BackupFileKind.PHONE_STATE, BackupFileKind.PHONE_PULSE, BackupFileKind.PHONE_WALLPAPER, BackupFileKind.PHONE_CONTACT_MEDIA
         )
         private val LOCAL_SCOPE = Regex("story-only:[a-f0-9]{64}")
         private val PULSE_OWNER = Regex("[a-f0-9]{64}")
         private val PULSE_FILENAME = Regex("[a-f0-9]{64}\\.json")
+        private fun contactMediaOwner(scope: PhoneContactMediaStore.Scope, kind: PhoneContactMediaStore.Kind) =
+            hash(scope.key + "\u0000" + kind.name)
+        private fun contactMediaName(owner: String) = "files/phone/contact-media/$owner.jpg"
         private fun wallpaperName(id: String) = "files/phone/wallpapers/${hash(id)}.jpg"
         private fun pulseName(id: String) = "files/phone/pulse/$id.json"
         private fun hash(id: String): String = MessageDigest.getInstance("SHA-256").digest(id.toByteArray())

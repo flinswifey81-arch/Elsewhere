@@ -71,4 +71,99 @@ class PhoneGalleryStoreTest {
             assertArrayEquals(bytes, appearance.file(owner.personaId)?.readBytes())
         } finally { source.delete() }
     }
+
+    @Test fun galleryBatchChangesAreAtomicAndOwnerScoped() = runBlocking<Unit> {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val owner = StoryPhoneActions.Target("batch-gallery", "first")
+        val sibling = owner.copy(personaId = "second")
+        val store = PhoneGalleryStore(context)
+        val first = image(Color.RED)
+        val second = image(Color.GREEN)
+        val ids = store.saveCopies(owner, listOf(first, second), "From Messages")
+        assertEquals(2, ids.distinct().size)
+        assertArrayEquals(first, store.read(owner, ids[0]))
+        assertArrayEquals(second, store.read(owner, ids[1]))
+        assertEquals(ids.reversed(), store.saveCopies(owner, listOf(second, first), "Deduped"))
+        val foreignPhoto = store.saveCopy(sibling, second, "Another phone")
+        val album = store.createAlbum(owner, "Messages")
+        val otherAlbum = store.createAlbum(sibling, "Private album")
+
+        assertTrue(runCatching { store.favorite(owner, listOf(ids[0], foreignPhoto), true) }.isFailure)
+        assertFalse(store.snapshot(owner).photos.any { it.favorite })
+        assertTrue(runCatching { store.setMembership(owner, listOf(ids[0], "missing"), album, true) }.isFailure)
+        assertTrue(runCatching { store.setMembership(owner, ids, otherAlbum, true) }.isFailure)
+        assertTrue(store.snapshot(owner).photos.all { it.albums.isEmpty() })
+        assertTrue(runCatching { store.remove(owner, listOf(ids[0], foreignPhoto)) }.isFailure)
+        assertEquals(ids.toSet(), store.snapshot(owner).photos.map { it.id }.toSet())
+
+        store.favorite(owner, ids, true)
+        store.setMembership(owner, ids, album, true)
+        assertTrue(PhoneGalleryStore(context).snapshot(owner).photos.all { it.favorite && it.albums == setOf(album) })
+        store.favorite(owner, ids, false)
+        assertFalse(store.snapshot(owner).photos.any { it.favorite })
+        store.remove(owner, ids)
+        assertTrue(store.snapshot(owner).photos.isEmpty())
+        assertEquals(album, store.snapshot(owner).albums.single().id)
+        assertArrayEquals(second, store.read(sibling, foreignPhoto))
+    }
+
+    @Test fun storyDeletionCleansOnlyItsGalleryContactMediaAndDrafts() = runBlocking<Unit> {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val app = com.example.di.DefaultAppContainer(context)
+        val lead = app.characterRepository.createManualCharacter(com.example.data.model.ManualCharacterFields(name = "Lead"))
+        val active = app.personaRepository.createManualPersona(com.example.data.model.ManualPersonaFields(name = "Active"))
+        val archived = app.personaRepository.createManualPersona(com.example.data.model.ManualPersonaFields(name = "Archived"))
+        val first = app.chatRepository.createSoloChat("Discard", active, lead)
+        val sibling = app.chatRepository.createSoloChat("Keep", active, lead)
+        val target = StoryPhoneActions.Target(first, active)
+        val archivedTarget = target.copy(personaId = archived)
+        val keep = target.copy(chatId = sibling)
+        val gallery = PhoneGalleryStore(context)
+        val media = PhoneContactMediaStore(context)
+        val drafts = PhoneAttachmentDrafts(context)
+        val appearance = PhoneAppearanceStore(context)
+        val contact = "character:$lead"
+        val bytes = image(Color.CYAN)
+        suspend fun save(t: StoryPhoneActions.Target) {
+            gallery.saveCopy(t, bytes, "Copy")
+            gallery.createAlbum(t, "Album")
+            media.setJpeg(t, contact, PhoneContactMediaStore.Kind.PORTRAIT, bytes)
+            media.setJpeg(t, contact, PhoneContactMediaStore.Kind.WALLPAPER, bytes)
+            drafts.write(t, contact, listOf(bytes))
+        }
+        save(target)
+        save(archivedTarget)
+        save(keep)
+        appearance.setGalleryWallpaper(active, bytes)
+        app.personaRepository.archivePersona(archived)
+
+        app.messageAttachmentRepository.deleteChatAndOwnedFiles(first)
+        for (deleted in listOf(target, archivedTarget)) {
+            assertTrue(gallery.snapshot(deleted).photos.isEmpty())
+            assertTrue(gallery.snapshot(deleted).albums.isEmpty())
+            assertNull(media.portrait(deleted, contact))
+            assertNull(media.wallpaper(deleted, contact))
+            assertTrue(drafts.read(deleted, contact).isEmpty())
+        }
+        assertEquals(1, gallery.snapshot(keep).photos.size)
+        assertEquals(1, gallery.snapshot(keep).albums.size)
+        assertArrayEquals(bytes, media.portrait(keep, contact)?.readBytes())
+        assertArrayEquals(bytes, media.wallpaper(keep, contact)?.readBytes())
+        assertArrayEquals(bytes, drafts.read(keep, contact).single())
+
+        app.chatRepository.deleteChat(sibling)
+        assertTrue(gallery.snapshot(keep).photos.isEmpty())
+        assertNull(media.portrait(keep, contact))
+        assertTrue(drafts.read(keep, contact).isEmpty())
+        assertArrayEquals(bytes, appearance.file(active)?.readBytes())
+    }
+
+    private fun image(color: Int): ByteArray = java.io.ByteArrayOutputStream().use { out ->
+        val bitmap = Bitmap.createBitmap(20, 20, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.eraseColor(color)
+            check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out))
+            out.toByteArray()
+        } finally { bitmap.recycle() }
+    }
 }
