@@ -117,7 +117,12 @@ class RedesignStoryPhoneTest {
         assertEquals(0, sent.size)
         awaitTag("pulse_refresh")
         compose.onNodeWithTag("pulse_refresh").performClick()
-        compose.onNodeWithTag("pulse_event_workshop").performClick()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("One request to fake/pulse.", substring = true).fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodes(hasTestTag("pulse_event_workshop") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        val workshop = compose.onNodeWithTag("pulse_event_workshop")
+        workshop.performScrollTo().assertIsDisplayed().assertIsOff().performClick().assertIsOn()
         compose.waitUntil(10000) {
             compose.onAllNodes(hasTestTag("pulse_generate") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
