@@ -207,8 +207,9 @@ class StoryPhoneActions(
             retry = replay == null && !useLiveStoryContext)
         val boundary = database.chatDao().getChatById(target.chatId)?.contextResetOrderIndex
         val historical = replay != null || !useLiveStoryContext
-        val context = assembleTextContext(target, speaker, snapshot.source.message.text, historical)
-            .copy(bankEntries = emptyList())
+        val eligibleContext = assembleTextContext(target, speaker, snapshot.source.message.text, historical)
+        val context = eligibleContext.copy(bankEntries = emptyList(),
+            identity = if (historical) listOf("Recorded group reply speaker: ${snapshot.speaker.name}") else eligibleContext.identity)
         val sourcePhotos = phone.groups.photos(key, cutoff, source).map { it.jpeg }
         val priorPhotos = snapshot.eligible.asReversed().asSequence()
             .filter { it.message.id != source && it.message.speaker == Speaker.PERSONA && it.message.hasPhoto }

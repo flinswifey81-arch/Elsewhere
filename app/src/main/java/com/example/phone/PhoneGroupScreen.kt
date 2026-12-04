@@ -372,7 +372,11 @@ internal fun PhoneGroupConversation(
                         onDetails = { currentActions.generationDetails(message.id) },
                         onInspect = { currentActions.inspect(null, message.id, PhoneGroupDraftUi()) },
                         onStory = { currentActions.addToStory(message.id) },
-                        enabled = working == null
+                        onShareEarlier = currentActions.shareEarlier?.takeIf { group.members.isNotEmpty() }
+                            ?.let { share -> { share(message.id) } },
+                        onRetry = currentActions.retry?.takeIf { message.canRetry && selected != null }
+                            ?.let { retry -> { runWork("Preparing reply") { retry(message.id, selected?.id) } } },
+                        mutationsEnabled = working == null
                     )
                 }
                 if (hasOlder) item(key = "group-older") {

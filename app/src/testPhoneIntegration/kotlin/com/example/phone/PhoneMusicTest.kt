@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.ProviderInfo
+import android.content.res.AssetFileDescriptor
+import android.os.Bundle
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.os.ParcelFileDescriptor
@@ -194,6 +197,10 @@ class PhoneMusicTest {
                 return if (DocumentsContract.getDocumentId(uri) == "blocked") null
                     else ParcelFileDescriptor.open(audio, ParcelFileDescriptor.MODE_READ_ONLY)
             }
+            override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor? =
+                openFile(uri, mode)?.let { AssetFileDescriptor(it, 0, AssetFileDescriptor.UNKNOWN_LENGTH) }
+            override fun openTypedAssetFile(uri: Uri, mimeTypeFilter: String, opts: Bundle?): AssetFileDescriptor? =
+                openAssetFile(uri, "r")
             override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
                 selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
                 check(DocumentsContract.getTreeDocumentId(uri) == "Music")
@@ -215,6 +222,10 @@ class PhoneMusicTest {
                 }
             }
         }
+        provider.attachInfo(context, ProviderInfo().apply {
+            this.authority = "selected.music.docs"
+            this.exported = false
+        })
         ShadowContentResolver.registerProviderInternal(authority, provider)
         context.contentResolver.takePersistableUriPermission(unrelated, Intent.FLAG_GRANT_READ_URI_PERMISSION)
         val result = importPhoneMusicFolder(context, tree)
