@@ -163,6 +163,25 @@ bash qa/verify-elsewhere-test.sh bash ./gradlew --offline --no-daemon \
 | Encrypted media portability | IMPLEMENTED on `25387b54deee7d6f0658b5f0b8f491f225e09946`. The first focused media run was AUTOMATED TESTED. Whole-app archives carry Gallery, Photo Bank and Music data. World archives carry their existing selected history. |
 | Import and restore UI | IMPLEMENTED on `25387b5` and `598cdf3d0376d40b55240a17b505922992288f14`. Device acceptance remains UNVERIFIED. Contact portraits, per-conversation wallpapers and in-place Pulse branding remain deferred. |
 | Test 1036 recovery baseline | MANUALLY VERIFIED by the owner at the scope reported above. |
+| Integrated Test 1037 | AUTOMATED TESTED in the exact local gate and GitHub Actions. The signing-input artifact is verified. Signed and device checks remain UNVERIFIED. |
+
+### Test 1037 signing handoff
+
+- **AUTOMATED TESTED** on the first attempt of [CI run 47236472012](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47236472012). GitHub reports success for the reserved source, and the published signing-input ZIP matches its Actions artifact digest. Android Build Tools 36.0.0 verified the APK identity, debuggable flag, 16 KB ZIP alignment and unsigned state. The archive's source commit and version match the reservation. Its `SHA256SUMS` matches the extracted APK. There are no signing changes in the reservation or APK.
+
+| Item | Verified value |
+| --- | --- |
+| Source | `3a4e6a7e350654e48ddacdd83bc76c62e7e8a7d3` |
+| Development branch | `work/unified-test-stabilization-2026-12-02` |
+| Package and version | `com.aistudio.elsewhere.abwzy.test.lab` · `1037` · `1.6.0-test-lab` |
+| Signing input | [Artifact 15789805719](https://github.com/flinswifey81-arch/Elsewhere/actions/runs/47236472012/artifacts/15789805719), expires 2026-12-18 at 00:40:12 UTC |
+| Archive SHA-256 | `b73e77df9cee8d7f5905bb6ac59f8dc0701c918727ec2c273ea83303d6612e5a` |
+| Unsigned APK | `Elsewhere-Test-UNSIGNED.apk` |
+| Unsigned APK SHA-256 | `4034c4fc2c06c2f01347f4fa8b72bb4673dc031bd51003998134a6a955458027` |
+| Required Test certificate SHA-256 after Hazel signs | `b790bb5b4b4b2af11ce0084285cbd7683c59df1d4692cd471e1256a2d2ae6896` |
+| Upgrade and archive changes | Room 28→29 adds an import receipt table. Phone state v3 adds portable media to the existing encrypted format. |
+
+- **UNVERIFIED** for the signed APK, the in-place device upgrade and live model behavior. Hazel signs the exact CI APK in this handoff. The downloaded input has the same package as the accepted 1036 baseline, a higher version and a tested additive migration. The consolidated Persona Phone README was verified byte for byte against its original source. No paid provider calls were used during verification.
 
 ### Device acceptance for a signed Test 1037 candidate
 
