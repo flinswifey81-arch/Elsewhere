@@ -152,11 +152,18 @@ class PulseViewsUiTest {
         compose.waitUntil(10_000) {
             runBlocking { phone.feed(target).single().channels.single().name == "Snapshots" }
         }
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithText("Snapshots").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithTag("pulse_save_platform").fetchSemanticsNodes().isEmpty()
+        }
         feed.performScrollToNode(hasTestTag("pulse_public_photo"))
         compose.waitUntil(10_000) {
             compose.onAllNodes(hasTestTag("pulse_public_photo") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("pulse_public_photo").performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("phone_gallery_viewer").fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithTag("phone_gallery_viewer").assertExists()
         compose.onNodeWithText("Close photo").performClick()
         val after = runBlocking { phone.feed(target).single().channels.single() }

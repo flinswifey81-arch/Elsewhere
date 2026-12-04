@@ -15,35 +15,36 @@ import androidx.compose.ui.unit.dp
 internal fun PulsePostPhotos(
     photoCount: Int,
     featured: Boolean,
+    openViewer: (List<String>, Int, List<ByteArray>) -> Unit,
     read: suspend () -> List<ByteArray>,
 ) {
     if (photoCount == 0) return
-    var selected by remember { mutableStateOf<Int?>(null) }
     val loaded by produceState<List<ByteArray>?>(null, photoCount) {
         value = try { read() }
         catch (e: kotlinx.coroutines.CancellationException) { throw e }
         catch (_: Exception) { emptyList() }
     }
     val descriptions = List(photoCount) { "Public post photo ${it + 1}" }
+    fun open(index: Int) {
+        val photos = loaded ?: return
+        if (index in photos.indices) openViewer(descriptions, index, photos)
+    }
     val indices = descriptions.indices
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         if (featured) {
             PulsePhotoThumbnail(descriptions.first(), Modifier.fillMaxWidth().aspectRatio(1.38f),
-                photo = loaded?.getOrNull(0), failed = loaded != null && loaded.orEmpty().isEmpty(), onOpen = { selected = 0 })
+                photo = loaded?.getOrNull(0), failed = loaded != null && loaded.orEmpty().isEmpty(), onOpen = { open(0) })
         }
         val tiles = if (featured) indices.drop(1) else indices.toList()
         tiles.chunked(2).forEach { row ->
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 row.forEach { index ->
                     PulsePhotoThumbnail(descriptions[index], Modifier.weight(1f).height(110.dp),
-                        photo = loaded?.getOrNull(index), failed = loaded?.getOrNull(index) == null && loaded != null, onOpen = { selected = index })
+                        photo = loaded?.getOrNull(index), failed = loaded?.getOrNull(index) == null && loaded != null, onOpen = { open(index) })
                 }
                 if (row.size == 1 && !featured && photoCount > 1) Spacer(Modifier.weight(1f))
             }
         }
-    }
-    selected?.let { page ->
-        PhoneGalleryViewer(descriptions, page, read = { loaded?.getOrNull(it) }) { selected = null }
     }
 }
 

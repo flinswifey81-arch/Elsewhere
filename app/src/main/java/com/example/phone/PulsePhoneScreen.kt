@@ -52,6 +52,11 @@ internal fun PhonePulse(
     campaignLinked: Boolean, initialLocation: Pair<String, String>? = null
 ) {
     val scope = rememberCoroutineScope()
+    data class PublicPhotoViewer(val descriptions: List<String>, val page: Int, val images: List<ByteArray>)
+    var publicPhotoViewer by remember(target) { mutableStateOf<PublicPhotoViewer?>(null) }
+    fun openPublicPhotos(titles: List<String>, page: Int, images: List<ByteArray>) {
+        publicPhotoViewer = PublicPhotoViewer(titles, page, images)
+    }
     val context = LocalContext.current
     val clipboard = androidx.compose.ui.platform.LocalClipboardManager.current
     val pulseEngine = remember(provider) { PulseReplyEngine(provider) }
@@ -228,13 +233,13 @@ internal fun PhonePulse(
                         }
                         if (post.kind == "rumor") Text("Rumor · unverified", color = MaterialTheme.colorScheme.tertiary)
                         val feedId = checkNotNull(pack).id
-                        if (selected.style == "photo_feed") PulsePostPhotos(post.photoCount, true) {
+                        if (selected.style == "photo_feed") PulsePostPhotos(post.photoCount, true, ::openPublicPhotos) {
                             phone.readPulsePhotos(target, feedId, selected.id, post.id)
                         }
                         if (post.text.isNotBlank()) Text(post.text,
                             style = if (selected.style == "bulletin") MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
                             fontWeight = if (selected.style == "bulletin") FontWeight.Medium else null)
-                        if (selected.style != "photo_feed") PulsePostPhotos(post.photoCount, false) {
+                        if (selected.style != "photo_feed") PulsePostPhotos(post.photoCount, false, ::openPublicPhotos) {
                             phone.readPulsePhotos(target, feedId, selected.id, post.id)
                         }
                         androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -534,6 +539,12 @@ internal fun PhonePulse(
             dismissButton = { TextButton(onClick = { preview = null; reviseDefinition = null }, enabled = !busy) { Text("Cancel") } }
         )
     }
+    publicPhotoViewer?.let { photo ->
+        PhoneGalleryViewer(photo.descriptions, photo.page, read = { photo.images.getOrNull(it) }) {
+            publicPhotoViewer = null
+        }
+    }
+
 }
 
 @Composable
