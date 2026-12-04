@@ -5,6 +5,9 @@ import android.graphics.Color
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -14,6 +17,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import com.example.ui.theme.AppTheme
 import org.junit.Assert.*
 import org.junit.Rule
@@ -34,12 +38,17 @@ class PhoneGroupScreenTest {
         var saved: Pair<String, Set<String>>? = null
         compose.setContent {
             AppTheme {
-                PhoneGroupEditorDialog(null, listOf(ren, neptunia), {}, onSave = { name, members ->
-                    saved = name to members
-                })
+                val editor = remember { mutableStateOf(false) }
+                Button(onClick = { editor.value = true }) { Text("New group") }
+                if (editor.value) PhoneGroupEditorDialog(null, listOf(ren, neptunia),
+                    onDismiss = { editor.value = false }, onSave = { name, members ->
+                        saved = name to members
+                        editor.value = false
+                    })
             }
         }
-        compose.onNodeWithTag("phone_group_name").performTextInput("Courtyard")
+        compose.onNodeWithText("New group").performClick()
+        compose.onNodeWithTag("phone_group_name").performTextReplacement("Courtyard")
         compose.onNodeWithTag("phone_group_save").assertIsNotEnabled()
         compose.onNodeWithTag("phone_group_select_ren").performClick()
         compose.onNodeWithTag("phone_group_save").assertIsNotEnabled()

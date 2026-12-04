@@ -118,7 +118,7 @@ internal fun PhoneNotesPage(scope: PhoneOrganizerScope, onShareToStory: ((String
     }
     sharing?.let { note ->
         var reviewed by remember(note.id) { mutableStateOf(note.reviewedStoryText()) }
-        AlertDialog(
+        PhoneEditorOverlay(
             onDismissRequest = { sharing = null },
             title = { Text("Review text for Story") },
             text = {
@@ -146,7 +146,7 @@ private fun PhoneNotesEditor(note: PhonePersonaNote, busy: Boolean, error: Strin
     var check by rememberSaveable(note.id) { mutableStateOf("") }
     var items by remember(note.id) { mutableStateOf(note.checklist) }
     val hasInput = title.isNotBlank() || body.isNotBlank() || items.isNotEmpty() || check.isNotBlank()
-    AlertDialog(
+    PhoneEditorOverlay(
         onDismissRequest = onClose,
         title = { Text(if (note.createdAt == 0L) "New note" else "Edit note") },
         text = {

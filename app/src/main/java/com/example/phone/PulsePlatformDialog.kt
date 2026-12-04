@@ -28,7 +28,7 @@ internal fun PulsePlatformDialog(
     var accent by rememberSaveable(channel.id) { mutableStateOf(initial.accentColor.orEmpty()) }
     val color = accent.trim().uppercase()
     val validColor = color.isEmpty() || Regex("#[0-9A-F]{6}").matches(color)
-    AlertDialog(onDismissRequest = { if (!busy) onClose() }, title = { Text("Customize platform") },
+    PhoneEditorOverlay(onDismissRequest = { if (!busy) onClose() }, title = { Text("Customize platform") },
         text = {
             Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {

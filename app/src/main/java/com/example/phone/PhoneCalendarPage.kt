@@ -157,7 +157,7 @@ internal fun PhoneCalendarPage(
     if (jump) {
         var entry by remember(month) { mutableStateOf(month?.toString().orEmpty()) }
         val parsed = runCatching { YearMonth.parse(entry.trim()) }.getOrNull()?.takeIf { it.year in 1..9999 }
-        AlertDialog(
+        PhoneEditorOverlay(
             onDismissRequest = { jump = false }, title = { Text("Go to fictional month") },
             text = { OutlinedTextField(entry, { entry = it }, singleLine = true, label = { Text("YYYY-MM") }) },
             confirmButton = {
@@ -203,7 +203,7 @@ private fun PhoneCalendarClockEditor(
     var time by rememberSaveable { mutableStateOf(current?.toLocalTime()?.format(organizerClock).orEmpty()) }
     val parsedDate = runCatching { LocalDate.parse(date.trim()) }.getOrNull()?.takeIf { it.year in 1..9999 }
     val parsedTime = parseOrganizerTime(time)
-    AlertDialog(
+    PhoneEditorOverlay(
         onDismissRequest = onClose,
         title = { Text("Set fictional time") },
         text = {
@@ -287,7 +287,7 @@ private fun PhoneCalendarEditor(
     var end by rememberSaveable(event?.id) { mutableStateOf(event?.end?.format(organizerClock).orEmpty()) }
     var lead by rememberSaveable(event?.id) { mutableStateOf(event?.reminderMinutes?.toString().orEmpty()) }
     var fieldError by remember(event?.id) { mutableStateOf<String?>(null) }
-    AlertDialog(
+    PhoneEditorOverlay(
         onDismissRequest = onClose,
         title = { Text(if (event == null) "New event" else "Edit event") },
         text = {

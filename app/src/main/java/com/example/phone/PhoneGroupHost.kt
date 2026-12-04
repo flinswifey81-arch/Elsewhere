@@ -194,7 +194,7 @@ internal fun PhoneStoryNoteReview(
             }
         }
     }
-    AlertDialog(onDismissRequest = { if (pending == null) onDismiss() },
+    PhoneEditorOverlay(onDismissRequest = { if (pending == null) onDismiss() },
         title = { Text(title) },
         text = {
             androidx.compose.foundation.layout.Column {

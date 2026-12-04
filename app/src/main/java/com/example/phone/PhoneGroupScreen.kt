@@ -138,7 +138,7 @@ internal fun PhoneGroupEditorDialog(
     val scope = rememberCoroutineScope()
     val choices = (contacts + group?.members.orEmpty()).distinctBy { it.id }
     val available = contacts.mapTo(hashSetOf()) { it.id }
-    AlertDialog(
+    PhoneEditorOverlay(
         modifier = Modifier.testTag("phone_group_editor"),
         onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(if (group == null) "New group" else "Manage group") },
@@ -453,7 +453,7 @@ internal fun PhoneGroupConversation(
     editing?.let { message ->
         var text by rememberSaveable(message.id) { mutableStateOf(if (message.attachmentCount > 0 &&
             message.text == PhonePhotoContract.PHOTO_ONLY) "" else message.text) }
-        AlertDialog(
+        PhoneEditorOverlay(
             onDismissRequest = { if (working == null) editing = null },
             title = { Text("Edit group text") },
             text = {

@@ -26,8 +26,8 @@ class PhoneOrganizerUiTest {
             }
         }
         compose.onNodeWithText("New note").performClick()
-        compose.onNodeWithTag("phone_note_title").performTextInput("Garage plans")
-        compose.onNodeWithTag("phone_note_body").performTextInput("Private draft")
+        compose.onNodeWithTag("phone_note_title").performTextReplacement("Garage plans")
+        compose.onNodeWithTag("phone_note_body").performTextReplacement("Private draft")
         compose.onNodeWithText("Save note").performClick()
         compose.waitUntil(8_000) { compose.onAllNodesWithText("Share").fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Share").performClick()
@@ -39,11 +39,10 @@ class PhoneOrganizerUiTest {
         compose.runOnIdle { assertEquals(listOf("Only share this"), shared) }
         compose.onNodeWithText("Private draft").assertExists()
         compose.onNodeWithText("Share").performClick()
-        compose.onNode(hasSetTextAction() and hasText("Text to share"), useUnmergedTree = true)
-            .performTextReplacement("Reviewed summary")
+        compose.onNodeWithTag("phone_note_review_text").performTextReplacement("Reviewed summary")
         compose.onNodeWithText("Review in Story").performClick()
-        assertEquals(listOf("Reviewed summary"), shared)
-        compose.onNodeWithTag("phone_notes_search").performTextInput("does not match")
+        assertEquals(listOf("Only share this", "Reviewed summary"), shared)
+        compose.onNodeWithTag("phone_notes_search").performTextReplacement("does not match")
         compose.onNodeWithText("No matching notes.").assertIsDisplayed()
     }
 
@@ -56,7 +55,7 @@ class PhoneOrganizerUiTest {
         }
         compose.onNodeWithTag("phone_calendar_day_2035-07-06").performClick()
         compose.onNodeWithText("New event").performClick()
-        compose.onNodeWithTag("phone_calendar_title").performTextInput("Anniversary")
+        compose.onNodeWithTag("phone_calendar_title").performTextReplacement("Anniversary")
         compose.onNodeWithText("Save event").performClick()
         compose.waitUntil(8_000) { compose.onAllNodesWithText("Save event").fetchSemanticsNodes().isEmpty() }
         compose.onNodeWithText("Agenda").performClick()

@@ -146,8 +146,7 @@ class PulseViewsUiTest {
         val feed = compose.onNodeWithTag("phone_pulse_feeds")
         feed.performScrollToNode(hasTestTag("pulse_customize_platform"))
         compose.onNodeWithTag("pulse_customize_platform").performClick()
-        compose.onNodeWithTag("pulse_platform_name").performTextClearance()
-        compose.onNodeWithTag("pulse_platform_name").performTextInput("Snapshots")
+        compose.onNodeWithTag("pulse_platform_name").performTextReplacement("Snapshots")
         compose.onNodeWithText("Photo feed").performClick()
         compose.onNodeWithText("Save platform").performClick()
         compose.waitUntil(10_000) {
