@@ -44,7 +44,8 @@ internal fun PulseRefreshDialog(
         val candidate = phone.preparePulse(target, pack.id, channel.id, selected.toList(), active.maxPosts)
         return Prepared(candidate, engine.prepare(active, candidate.request))
     }
-    AlertDialog(
+    PhoneEditorOverlay(
+        modifier = Modifier.testTag("pulse_refresh_editor"),
         onDismissRequest = { if (!busy) onClose() },
         title = { Text(if (pending == null) "Generate for ${channel.name}" else "Review generated posts") },
         text = {

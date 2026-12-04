@@ -117,6 +117,7 @@ class RedesignStoryPhoneTest {
         assertEquals(0, sent.size)
         awaitTag("pulse_refresh")
         compose.onNodeWithTag("pulse_refresh").performClick()
+        awaitTag("pulse_refresh_editor")
         compose.waitUntil(10000) {
             compose.onAllNodesWithText("One request to fake/pulse.", substring = true).fetchSemanticsNodes().isNotEmpty() &&
                 compose.onAllNodes(hasTestTag("pulse_event_workshop") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
