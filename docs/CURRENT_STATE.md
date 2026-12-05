@@ -37,3 +37,11 @@ Using unified Test `fd098ddd75d7d0f25caaab4ca590126821943065`, verified zero uni
 | `work/profile-json-greeting-edit-2026-11-27` | [`1db9eeed329b49d2ee1aec4b4aeb94de16abfad6`](https://github.com/flinswifey81-arch/Elsewhere/commit/1db9eeed329b49d2ee1aec4b4aeb94de16abfad6) |
 
 PR #58 remains open. All other refs remain for recovery, open dependencies, or reconciliation. The existing public repository setting was not changed.
+
+## Active assignment and role handoff — December 5, 2026
+
+**Owner-approved team arrangement:** owner + Riven = creative/product design and specification; Hazel = project management, ongoing status tracking when supported, repository reconciliation and evidence; Codex = sole default application-code implementer. Riven independently reviews against the agreed gameplay; Hazel verifies delivery and keeps the owner informed. See section 7 of [the owner contract](OWNER_DEVELOPMENT_CONTRACT.md).
+
+**Next assignment: finish Phase 0A.** Assigned role: Codex (engineering); Hazel (coordination/repo hygiene); Riven (independent requirements review). Status: ready for Codex handoff, **not yet dispatched or verified**. Work from the existing unified Test branch; inspect its latest head and current governing documents first. Resolve the outstanding Phase 0A items above, preserving unique work, recovery checkpoints, all previously agreed requirements and tests. Report exactly which blockers still require owner action, with specific instructions. Do not commence Phase 0B or Living Worlds until the cleanup exit gate is reviewed. No application feature implementation, new branch, APK, version reservation, production application merge, or paid model generation authorized by this handoff. Test-only verification must not produce an APK.
+
+Hazel owns the active assignment/progress record and notification coordination; do not claim continuous monitoring or a Codex launch until it is actually configured or observed. Riven and Hazel should not independently patch application source. Codex returns exact commit and verification evidence for review. The owner does not need to write engineering prompts or manage the agent-to-agent workflow.
