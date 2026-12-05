@@ -18,7 +18,7 @@
 ## Remaining cleanup — do not call Phase 0A complete
 
 1. **Packaging enforcement:** manual Test workflow registration on default branch is absent; local Gradle and legacy branch paths still need enforcement. Required owner-controlled approval mechanism is not established. No APK until resolved and pre-build rundown approved. Do not alter main or create an alternate package to evade the blocker.
-2. **Branch pointers:** prior inventory identified 27 total refs; latest readback shows 26 and the redundant `work/living-worlds-2026-12-04` pointer is absent (cause not independently verified). Its commit is preserved in Test. Remaining recent ancestry-confirmed cleanup candidates, after checking fresh tips and open PR dependencies: `work/continuity-budget-2026-11-26`, `work/npc-portraits-natural-cast-2026-11-27`, `work/profile-json-greeting-edit-2026-11-27`. No branch-delete action available in the current GitHub connector; retain until an authorized operator with branch deletion capability can remove exact verified refs. Preserve `main`, unified Test, signed/recovery baselines, separate Phone Lab history and any unique divergent work until reviewed. Do not force-delete based on branch age. The remaining 15 divergent refs from the inventory require patch-by-patch disposition, not blind merge/deletion.
+2. **Branch pointers:** 23 remote refs remain. The three verified redundant refs in the handoff below are removed, and all three exact tips are still in unified Test. The previously absent Living Worlds ref remains absent. Keep `main`, unified Test, recovery baselines, and the separate Phone Lab; keep the redesign branch while PR #58 uses it. Review all unresolved refs for unique patches and dependencies before further retirement.
 3. **PR #58:** remains the single open draft tracking unified Test, with unchecked historical stabilization and 15-prototype redesign requirements. Review each checkbox against actual code/evidence; carry unresolved requirements forward without marking them done. Older redesign branch remains referenced by it.
 4. **Repository clutter:** review one-off root fix scripts, tracked historical `app/release/app-release.apk`, generated artifacts, stale workflow triggers, dependencies and documentation links. Preserve recovery materials and tests; verify usages/unique contents before removal. No repository visibility change. Full Git history secret/signing/private-test-data/third-party review is required before public release.
 5. **Audit documents:** full December 4 audits and proposed Living Worlds plan exist in the project files; source-pinned findings and phase gates are summarized in [ROADMAP.md](ROADMAP.md). Copy the complete reviewed audit documents into repo if tooling permits; summaries are not replacements for detailed source evidence.
@@ -27,12 +27,12 @@ No release authorized, no paid calls, no APK produced. Next: finish cleanup and 
 
 ### Branch-retirement handoff (2026-12-05)
 
-Readback: 26 branch refs. No branch was removed in this handoff. The previous Living Worlds ref is already absent and its commit is retained in Test. The following previously identified candidates are exact ancestors of unified Test `05d17aec07bcd357ebfaa9fdb65f8de4aa27158c` (zero unique commits). Neither end of the sole open draft, #58, uses any candidate; keep both of its refs.
+Using unified Test `fd098ddd75d7d0f25caaab4ca590126821943065`, verified zero unique commits for all three exact tips and no open PR dependencies. Removed only these redundant GitHub refs and verified their absence from the remote branch list. The other 23 refs match the pre-removal inventory exactly. No application files, versions, build workflows, or APKs were changed or produced by this handoff; main remained at `2cc74666d374ebbce41bca44f1f42d2bd1cf4dfc` (the separate owner-approved CI-only change).
 
-| Candidate | Verified tip | Status |
-| --- | --- | --- |
-| `work/continuity-budget-2026-11-26` | `15d8ada64d4412794dfc6a299dd3f3de3359626c` | Redundant; still present |
-| `work/npc-portraits-natural-cast-2026-11-27` | `247e6e76483f60d07e6dade641dc055ad93e12af` | Redundant; still present |
-| `work/profile-json-greeting-edit-2026-11-27` | `1db9eeed329b49d2ee1aec4b4aeb94de16abfad6` | Redundant; still present |
+| Retired branch | Verified tip preserved in unified Test |
+| --- | --- |
+| `work/continuity-budget-2026-11-26` | [`15d8ada64d4412794dfc6a299dd3f3de3359626c`](https://github.com/flinswifey81-arch/Elsewhere/commit/15d8ada64d4412794dfc6a299dd3f3de3359626c) |
+| `work/npc-portraits-natural-cast-2026-11-27` | [`247e6e76483f60d07e6dade641dc055ad93e12af`](https://github.com/flinswifey81-arch/Elsewhere/commit/247e6e76483f60d07e6dade641dc055ad93e12af) |
+| `work/profile-json-greeting-edit-2026-11-27` | [`1db9eeed329b49d2ee1aec4b4aeb94de16abfad6`](https://github.com/flinswifey81-arch/Elsewhere/commit/1db9eeed329b49d2ee1aec4b4aeb94de16abfad6) |
 
-GitHub connector has no ref-delete operation, and no authenticated branch-delete session was available for this handoff. An authorized operator should recheck the listed tips, ancestry, and PR dependencies immediately before deletion and read back afterward. No other refs, recovery points or unreconciled work are cleared for retirement here. No build, version reservation, or change to main. The owner confirmed existing Public repository visibility is intentional; this does not authorize distributing an APK or private data.
+PR #58 remains open. All other refs remain for recovery, open dependencies, or reconciliation. The existing public repository setting was not changed.
