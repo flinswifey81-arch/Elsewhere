@@ -1,6 +1,6 @@
 # Elsewhere
 
-A personal, local-first native Android collaborative storytelling application. The project is currently noncommercial and private; possible future public source availability is not release authorization.
+A personal, local-first native Android collaborative storytelling application. The project is noncommercial, with intentionally public source and private personal use. Public source availability is not APK release authorization.
 
 ## Start here
 
