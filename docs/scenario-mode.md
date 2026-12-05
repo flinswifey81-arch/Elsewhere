@@ -24,7 +24,7 @@ No new co-op scenario protocol, cloud discovery, public publishing, separate des
 
 ## Verification
 
-Final command: `bash gradlew :app:testDebugUnitTest :app:assembleDebug --offline --no-daemon --max-workers=4` (using `/workspace/toolchains/elsewhere-env.sh`).
+Historical verification used `bash gradlew :app:testDebugUnitTest :app:assembleDebug --offline --no-daemon --max-workers=4` with `/workspace/toolchains/elsewhere-env.sh`. Current assembly is subject to the [CI/APK approval policy](CI_APK_APPROVAL_POLICY.md).
 
 - IMPLEMENTED: Scenario editors/library, one-request runtime, isolated sessions, migration, artwork and backups.
 - AUTOMATED TESTED: 261 tests across 43 suites; 0 failures, 0 errors, 0 skipped. Debug APK built successfully. The focused set passed all 27 tests (8 scenario runtime/compiler/repository, 2 phone/wide editor, 5 migration, 12 backup tests).

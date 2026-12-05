@@ -280,6 +280,8 @@ The working phone, Music, Contacts, Texting, Photo Bank, Gallery and Pulse found
 
 ## 10. Branches, packaging, signing and ownership
 
+The branch and signing details in this section describe the original immersion checkpoint. Use the [CI/APK approval policy](CI_APK_APPROVAL_POLICY.md) for current packaging.
+
 | Branch | Role at checkpoint |
 | --- | --- |
 | `main` | Existing protected baseline; no release/merge authorized here |

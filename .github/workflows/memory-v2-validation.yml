@@ -49,7 +49,7 @@ jobs:
         env:
           APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
           OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
-        run: bash qa/require-apk-approval.sh
+        run: bash qa/require-apk-approval.sh ":app:packageDebug"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

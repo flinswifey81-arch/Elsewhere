@@ -10,4 +10,14 @@ fail() { printf 'APK approval gate: %s\n' "$1" >&2; exit 1; }
 [[ "$(git rev-parse HEAD)" == "$APPROVED_SOURCE_SHA" ]] || fail 'checkout differs from approved commit'
 reference="${OWNER_APPROVAL_REFERENCE:-}"
 [[ -n "${reference//[[:space:]]/}" ]] || fail 'missing owner approval reference'
+if [[ "$#" != 0 ]]; then
+  [[ "$#" == 1 && -n "${GITHUB_ENV:-}" ]] || fail 'missing job environment'
+  [[ "$1" =~ ^:[a-zA-Z0-9:]+(\ :[a-zA-Z0-9:]+)*$ ]] || fail 'invalid packaging task scope'
+  [[ "$reference" != *$'\n'* && "$reference" != *$'\r'* ]] || fail 'approval reference must fit on one line'
+  {
+    printf 'APPROVED_SOURCE_SHA=%s\n' "$APPROVED_SOURCE_SHA"
+    printf 'OWNER_APPROVAL_REFERENCE=%s\n' "$reference"
+    printf 'ELSEWHERE_APPROVED_APK_TASKS=%s\n' "$1"
+  } >> "$GITHUB_ENV"
+fi
 printf 'Candidate approval input validated for %s. Actual owner approval must be recorded before dispatch.\n' "$APPROVED_SOURCE_SHA"

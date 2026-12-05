@@ -31,3 +31,22 @@ reject OWNER_APPROVAL_REFERENCE='   '
 reject -u OWNER_APPROVAL_REFERENCE
 reject APPROVED_SOURCE_SHA=0000000000000000000000000000000000000000 GITHUB_SHA=0000000000000000000000000000000000000000
 echo '10 synthetic approval-gate checks passed (no APK).'
+
+export GITHUB_ENV="$fixture/github.env"
+bash "$checker" ':app:packageDebug :app:packageDebugAndroidTest'
+diff -u - "$GITHUB_ENV" <<EOF
+APPROVED_SOURCE_SHA=$APPROVED_SOURCE_SHA
+OWNER_APPROVAL_REFERENCE=$OWNER_APPROVAL_REFERENCE
+ELSEWHERE_APPROVED_APK_TASKS=:app:packageDebug :app:packageDebugAndroidTest
+EOF
+cp "$GITHUB_ENV" expected.env
+if OWNER_APPROVAL_REFERENCE=$'fixture\nOTHER=value' bash "$checker" ':app:packageDebug'; then
+  echo 'Approval gate accepted a multiline environment value' >&2
+  exit 1
+fi
+if bash "$checker" ':app:packageDebug *'; then
+  echo 'Approval gate accepted an invalid task scope' >&2
+  exit 1
+fi
+cmp expected.env "$GITHUB_ENV"
+echo '3 synthetic CI environment checks passed (no APK).'

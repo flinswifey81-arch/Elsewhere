@@ -1,4 +1,6 @@
-# Phone Lab — independent signing
+# Phone Lab — independent signing (historical)
+
+This records the signed immersion branch handoff and its original workflow. For current Test procedures, follow the [CI and APK approval policy](CI_APK_APPROVAL_POLICY.md). The historical push, signing and rerun steps below are retained as recovery evidence only.
 
 Phone Lab is a separate installable Android application. It has no dependency on Hazel's Test signer.
 

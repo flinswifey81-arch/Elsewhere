@@ -2,6 +2,8 @@
 
 The [consolidated Persona Phone reference](PERSONA_PHONE_README.md) records the product decisions and the Phone Lab checkpoint. This log tracks the subsequent unified Test work.
 
+The release entries record historical handoffs. Current version reservations and packaging follow the [CI/APK approval policy](CI_APK_APPROVAL_POLICY.md).
+
 | Status | Evidence required |
 | --- | --- |
 | IMPLEMENTED | Present in the source tree |

@@ -1,5 +1,7 @@
 # Persona Phone immersion lab
 
+This is the historical isolated immersion checkpoint. Its branch and packaging steps are recovery evidence. Current packaging follows the [CI/APK approval policy](CI_APK_APPROVAL_POLICY.md).
+
 ## Goal
 Treat the phone as an in-world device owned by the selected Persona, not as a second Elsewhere dashboard. Preserve the existing narrative engine, stable IDs, model routing, private/public knowledge boundaries, and phone persistence.
 

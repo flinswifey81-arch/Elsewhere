@@ -26,4 +26,20 @@ Future packaging requires the complete pre-build rundown, actual owner authoriza
 - Exact original guard blob `d3765051e96791c10a1cdfc74247f8bc7c7c45f1`: 10/10 local synthetic checks.
 - Exact reusable workflow blob `079812b5d3eb28ec1a0970bf3d184bf83ed1145d`: local YAML parse, bash syntax check and 13/13 synthetic checks covering valid main/Test, automatic events, rerun, stale refs/tags, missing/wrong marker, invalid/mismatched SHA, empty/whitespace approval.
 - Explicit test and assembly commands preserved. No actual Actions review, Android test or APK build was run.
-- Environment settings, real review path, retained legacy workflow refs and local Gradle/indirect packaging paths remain outstanding. Do not claim repository-wide enforcement or bypass the contract. No APK until these blockers are resolved and a specific candidate rundown is approved.
+- This historical verification preceded the Gradle changes below. Environment settings, the live review path and retained legacy workflow refs still require confirmation. The owner contract requires a candidate rundown and explicit approval before any packaging.
+
+## Gradle packaging enforcement on unified Test
+
+Gradle checks a candidate's approval before running an Android application or instrumentation APK producer. The check follows the producer when it is selected through assemble, install, connected tests or an IDE. Ordinary JVM tests and compile-only tasks stay available. Robolectric uses a resource-only AGP `.ap_` archive on the JVM.
+
+After the owner explicitly approves the exact commit and named local packaging scope, use a clean checkout of that commit and set these environment variables for the approved invocation:
+
+- `APPROVED_SOURCE_SHA` holds the exact 40-character commit.
+- `OWNER_APPROVAL_REFERENCE` is a reference to the recorded owner approval.
+- `ELSEWHERE_APPROVED_APK_TASKS` lists the exact Gradle producer paths approved, separated by spaces. App candidates use `:app:package<Variant>`. Instrumentation that requires both app and test APKs also needs the corresponding `:app:package<Variant>AndroidTest` in scope. The separate Phone Lab uses `:phone-lab:packageDebug`.
+
+The local inputs record approval and scope. They rely on the operator to obtain real approval from the owner. GitHub jobs pass an explicit producer list to Gradle after protected review and the existing dispatch and checkout validation. The pinned historical QA checkouts still run their historical Gradle files from within those reviewed jobs. The upgrade job's staged instrumentation source must match the bytes tracked in the reviewed candidate.
+
+Use the complete Gradle invocation for the approved scope. APK-producing invocations reject task exclusions so the producer's prerequisite check cannot be skipped with `-x`.
+
+Retained Git refs with older workflow definitions and historical checkouts are outside this Gradle enforcement. Treat them as recovery sources and resolve workflow access before any legacy build or dispatch. The [engineering handoff](PHASE_0A_ENGINEERING_HANDOFF.md) records the legacy ref inventory and remaining gate work.
