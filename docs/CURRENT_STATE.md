@@ -24,3 +24,15 @@
 5. **Audit documents:** full December 4 audits and proposed Living Worlds plan exist in the project files; source-pinned findings and phase gates are summarized in [ROADMAP.md](ROADMAP.md). Copy the complete reviewed audit documents into repo if tooling permits; summaries are not replacements for detailed source evidence.
 
 No release authorized, no paid calls, no APK produced. Next: finish cleanup and enforce approval path, then Phase 0B historical-correctness fixtures. Do not start the narrator refactor before this prerequisite is satisfied.
+
+### Branch-retirement handoff (2026-12-05)
+
+Readback: 26 branch refs. No branch was removed in this handoff. The previous Living Worlds ref is already absent and its commit is retained in Test. The following previously identified candidates are exact ancestors of unified Test `05d17aec07bcd357ebfaa9fdb65f8de4aa27158c` (zero unique commits). Neither end of the sole open draft, #58, uses any candidate; keep both of its refs.
+
+| Candidate | Verified tip | Status |
+| --- | --- | --- |
+| `work/continuity-budget-2026-11-26` | `15d8ada64d4412794dfc6a299dd3f3de3359626c` | Redundant; still present |
+| `work/npc-portraits-natural-cast-2026-11-27` | `247e6e76483f60d07e6dade641dc055ad93e12af` | Redundant; still present |
+| `work/profile-json-greeting-edit-2026-11-27` | `1db9eeed329b49d2ee1aec4b4aeb94de16abfad6` | Redundant; still present |
+
+GitHub connector has no ref-delete operation, and no authenticated branch-delete session was available for this handoff. An authorized operator should recheck the listed tips, ancestry, and PR dependencies immediately before deletion and read back afterward. No other refs, recovery points or unreconciled work are cleared for retirement here. No build, version reservation, or change to main. The owner confirmed existing Public repository visibility is intentional; this does not authorize distributing an APK or private data.
