@@ -38,7 +38,12 @@ jobs:
       - name: Verify approved source checkout
         env:
           APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
-        run: test "$(git rev-parse HEAD)" = "$APPROVED_SOURCE_SHA"
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$GITHUB_SHA" = "$APPROVED_SOURCE_SHA"
+          test "$(git rev-parse HEAD)" = "$APPROVED_SOURCE_SHA"
 
       - name: Set up Java
         uses: actions/setup-java@v4
