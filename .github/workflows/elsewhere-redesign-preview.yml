@@ -2,19 +2,79 @@ name: Elsewhere Native Redesign Preview
 
 on:
   push:
-    branches: [work/elsewhere-redesign-2026-11-27]
+    branches: [work/unified-test-stabilization-2026-12-02]
+  workflow_dispatch:
+    inputs:
+      package_apk:
+        description: 'Package an APK only after separate owner pre-build approval'
+        required: false
+        default: false
+        type: boolean
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: false
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: false
+        type: string
+      previous_signed_ref:
+        description: 'Exact commit of the last signed Test handoff in the version ledger'
+        required: false
+        type: string
+      approved_version_code:
+        description: 'Owner-approved new Test version code'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02' }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   preview:
+    needs: owner-apk-approval
+    if: ${{ always() && !cancelled() && (((github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'success') || (!(github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'skipped')) && github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02' && (true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check candidate-specific APK approval
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh ":app:packagePhoneIntegration"
+      - name: Check the Elsewhere Test version reservation
+        id: test-version
+        env:
+          PREVIOUS_REF: ${{ github.event.before || inputs.previous_signed_ref }}
+          APPROVED_VERSION_CODE: ${{ inputs.approved_version_code }}
+          PACKAGE_APK: ${{ inputs.package_apk }}
+        run: |
+          set -euo pipefail
+          bash qa/test-apk-approval.sh
+          bash qa/test-elsewhere-test-version.sh
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            bash qa/check-elsewhere-test-version.sh "$PREVIOUS_REF" >/dev/null
+          elif [[ "$PACKAGE_APK" == "true" ]]; then
+            test "$GITHUB_REF" = refs/heads/work/unified-test-stabilization-2026-12-02
+            [[ "$PREVIOUS_REF" =~ ^[0-9a-f]{40}$ ]]
+            version_code="$(bash qa/check-elsewhere-test-version.sh "$PREVIOUS_REF")"
+            [[ "$version_code" =~ ^[1-9][0-9]{0,9}$ ]]
+            test "$version_code" = "$APPROVED_VERSION_CODE"
+            (( version_code > 1039 ))
+            printf 'code=%s\n' "$version_code" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -25,7 +85,7 @@ jobs:
       - run: sdkmanager 'platforms;android-36.1' 'build-tools;36.0.0'
       - uses: gradle/actions/setup-gradle@v4
       - name: Verify the consolidated Test app offline
-        run: bash qa/verify-elsewhere-test.sh bash ./gradlew --no-daemon --no-configuration-cache -Proborazzi.test.record=true
+        run: bash qa/verify-elsewhere-test.sh bash ./gradlew --no-daemon --no-configuration-cache --max-workers=3 -I qa/isolated-robolectric.gradle -Proborazzi.test.record=true
       - name: Print failing preview cases
         if: failure()
         run: |
@@ -41,36 +101,64 @@ jobs:
       # The long-lived test signer lives outside CI. Do not look up a production
       # signer, and never ship an APK signed by the ephemeral runner debug key.
       - name: Prepare an unsigned input for the isolated Elsewhere Test signer
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && steps.test-version.outputs.code != '' }}
         env:
+          TEST_VERSION_CODE: ${{ steps.test-version.outputs.code }}
           ELSEWHERE_LAB_UNSIGNED: "1"
+          ELSEWHERE_PHONE_IMMERSION: "0"
         run: |
           set -euo pipefail
-          export ELSEWHERE_LAB_VERSION_CODE="$((1000 + GITHUB_RUN_NUMBER))"
           bash ./gradlew :app:assemblePhoneIntegration --no-daemon --no-configuration-cache
-          apk="$(find app/build/outputs/apk/phoneIntegration -maxdepth 1 -name '*-unsigned.apk' | head -1)"
+          shopt -s nullglob
+          apks=(app/build/outputs/apk/phoneIntegration/*-unsigned.apk)
+          test "${#apks[@]}" -eq 1
+          apk="${apks[0]}"
           test -s "$apk"
           bt="$ANDROID_HOME/build-tools/36.0.0"
           "$bt/aapt" dump badging "$apk" > "$RUNNER_TEMP/redesign-badging"
-          grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab' versionCode='$ELSEWHERE_LAB_VERSION_CODE'" "$RUNNER_TEMP/redesign-badging"
-          grep -F 'application-debuggable' "$RUNNER_TEMP/redesign-badging"
-          if "$bt/apksigner" verify "$apk" >/dev/null 2>&1; then
-            echo "::error::This signing input unexpectedly already contains a signature."
+          package_line="$(grep -F "package: name='com.aistudio.elsewhere.abwzy.test.lab' versionCode='$TEST_VERSION_CODE'" "$RUNNER_TEMP/redesign-badging")"
+          grep -Fx 'application-debuggable' "$RUNNER_TEMP/redesign-badging"
+          "$bt/zipalign" -c -P 16 4 "$apk"
+          if "$bt/apksigner" verify "$apk" > "$RUNNER_TEMP/test-signature" 2>&1; then
+            echo '::error::Expected an unsigned Test APK.'
             exit 1
           fi
+          grep -Fx 'ERROR: Missing META-INF/MANIFEST.MF' "$RUNNER_TEMP/test-signature"
           cp "$apk" Elsewhere-Test-UNSIGNED.apk
           printf '%s\n' "$GITHUB_SHA" > SOURCE-COMMIT
-          printf '%s\n' "$ELSEWHERE_LAB_VERSION_CODE" > VERSION-CODE
+          printf '%s\n' "$TEST_VERSION_CODE" > VERSION-CODE
+          printf '%s\n' "$package_line" > APK-IDENTITY.txt
           sha256sum Elsewhere-Test-UNSIGNED.apk > SHA256SUMS
-      - uses: actions/upload-artifact@v4
+          sha256sum -c SHA256SUMS
+          cat APK-IDENTITY.txt SHA256SUMS
+      - name: Upload the unsigned Test signing input
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && steps.test-version.outputs.code != '' }}
+        id: signing-input
+        uses: actions/upload-artifact@v4
         with:
-          name: Elsewhere-Test-Signing-Input-Not-Installable
+          name: Elsewhere-Test-${{ steps.test-version.outputs.code }}-Signing-Input-Not-Installable
           path: |
             Elsewhere-Test-UNSIGNED.apk
             SOURCE-COMMIT
             VERSION-CODE
+            APK-IDENTITY.txt
             SHA256SUMS
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 14
+      - name: Record the Test signing handoff
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && steps.test-version.outputs.code != '' }}
+        env:
+          ARTIFACT_URL: ${{ steps.signing-input.outputs.artifact-url }}
+          ARCHIVE_SHA256: ${{ steps.signing-input.outputs.artifact-digest }}
+        run: |
+          {
+            echo '## Elsewhere Test signing input'
+            printf '\n- Source commit `%s`\n' "$(cat SOURCE-COMMIT)"
+            printf -- '- `%s`\n' "$(cat APK-IDENTITY.txt)"
+            printf -- '- APK SHA-256 `%s`\n' "$(cut -d ' ' -f 1 SHA256SUMS)"
+            printf -- '- ZIP SHA-256 `%s`\n' "$ARCHIVE_SHA256"
+            printf -- '- [Download the unsigned signing input](%s)\n' "$ARTIFACT_URL"
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -69,6 +69,8 @@ class PulseViewsUiTest {
         }
         compose.onNodeWithText("Done").performClick()
         val channel = runBlocking { phone.feed(target).single().channels.single() }
+        assertEquals("music", channel.icon)
+        assertEquals(0xFF224466, channel.accentColor)
         val followed = channel.postsFor(PulseFeedView.FOLLOWING)
         assertEquals(listOf("Older generated reaction.", "Board archive post."), followed.map { it.text })
         assertTrue(runBlocking { phone.feed(other).single().channels.single().postsFor(PulseFeedView.FOLLOWING).isEmpty() })
@@ -112,7 +114,88 @@ class PulseViewsUiTest {
         assertEquals(2, generatedCalls)
     }
 
+    @Test fun platformAndPhotoPostStayUsableFromThePulseSurfaceWithoutGeneration() {
+        val app = DefaultAppContainer(RuntimeEnvironment.getApplication())
+        val phone = checkNotNull(app.storyPhone)
+        val settings = checkNotNull(app.pulseModelSettings)
+        val provider = object : ModelProvider {
+            override suspend fun getModels() = error("No catalog lookup from browsing")
+            override suspend fun getEndpoints(modelId: String) = error("No endpoint lookup from browsing")
+            override fun streamResponse(messages: List<RoleplayMessage>, options: GenerationOptions): kotlinx.coroutines.flow.Flow<StreamEvent> =
+                error("No generation from browsing or posting")
+        }
+        val (target, packId) = runBlocking {
+            val lead = app.characterRepository.createManualCharacter(ManualCharacterFields(name = "Mika"))
+            val persona = app.personaRepository.createManualPersona(ManualPersonaFields(name = "Piper"))
+            val chat = app.chatRepository.createSoloChat("Pulse photos", persona, lead, "Mika", "Opening")
+            val target = StoryPhoneActions.Target(chat, persona)
+            val pack = checkNotNull(phone.importReviewedPack(phone.previewFeedPack(target, PACK.toByteArray()), true).starterId)
+            val jpeg = java.io.ByteArrayOutputStream().use { output ->
+                android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888).also {
+                    it.eraseColor(android.graphics.Color.RED)
+                    assertTrue(it.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, output))
+                    it.recycle()
+                }
+                output.toByteArray()
+            }
+            phone.postAsPersona(target, pack, "local", "A public photo.", false, listOf(jpeg))
+            target to pack
+        }
+        compose.setContent { AppTheme { PhonePulse(target, phone, settings, provider, false, packId to "local") } }
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Neighborhood").fetchSemanticsNodes().isNotEmpty() }
+        val feed = compose.onNodeWithTag("phone_pulse_feeds")
+        feed.performScrollToNode(hasTestTag("pulse_customize_platform"))
+        compose.onNodeWithTag("pulse_customize_platform").performClick()
+        compose.onNodeWithTag("pulse_platform_name").performTextReplacement("Snapshots")
+        compose.onNodeWithText("Photo feed").performClick()
+        compose.onNodeWithText("Save platform").performClick()
+        compose.waitUntil(10_000) {
+            runBlocking { phone.feed(target).single().channels.single().name == "Snapshots" }
+        }
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithText("Snapshots").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithTag("pulse_save_platform").fetchSemanticsNodes().isEmpty()
+        }
+        feed.performScrollToNode(hasTestTag("pulse_public_photo"))
+        compose.waitUntil(10_000) {
+            compose.onAllNodes(hasTestTag("pulse_public_photo") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("pulse_public_photo").performClick()
+        compose.waitUntil(10_000) {
+            compose.onAllNodesWithTag("phone_gallery_viewer").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithTag("phone_gallery_viewer").assertExists()
+        compose.onNodeWithText("Close photo").performClick()
+        val after = runBlocking { phone.feed(target).single().channels.single() }
+        assertEquals("photo_feed", after.style)
+        assertEquals(1, after.posts.single { it.text == "A public photo." }.photoCount)
+        assertTrue(after.posts.any { it.id == "older" })
+    }
+
+    @Test fun pulseBackupControlsRestoreExactNonSecretOptionsAndReadLegacyModelOnly() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val settings = PulseModelSettings(context)
+        val controls = PulseModelSettings.Controls("example/pulse", "mock/strict", true, 7, 2000, 0.25f)
+        settings.saveControls(controls)
+        assertEquals(controls, PulseModelSettings(context).getControls())
+        val encoded = org.json.JSONObject(controls.backupOptions().toString())
+        assertEquals(setOf("endpoint", "locked", "maxPosts", "maxTokens", "temperature"), encoded.keys().asSequence().toSet())
+        assertEquals(controls, PulseModelSettings.readBackupControls(controls.modelId, encoded))
+        assertEquals(PulseModelSettings.Controls("example/legacy"), PulseModelSettings.readBackupControls("example/legacy", null))
+        assertTrue(runCatching {
+            PulseModelSettings.readBackupControls(controls.modelId, org.json.JSONObject(encoded.toString()).put("apiKey", "should fail"))
+        }.isFailure)
+        assertTrue(runCatching {
+            PulseModelSettings.readBackupControls(controls.modelId, org.json.JSONObject(encoded.toString()).put("maxPosts", "7"))
+        }.isFailure)
+        assertTrue(runCatching {
+            PulseModelSettings.readBackupControls(controls.modelId, org.json.JSONObject(encoded.toString()).put("endpoint", "sk-or-v1-opaque"))
+        }.isFailure)
+        settings.replaceBackupControls(PulseModelSettings.readBackupControls("example/legacy", null))
+        assertEquals(PulseModelSettings.Controls("example/legacy"), settings.getControls())
+    }
+
     private companion object {
-        const val PACK = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Neighborhood Pack","platforms":[{"id":"local","name":"Neighborhood","style":"forum"}],"accounts":[{"id":"board","platformId":"local","handle":"board","displayName":"Board","role":"Bulletin"},{"id":"shop","platformId":"local","handle":"shop","displayName":"Shop","role":"Local business"}],"starterState":{"publicEvents":[{"id":"fair","visibility":"public","summary":"A local fair is planned."}],"posts":[{"id":"older","accountId":"board","kind":"ambient","text":"Board archive post.","replies":[{"id":"older-reply","accountId":"shop","kind":"reaction","text":"The shop remembers."}]},{"id":"shop-post","accountId":"shop","kind":"ambient","text":"Shop post."}]}}"""
+        const val PACK = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Neighborhood Pack","platforms":[{"id":"local","name":"Neighborhood","style":"forum","icon":"music","accentColor":"#224466"}],"accounts":[{"id":"board","platformId":"local","handle":"board","displayName":"Board","role":"Bulletin"},{"id":"shop","platformId":"local","handle":"shop","displayName":"Shop","role":"Local business"}],"starterState":{"publicEvents":[{"id":"fair","visibility":"public","summary":"A local fair is planned."}],"posts":[{"id":"older","accountId":"board","kind":"ambient","text":"Board archive post.","replies":[{"id":"older-reply","accountId":"shop","kind":"reaction","text":"The shop remembers."}]},{"id":"shop-post","accountId":"shop","kind":"ambient","text":"Shop post."}]}}"""
     }
 }

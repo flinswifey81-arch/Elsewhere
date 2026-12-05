@@ -9,6 +9,9 @@ interface PersonaDao {
     @Query("SELECT * FROM personas WHERE isArchived = 0 ORDER BY createdAt DESC")
     fun getAllPersonas(): Flow<List<PersonaEntity>>
 
+    @Query("SELECT personaId FROM personas")
+    suspend fun getAllPersonaIdsIncludingArchived(): List<String>
+
     @Query("SELECT * FROM personas WHERE personaId = :id")
     suspend fun getPersonaById(id: String): PersonaEntity?
 

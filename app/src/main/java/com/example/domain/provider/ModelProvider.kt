@@ -60,7 +60,7 @@ interface ModelProvider {
     suspend fun getModels(): List<OpenRouterModel>
     suspend fun getEndpoints(modelId: String): List<ProviderEndpoint>
 
-    /** Null means the provider catalog has not established capability either way. */
+    /** May refresh non-generation catalog metadata. Null means capability is still unconfirmed. */
     suspend fun supportsImageInput(modelId: String): Boolean? = null
 
     /** Read previously fetched model metadata; never make an extra network request here. */

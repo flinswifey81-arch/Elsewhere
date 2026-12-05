@@ -8,6 +8,10 @@ import com.example.data.model.ScenarioCodec
 import com.example.domain.imports.CombinedResourceImport
 import com.example.domain.imports.CombinedResourceImport.Kind
 import com.example.domain.imports.CombinedResourceImport.Source
+import com.example.domain.imports.CombinedPulseJournal
+import com.example.data.model.CampaignEntity
+import com.example.data.model.WorldEntity
+import com.example.phonelab.PulseImportStore
 import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.CharacterRepository
 import com.example.domain.repository.LorebookRepository
@@ -25,6 +29,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -33,17 +38,18 @@ class CombinedResourceImportTest {
     private lateinit var importer: CombinedResourceImport
     private lateinit var coordinator: AppDataMaintenanceCoordinator
     private lateinit var characters: CharacterRepository
+    private lateinit var context: Context
 
     @Before fun setup() {
-        db = Room.inMemoryDatabaseBuilder(ApplicationProvider.getApplicationContext<Context>(), AppDatabase::class.java)
-            .allowMainThreadQueries().build()
+        context = ApplicationProvider.getApplicationContext()
+        db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).allowMainThreadQueries().build()
         coordinator = AppDataMaintenanceCoordinator()
         val moshi = Moshi.Builder().addLast(KotlinJsonAdapterFactory()).build()
         characters = CharacterRepository(db.characterDao(), moshi, dataCoordinator = coordinator)
         importer = CombinedResourceImport(
             db, coordinator, characters, PersonaRepository(db.personaDao(), moshi, dataCoordinator = coordinator),
             LorebookRepository(db.lorebookDao(), moshi, coordinator), ScenarioRepository(db, coordinator),
-            NpcRepository(db, moshi, coordinator), WorldRepository(db, coordinator), moshi,
+            NpcRepository(db, moshi, coordinator), WorldRepository(db, coordinator), moshi, context,
         )
     }
 
@@ -59,7 +65,7 @@ class CombinedResourceImportTest {
             Source("lore.json", fixture("valid_lorebook_v1.json")),
             Source("lead.json", character("new-lead")),
         ))
-        assertEquals(Kind.entries.toSet(), preview.entries.map { it.kind }.toSet())
+        assertEquals(Kind.entries.toSet() - Kind.PULSE_FEED_PACK, preview.entries.map { it.kind }.toSet())
         assertNull(db.characterDao().getCharacterById("new-lead"))
         assertNull(db.scenarioDao().get("new-scene"))
         assertNull(db.personaDao().getPersonaById("player"))
@@ -91,7 +97,7 @@ class CombinedResourceImportTest {
         assertEquals("Existing", db.characterDao().getCharacterById("second")?.displayName)
     }
 
-    @Test fun typedJsonBundleSupportsLegacyCharacterAndRejectsPulseBeforeAnyWrite() = runBlocking {
+    @Test fun typedJsonBundleSupportsLegacyCharacterAndRejectsMalformedPulseBeforeAnyWrite() = runBlocking {
         val valid = Source("bundle.json", """
             {"format":"elsewhere.resource-bundle","version":1,"resources":[
                 {"kind":"character","data":{"name":"Legacy Character","voice":{"style":"plain"}}},
@@ -102,7 +108,7 @@ class CombinedResourceImportTest {
         val result = runCatching {
             importer.preview(listOf(valid, Source("pulse.json", """{"format":"elsewhere.world-pulse.feed-pack","version":1}""")))
         }
-        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("Persona’s Phone"))
+        assertTrue(result.exceptionOrNull()?.message.orEmpty().contains("pulse.json"))
         val preview = importer.preview(listOf(valid))
         assertEquals("Legacy Character", preview.entries.first().label)
         assertNull(db.characterDao().getCharacterById("bundle-lead"))
@@ -111,6 +117,82 @@ class CombinedResourceImportTest {
         assertNotNull(db.characterDao().getCharacterById("bundle-lead"))
         assertNotNull(db.characterDao().getCharacterById(applied.first().id))
     }
+
+    @Test fun combinedFeedUsesExactCampaignAndPreservesExistingHistoryOnReimport() = runBlocking {
+        db.worldDao().insertWorld(WorldEntity(worldId = "w1", title = "Namesake", settingSummary = "One"))
+        db.worldDao().insertWorld(WorldEntity(worldId = "w2", title = "Namesake", settingSummary = "Another"))
+        db.campaignDao().insertCampaign(CampaignEntity("c1", "w1", "Present"))
+        db.campaignDao().insertCampaign(CampaignEntity("c2", "w1", "Sibling"))
+        val bundle = Source("pack-and-card.json", """{"format":"elsewhere.resource-bundle","version":1,"resources":[
+            {"kind":"pulse_feed_pack","data":$feedPack},{"kind":"character","data":${character("feed-lead")}}
+        ]}""")
+        assertTrue(runCatching { importer.preview(listOf(bundle)) }.exceptionOrNull() is CombinedResourceImport.PulseDestinationRequired)
+        val destination = importer.pulseDestinations().single { it.campaignId == "c1" }
+        val preview = importer.preview(listOf(bundle), destination)
+        val store = pulseStore(File(context.noBackupFilesDir, "phone-pulse"))
+        assertNull(db.characterDao().getCharacterById("feed-lead"))
+        assertTrue(store.templates("w1").isEmpty())
+        importer.apply(preview, approvedPublicStarters = true)
+        assertNotNull(db.characterDao().getCharacterById("feed-lead"))
+        val starter = store.campaignStarters("w1", "c1").entries.single()
+        assertTrue(starter.value.stateJson.contains("Market opens"))
+        assertTrue(store.templates("w1").values.single().contains("#A45678"))
+        assertTrue(store.templates("w1").values.single().contains("Dry and factual"))
+        assertTrue(store.publishAsPersona("w1", "c1", starter.key, "market", "player", "Rin", "Public hello", false).isNotBlank())
+        val snapshot = File(context.noBackupFilesDir, "phone-pulse/${PulseImportStore.snapshotFilename("w1")}")
+        val before = snapshot.readBytes()
+        val repeated = importer.apply(importer.preview(listOf(Source("pack.json", feedPack)), destination), approvedPublicStarters = true)
+        assertTrue(repeated.single().alreadyPresent)
+        assertArrayEquals(before, snapshot.readBytes())
+        assertTrue(store.campaignStarters("w1", "c2").isEmpty())
+        assertTrue(store.templates("w2").isEmpty())
+    }
+
+    @Test fun invalidScopeDuplicateAndPostPreviewDeletionLeavePulseAndResourcesUntouched() = runBlocking {
+        db.worldDao().insertWorld(WorldEntity(worldId = "w1", title = "First", settingSummary = "Local"))
+        db.worldDao().insertWorld(WorldEntity(worldId = "w2", title = "Second", settingSummary = "Local"))
+        db.campaignDao().insertCampaign(CampaignEntity("c1", "w1", "Present"))
+        val destination = importer.pulseDestinations().single { it.campaignId == "c1" }
+        val pack = Source("pack.json", feedPack)
+        assertTrue(runCatching { importer.preview(listOf(pack), destination.copy(worldId = "w2", worldTitle = "Second")) }.isFailure)
+        assertTrue(runCatching { importer.preview(listOf(pack, pack.copy(filename = "duplicate.json")), destination) }.isFailure)
+        val preview = importer.preview(listOf(pack, Source("card.json", character("rollback"))), destination)
+        db.campaignDao().deleteCampaign("c1")
+        assertTrue(runCatching { importer.apply(preview, approvedPublicStarters = true) }.isFailure)
+        assertNull(db.characterDao().getCharacterById("rollback"))
+        assertTrue(pulseStore(File(context.noBackupFilesDir, "phone-pulse")).templates("w1").isEmpty())
+    }
+
+    @Test fun interruptedPulsePromotionRecoversPriorSnapshotOrKeepsCommittedReceipts() = runBlocking {
+        val root = context.noBackupFilesDir
+        val live = File(root, "phone-pulse").also { it.mkdirs() }
+        val snapshot = File(live, PulseImportStore.snapshotFilename("w1"))
+        snapshot.writeText("old snapshot")
+        val journal = CombinedPulseJournal(root)
+        fun stage() = checkNotNull(journal.stage("w1") { File(it, snapshot.name).writeText("new snapshot") })
+        journal.promote(stage())
+        journal.roomCallback().onOpen(db.openHelper.writableDatabase)
+        assertEquals("old snapshot", snapshot.readText())
+        val committed = stage()
+        db.combinedImportReceiptDao().commit(com.example.data.CombinedImportReceipt(committed.id))
+        journal.promote(committed)
+        journal.roomCallback().onOpen(db.openHelper.writableDatabase)
+        assertEquals("new snapshot", snapshot.readText())
+        assertFalse(db.combinedImportReceiptDao().committed(committed.id))
+        assertNull(journal.pending())
+    }
+
+    private fun pulseStore(dir: File) = PulseImportStore(dir.toPath(), object : PulseImportStore.Membership {
+        override fun worldExists(worldId: String) = worldId in setOf("w1", "w2")
+        override fun campaignBelongsToWorld(worldId: String, campaignId: String) = worldId == "w1" && campaignId in setOf("c1", "c2")
+    })
+
+    private val feedPack = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Market feed",
+        "platforms":[{"id":"market","name":"Market","style":"forum","icon":"newspaper","accentColor":"#A45678"}],
+        "accounts":[{"id":"merchant","platformId":"market","handle":"@vendor","displayName":"Vendor","role":"Merchant","publicBio":"Runs stall 1","voice":"Dry and factual"}],
+        "starterState":{"publicEvents":[{"id":"opens","visibility":"public","summary":"Market opens"}],
+        "posts":[{"id":"first","accountId":"merchant","kind":"announcement","text":"Welcome","eventId":"opens",
+        "replies":[{"id":"hello","accountId":"merchant","kind":"reaction","text":"See you soon"}]}]}}"""
 
     @Test fun replacementOfAppDataMakesOpenPreviewStale() = runBlocking {
         val preview = importer.preview(listOf(Source("lead.json", character("stale"))))

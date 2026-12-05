@@ -3,6 +3,14 @@ name: Prepare Elsewhere 1.6.0 Signed Candidate (manual, no install)
 on:
   workflow_dispatch:
     inputs:
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: true
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: true
+        type: string
       confirm_candidate:
         description: 'Type PREPARE_1_6_0 to prepare a private signed APK candidate; does NOT install or publish'
         required: true
@@ -16,7 +24,16 @@ permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   build-release-apk:
+    needs: owner-apk-approval
+    if: ${{ needs.owner-apk-approval.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') && (true) }}
     name: Test integrated production features, build and verify signed APK
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -39,6 +56,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check candidate-specific APK approval
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh ":app:packageRelease"
 
       - name: Set up Java
         uses: actions/setup-java@v4

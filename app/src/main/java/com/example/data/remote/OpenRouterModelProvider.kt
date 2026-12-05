@@ -8,6 +8,9 @@ import com.squareup.moshi.Moshi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.channels.trySendBlocking
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
@@ -35,12 +38,24 @@ class OpenRouterModelProvider(
     ) : this(client, moshi, settingsRepository::getApiKey)
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-    private val imageCapabilities = ConcurrentHashMap<String, Boolean>()
+    private data class ImageCapabilitySnapshot(
+        val fetchedAtNanos: Long,
+        val values: Map<String, Boolean>
+    )
+    private val catalogMutex = Mutex()
+    // Only accessed while holding catalogMutex. A complete refresh replaces the
+    // snapshot, so missing metadata can never inherit an old positive/negative.
+    private var imageCapabilities: ImageCapabilitySnapshot? = null
+    private val imageCapabilityTtlNanos = 15L * 60 * 1_000_000_000
     private val cachedContextLengths = ConcurrentHashMap<String, Int>()
 
     override fun cachedContextLength(modelId: String): Int? = cachedContextLengths[modelId]
 
-    override suspend fun getModels(): List<OpenRouterModel> = withContext(Dispatchers.IO) {
+    override suspend fun getModels(): List<OpenRouterModel> = catalogMutex.withLock {
+        fetchModelCatalog()
+    }
+
+    private suspend fun fetchModelCatalog(): List<OpenRouterModel> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider() ?: throw IllegalStateException("API key not configured")
 
         val request = Request.Builder()
@@ -60,7 +75,7 @@ class OpenRouterModelProvider(
             val parsed = adapter.fromJson(body)
             val data = parsed?.get("data") as? List<Map<String, Any>> ?: emptyList()
             
-            data.map { item ->
+            val models = data.map { item ->
                 val pricing = item["pricing"] as? Map<String, Any>
                 val architecture = item["architecture"] as? Map<*, *>
                 val inputModalities = (architecture?.get("input_modalities") as? List<*>)
@@ -77,15 +92,35 @@ class OpenRouterModelProvider(
                     if (model.id.isNotBlank() && model.contextLength > 0) {
                         cachedContextLengths[model.id] = model.contextLength
                     }
-                    if (inputModalities.isNotEmpty()) {
-                        imageCapabilities[model.id] = "image" in inputModalities
-                    }
                 }
             }
+            imageCapabilities = ImageCapabilitySnapshot(
+                System.nanoTime(),
+                models.filter { it.id.isNotBlank() && it.inputModalities.isNotEmpty() }
+                    .associate { it.id to ("image" in it.inputModalities) }
+            )
+            models
         }
     }
 
-    override suspend fun supportsImageInput(modelId: String): Boolean? = imageCapabilities[modelId]
+    override suspend fun supportsImageInput(modelId: String): Boolean? = catalogMutex.withLock {
+        val snapshot = imageCapabilities
+        if (snapshot != null && System.nanoTime() - snapshot.fetchedAtNanos < imageCapabilityTtlNanos) {
+            return@withLock snapshot.values[modelId]
+        }
+        // A cold launch has no snapshot. Refresh catalog metadata before making
+        // a decision; this is a GET, never a completion or image-analysis call.
+        try {
+            fetchModelCatalog()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // Catalog failure is UNKNOWN, not unsupported, and stale data must
+            // not be used to deny or authorize a new image request.
+            return@withLock null
+        }
+        imageCapabilities?.values?.get(modelId)
+    }
 
     override suspend fun getEndpoints(modelId: String): List<ProviderEndpoint> = withContext(Dispatchers.IO) {
         val apiKey = apiKeyProvider() ?: throw IllegalStateException("API key not configured")
@@ -144,7 +179,7 @@ class OpenRouterModelProvider(
             return@callbackFlow
         }
         if (messages.any { it.images.isNotEmpty() }) {
-            when (imageCapabilities[options.modelId]) {
+            when (supportsImageInput(options.modelId)) {
                 false -> {
                     trySend(StreamEvent.Error(UnsupportedImageModelException(options.modelId)))
                     close()

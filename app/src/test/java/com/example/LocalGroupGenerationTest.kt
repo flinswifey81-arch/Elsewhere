@@ -206,15 +206,15 @@ class LocalGroupGenerationTest {
     }
 
     @Test
-    fun groupCharactersAndRegenerationReuseOriginImageButContinueDoesNot() = runBlocking {
+    fun groupCharactersRegenerateAndContinueReuseOriginImage() = runBlocking {
         val provider = SequentialGroupProvider(listOf("A reply", "B reply", "B regenerated", " continued"))
         val harness = createHarness(provider)
         val source = java.io.File(context.cacheDir, "group-origin-image.png")
         val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
         source.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
-        harness.viewModel.addDraftImage(Uri.fromFile(source))
         withTimeout(15_000) {
+            checkNotNull(harness.viewModel.addDraftImage(Uri.fromFile(source))).join()
             harness.viewModel.uiState.first { it is ChatUiState.Success && it.draftAttachments.size == 1 }
         }
         harness.viewModel.onDraftChanged("Both of you, inspect this.")
@@ -244,11 +244,11 @@ class LocalGroupGenerationTest {
             }
         }
 
+        assertEquals(4, provider.requests.size)
         val hash = provider.requests.first().single { it.images.isNotEmpty() }.images.single().sha256
-        provider.requests.take(3).forEach { request ->
+        provider.requests.forEach { request ->
             assertEquals(hash, request.single { it.images.isNotEmpty() }.images.single().sha256)
         }
-        assertTrue(provider.requests.last().all { it.images.isEmpty() })
         source.delete()
         Unit
     }

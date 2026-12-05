@@ -66,8 +66,7 @@ class CampaignWorldsScreenTest {
             compose.onAllNodesWithTag("campaign_continuity_title").fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("campaign_continuity_title").performTextInput("The First Arc")
-        compose.onNodeWithTag("campaign_continuity_details")
-            .performTextInput("Our story began here.")
+        compose.replaceResourceText("Arc summary", "Our story began here.", "campaign_continuity_details")
         compose.onNodeWithTag("save_campaign_continuity").assertIsEnabled().performClick()
         compose.waitUntil(20_000) {
             runBlocking { campaigns.continuityItems(campaign.campaignId).size == 1 }
@@ -96,8 +95,7 @@ class CampaignWorldsScreenTest {
                 .fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("campaign_continuity_complete").performClick()
-        compose.onNodeWithTag("campaign_continuity_resolution")
-            .performTextInput("The conclusion was peaceful.")
+        compose.replaceResourceText("Arc ending", "The conclusion was peaceful.", "campaign_continuity_resolution")
         compose.onNodeWithTag("save_campaign_continuity").assertIsEnabled().performClick()
         compose.waitUntil(20_000) {
             runBlocking {
@@ -144,8 +142,7 @@ class CampaignWorldsScreenTest {
             compose.onAllNodesWithTag("campaign_journal_title").fetchSemanticsNodes().isNotEmpty()
         }
         compose.onNodeWithTag("campaign_journal_title").performTextInput("First Discovery")
-        compose.onNodeWithTag("campaign_journal_body")
-            .performTextInput("The observatory is still unexplored.")
+        compose.replaceResourceText("Journal entry", "The observatory is still unexplored.", "campaign_journal_body")
         compose.onNodeWithTag("save_campaign_journal_entry").assertIsEnabled().performClick()
         compose.waitUntil(20_000) {
             runBlocking { campaigns.journal(campaign.campaignId).size == 1 }
@@ -172,10 +169,8 @@ class CampaignWorldsScreenTest {
             compose.onAllNodesWithTag("world_draft_from_campaign_facts")
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithTag("world_draft_from_campaign_facts").performScrollTo()
-        compose.onNodeWithTag("world_draft_from_campaign_facts").performTextClearance()
-        compose.onNodeWithTag("world_draft_from_campaign_facts")
-            .performTextInput("Reviewed fact for another Campaign only if explicitly accepted.")
+        compose.replaceResourceText("Facts to propose for World review",
+            "Reviewed fact for another Campaign only if explicitly accepted.", "world_draft_from_campaign_facts")
         compose.onNodeWithTag("propose_world_draft_from_campaign")
             .assertIsEnabled().performClick()
         compose.waitUntil(20_000) {

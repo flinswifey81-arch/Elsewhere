@@ -6,6 +6,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.unit.dp
 import com.example.ui.screens.ChatDetailScreen
 import androidx.compose.ui.test.junit4.createComposeRule
+import com.github.takahirom.roborazzi.captureRoboImage
 import com.example.data.model.EngineDefaultsEntity
 import com.example.data.model.ManualCharacterFields
 import com.example.data.model.ManualPersonaFields
@@ -95,12 +96,34 @@ class RedesignStoryPhoneTest {
         compose.onNodeWithContentDescription("Chat navigation and actions").performClick()
         compose.onNodeWithTag("open_persona_phone").performClick()
         awaitTag("phone_texting")
+        compose.onNodeWithTag("phone_launcher_dock").assertIsDisplayed()
+        compose.onNodeWithTag("phone_launcher_clock").assertIsDisplayed()
+        compose.onNodeWithTag("phone_recent_widget").assertDoesNotExist()
+        compose.onNodeWithText("Inside this playthrough").assertDoesNotExist()
+        compose.onNodeWithTag("phone_gallery").assertIsDisplayed().performClick()
+        awaitTag("phone_gallery_page")
+        compose.onNodeWithText("Gallery").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back on the phone").performClick()
+        compose.onNodeWithTag("phone_directory").assertIsDisplayed().performClick()
+        compose.onNodeWithText("Contacts").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back on the phone").performClick()
+        compose.onNodeWithTag("phone_music").assertIsDisplayed().performClick()
+        awaitTag("phone_music_page")
+        compose.onNodeWithContentDescription("Back on the phone").performClick()
+        compose.onNodeWithTag("phone_music").assertIsDisplayed()
+        assertEquals("Opening Music must not invoke a story model", 0, sent.size)
         compose.onNodeWithTag("phone_world_pulse").performClick()
         awaitTag("phone_pulse_feeds")
         assertEquals(0, sent.size)
         awaitTag("pulse_refresh")
         compose.onNodeWithTag("pulse_refresh").performClick()
-        compose.onNodeWithTag("pulse_event_workshop").performClick()
+        awaitTag("pulse_refresh_editor")
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("One request to fake/pulse.", substring = true).fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodes(hasTestTag("pulse_event_workshop") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
+        }
+        val workshop = compose.onNodeWithTag("pulse_event_workshop")
+        workshop.performScrollTo().assertIsDisplayed().assertIsOff().performClick().assertIsOn()
         compose.waitUntil(10000) {
             compose.onAllNodes(hasTestTag("pulse_generate") and isEnabled()).fetchSemanticsNodes().isNotEmpty()
         }
@@ -124,7 +147,18 @@ class RedesignStoryPhoneTest {
 
         compose.onNodeWithContentDescription("Back on the phone").performClick()
         compose.onNodeWithTag("phone_texting").performClick()
-        compose.onNodeWithText("Contacts").assertIsDisplayed()
+        compose.onNodeWithText("Messages").assertIsDisplayed()
+        compose.onNodeWithTag("phone_contact_details_character:$lead").performClick()
+        awaitTag("phone_contact_editor")
+        compose.onNodeWithTag("phone_contact_alias").performTextInput("Garage Buddy")
+        compose.onNodeWithTag("phone_contact_pin").performClick()
+        compose.onNodeWithTag("phone_contact_save").performClick()
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("Pinned").fetchSemanticsNodes().isNotEmpty() &&
+                compose.onAllNodesWithText("Garage Buddy").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("Pinned").assertIsDisplayed()
+        compose.onNodeWithText("Garage Buddy").assertIsDisplayed()
         compose.onNodeWithTag("phone_contact_character:$lead").performClick()
         compose.onNodeWithTag("phone_header_portrait").assertIsDisplayed()
         compose.waitUntil(10000) {
@@ -133,7 +167,7 @@ class RedesignStoryPhoneTest {
         compose.onNodeWithTag("phone_text_composer").performTextInput("Where are you?")
         compose.onNodeWithText("Send").performClick()
         awaitTag("phone_typing_bubble")
-        compose.onNodeWithContentDescription("Alex is replying").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Garage Buddy is replying").assertIsDisplayed()
         compose.onNodeWithText("Meet me in the garage.").assertDoesNotExist()
         finishText.complete(Unit)
         compose.waitUntil(10000) { compose.onAllNodesWithText("Meet me in the garage.").fetchSemanticsNodes().isNotEmpty() }
@@ -145,9 +179,20 @@ class RedesignStoryPhoneTest {
         val instructions = messages.first().content
         assertTrue(instructions.contains("How to text (this contact only)"))
         assertTrue(instructions.contains("garage-slang-canary"))
+        assertFalse("Contact nickname must not change the model context", messages.any { "Garage Buddy" in it.content })
         assertTrue(instructions.indexOf("garage-slang-canary") < instructions.indexOf("Contact, Persona and authored relationship"))
         assertFalse(messages.any { "Secret opening scene." in it.content })
         compose.onNodeWithText("A moment passes before", substring = true).assertDoesNotExist()
+        compose.onNodeWithContentDescription("Phone home").performClick()
+        awaitTag("phone_recent_widget")
+        compose.onNodeWithTag("phone_recent_widget").assertIsDisplayed()
+        compose.onRoot().captureRoboImage(filePath = "build/outputs/roborazzi/ui-review/redesign_phone_launcher_immersion.png")
+        compose.onNodeWithTag("phone_recent_widget").performClick()
+        awaitTag("phone_text_composer")
+        compose.waitUntil(10000) {
+            compose.onAllNodesWithText("Meet me in the garage.").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals("Opening the widget must not make any model request", 2, sent.size)
         compose.onNodeWithTag("phone_return_story").performClick()
         compose.onNodeWithTag("persona_phone").assertDoesNotExist()
         compose.onNodeWithText("Meet me in the garage.").assertDoesNotExist()

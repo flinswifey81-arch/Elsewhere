@@ -33,7 +33,7 @@ internal fun PhoneTextContextInspectorDialog(
         text = {
             when {
                 inspection == null -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Preparing a local preview for $contactName…")
+                    Text("Preparing a preview for $contactName… Model metadata may refresh; no generation is sent.")
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
                 inspection.isFailure -> Text(
@@ -63,6 +63,9 @@ internal fun PhoneTextContextInspectorDialog(
                                 Text("Routing: ${routing.mode.name}")
                                 if (routing.preferredEndpoints.isNotEmpty()) {
                                     Text("Preferred: ${routing.preferredEndpoints.joinToString()}")
+                                }
+                                if (result.currentImageCount + result.historicalImageCount > 0) {
+                                    Text("Image input: ${result.currentImageCount} current, ${result.historicalImageCount} earlier")
                                 }
                                 Text("Estimated input: ${result.estimatedInputTokens} tokens")
                                 result.inputCeilingTokens?.let { Text("Input budget: $it tokens") }

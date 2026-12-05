@@ -215,7 +215,7 @@ fun WorldArchiveControls(
                         "${preview.campaignContinuityItems} arcs/threads · " +
                         "${preview.sharedMemories} approved memory links")
                     if (preview.includesPhone) {
-                        Text("Includes this World’s Persona Phone texts and Pulse history. Device-wide Phone settings are not included.")
+                        Text("Includes this World’s saved Phone data: texts and attachments, Pulse history, selected Gallery albums and photos, and Character Photo Banks where present. Device-wide Phone settings are not included.")
                     }
                     if (preview.containsPrivateMaterial || preview.containsUnsentDrafts) {
                         Text(
@@ -229,7 +229,7 @@ fun WorldArchiveControls(
                                 enabled = !busy
                             )
                             Text("Include private World history, notes, secrets and drafts" +
-                                if (preview.includesPhone) ", including Phone texts and Pulse" else "")
+                                if (preview.includesPhone) ", including private Phone data and images" else "")
                         }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -361,7 +361,7 @@ fun WorldArchiveControls(
                         "${preview.campaignContinuityItems} arcs/threads · " +
                         "${preview.sharedMemories} approved memory links")
                     if (preview.includesPhone) {
-                        Text("Persona Phone texts and Pulse history will be copied to the new World, not merged into existing phones.")
+                        Text("This archive’s Phone texts and attachments, Pulse history, Gallery, and Character Photo Banks will be copied where present, not merged into existing phones.")
                     }
                     if (preview.containsUnsentDrafts || preview.containsPrivateNotes ||
                         preview.containsNpcSecrets || preview.includesPhone) {

@@ -104,8 +104,13 @@ class ElsewhereVisualReviewTest {
         compose.onNodeWithTag("bottom_nav_library").performClick()
         compose.onNodeWithTag("library_hub").assertExists()
         shot("navigation_library")
-        compose.onNodeWithTag("library_hub").performScrollToNode(hasTestTag("hub_settings"))
-        compose.onNodeWithTag("hub_settings").performClick()
+        if (BuildConfig.BUILD_TYPE == "phoneIntegration") {
+            compose.onNodeWithTag("bottom_nav_home").performClick()
+            compose.onNodeWithTag("home_open_settings").performClick()
+        } else {
+            compose.onNodeWithTag("library_hub").performScrollToNode(hasTestTag("hub_settings"))
+            compose.onNodeWithTag("hub_settings").performClick()
+        }
         compose.onNodeWithTag("settings_screen").assertExists()
         shot("settings_appearance")
         compose.onNodeWithTag("settings_tab_connection").performClick()

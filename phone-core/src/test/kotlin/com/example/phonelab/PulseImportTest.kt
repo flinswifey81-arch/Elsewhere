@@ -83,6 +83,10 @@ class PulseImportTest {
     rejects("string version") { parse(sample.replace("\"version\": 1", "\"version\": \"1\"")) }
     rejects("wrong version") { parse(sample.replace("\"version\": 1", "\"version\": 2")) }
     rejects("private notes") { parse(sample.replaceFirst("{", "{\"privateNotes\":[], ")) }
+    val branded = sample.replace("\"style\": \"timeline\"", "\"style\": \"timeline\", \"icon\": \"music\", \"accentColor\": \"#224466\"")
+    check("\"icon\":\"music\"" in parse(branded).templateJson)
+    rejects("unknown platform icon") { parse(branded.replace("\"music\"", "\"unsupported\"")) }
+    rejects("invalid platform accent") { parse(branded.replace("#224466", "#22446680")) }
     rejects("duplicate key") { parse(sample.replaceFirst("{", "{\"name\":\"first\", ")) }
     rejects("dangling public event") { parse(sample.replace("\"eventId\": \"teaser\"", "\"eventId\": \"not-found\"")) }
     rejects("dangling reply owner") { parse(sample.replace("\"accountId\": \"glow_subs\"", "\"accountId\": \"not-found\"")) }
@@ -119,6 +123,17 @@ class PulseImportTest {
         check(reopen.campaignStarters("a", "one").size == 1)
         val row = reopen.campaignStarters("a", "one").getValue(requireNotNull(starter.starterId))
         check(row.templateId == pack.templateId && row.stateJson == pack.starterJson && row.templateId in reopen.templates("a"))
+        val authored = reopen.exportDefinition("a", "one", starter.starterId)
+        check(parse(authored).starterId == starter.starterId)
+        check(parse(reopen.exportDefinition("a", "one", template.templateId)).starterId == null)
+        rejects("exporting another playthrough's starter") { reopen.exportDefinition("a", "two", starter.starterId) }
+        reopen.publishAsPersona("a", "one", starter.starterId, "encore", "player", "Player", "Synthetic runtime activity.", true)
+        check(authored == reopen.exportDefinition("a", "one", starter.starterId))
+        val snapshot = Files.readString(path.resolve(PulseImportStore.snapshotFilename("a")))
+        PulseImportStore.validateArchivedDefinitions(snapshot)
+        rejects("archive with a private starter event") {
+            PulseImportStore.validateArchivedDefinitions(snapshot.replace("\\\"public\\\"", "\\\"private\\\""))
+        }
         check(reopen.campaignStarters("a", "two").isEmpty() && reopen.campaignStarters("b", "three").isEmpty() && reopen.templates("b").isEmpty())
         val other = store.preview(sample.toByteArray(), "a", "two")
         check(store.apply(other, true).addedStarter)

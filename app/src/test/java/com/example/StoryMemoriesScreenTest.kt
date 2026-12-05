@@ -59,8 +59,7 @@ class StoryMemoriesScreenTest {
             composeRule.onAllNodesWithTag("story_memories_list").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithText("Save new Story Memory").performClick()
-        composeRule.onNodeWithText("What should Elsewhere remember?")
-            .performTextInput("The fictional silver compass belongs to Mara.")
+        composeRule.replaceResourceText("What should Elsewhere remember?", "The fictional silver compass belongs to Mara.")
         composeRule.onNodeWithText("Save").performClick()
         composeRule.waitUntil(10_000) {
             runBlocking { database.storyMemoryDao().forChat("ui-story").size == 1 }
@@ -255,6 +254,8 @@ class StoryMemoriesScreenTest {
         // disabled until both actors are loaded. Merely finding the node
         // allowed a silent click on the disabled control in CI.
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("story_memories_list")
+            .performScrollToNode(hasTestTag("record_relationship_change"))
         composeRule.waitUntil(45_000) {
             runCatching {
                 composeRule.onNodeWithTag("record_relationship_change")
@@ -272,8 +273,8 @@ class StoryMemoriesScreenTest {
         }
         composeRule.onNodeWithText("From: Mara (Persona)").assertExists()
         composeRule.onNodeWithText("To: Rowan (Character)").assertExists()
-        composeRule.onNodeWithTag("relationship_state_input")
-            .performTextInput("Mara distrusts Rowan after the betrayal.")
+        composeRule.replaceResourceText("How has this relationship changed?", "Mara distrusts Rowan after the betrayal.",
+            "relationship_state_input")
         composeRule.onNodeWithText("Save relationship state").performClick()
         composeRule.waitUntil(15_000) {
             runBlocking {
@@ -299,8 +300,8 @@ class StoryMemoriesScreenTest {
                 composeRule.onNodeWithTag("relationship_state_input").assertIsEnabled()
             }.isSuccess
         }
-        composeRule.onNodeWithTag("relationship_state_input")
-            .performTextInput("Rowan apologized, and Mara forgives him.")
+        composeRule.replaceResourceText("How has this relationship changed?", "Rowan apologized, and Mara forgives him.",
+            "relationship_state_input")
         composeRule.onNodeWithText("Save relationship state").performClick()
         composeRule.waitUntil(15_000) {
             runBlocking {
@@ -357,14 +358,13 @@ class StoryMemoriesScreenTest {
             }
         }
         composeRule.waitUntil(15_000) {
-            composeRule.onAllNodesWithTag("record_story_promise")
+            composeRule.onAllNodes(hasTestTag("record_story_promise") and isEnabled())
                 .fetchSemanticsNodes().isNotEmpty()
         }
-        composeRule.onNodeWithTag("record_story_promise").performClick()
+        composeRule.onNodeWithTag("record_story_promise").assertIsEnabled().performClick()
         composeRule.onNodeWithText("From: Mara (Persona)").assertExists()
         composeRule.onNodeWithText("To: Rowan (Character)").assertExists()
-        composeRule.onNodeWithText("What was promised?")
-            .performTextInput("Mara promises Rowan the silver key.")
+        composeRule.replaceResourceText("What was promised?", "Mara promises Rowan the silver key.")
         composeRule.onNodeWithText("Save promise").performClick()
         composeRule.waitUntil(15_000) {
             runBlocking { repository.getPromiseHistory("ui-story").size == 1 }
@@ -375,9 +375,7 @@ class StoryMemoriesScreenTest {
             .performScrollTo().performClick()
         composeRule.onNodeWithTag("record_promise_outcome_dialog", useUnmergedTree = true)
             .assertExists()
-        composeRule.onNodeWithText("What happened?").performTextInput(
-            "Mara gave Rowan the silver key."
-        )
+        composeRule.replaceResourceText("What happened?", "Mara gave Rowan the silver key.")
         composeRule.onNodeWithText("Save outcome").performClick()
         composeRule.waitUntil(15_000) {
             runBlocking { repository.getPromiseHistory("ui-story").size == 2 }

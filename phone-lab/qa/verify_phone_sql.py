@@ -4,12 +4,19 @@ import sqlite3
 
 java = Path(__file__).resolve().parents[2] / 'phone-core/src/main/kotlin/com/example/phonelab/systems/PhoneStore.kt'
 source = java.read_text()
-schema = re.findall(r'const val SCHEMA_[A-Z]+ = "([^"]+)"', source)
-assert len(schema) == 6
+schema = dict(re.findall(r'const val (SCHEMA_[A-Z]+) = "([^"]+)"', source))
+creation_order = re.search(r'private val SCHEMA = listOf\(([^)]+)\)', source)
+assert creation_order is not None
+ordered_names = re.findall(r'\bSCHEMA_[A-Z]+\b', creation_order.group(1))
+assert len(ordered_names) == len(schema)
+assert set(ordered_names) == set(schema) == {
+    'SCHEMA_CONTACTS', 'SCHEMA_TEXTS', 'SCHEMA_CARRY', 'SCHEMA_SOURCE',
+    'SCHEMA_TIMELINE', 'SCHEMA_PROJECTION', 'SCHEMA_DETAILS', 'SCHEMA_PHOTOS',
+}
 db = sqlite3.connect(':memory:')
 db.execute('PRAGMA foreign_keys = ON')
-for statement in schema:
-    db.execute(statement)
+for name in ordered_names:
+    db.execute(schema[name])
 lead = ('world', 'chaptered', 'lilly', 'bakugo')
 npc = ('world', 'chaptered', 'lilly', 'mika')
 other = ('world', 'alternate', 'lilly', 'bakugo')

@@ -7,12 +7,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Forum
+import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.Newspaper
+import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
@@ -26,6 +32,21 @@ internal fun PulseMasthead(
     actions: @Composable ColumnScope.() -> Unit
 ) {
     val colors = MaterialTheme.colorScheme
+    val iconName = channel?.icon ?: when (channel?.style) {
+        "photo_feed" -> "camera"
+        "bulletin" -> "newspaper"
+        "forum" -> "forum"
+        else -> "globe"
+    }
+    val icon = when (iconName) {
+        "camera" -> Icons.Default.PhotoCamera
+        "newspaper" -> Icons.Default.Newspaper
+        "forum" -> Icons.Default.Forum
+        "music" -> Icons.Default.MusicNote
+        else -> Icons.Default.Public
+    }
+    val brand = channel?.accentColor?.let { Color(it) }
+    val onBrand = brand?.let { if (it.luminance() > 0.179f) Color.Black else Color.White } ?: colors.onPrimary
     val format = when (channel?.style) {
         "photo_feed" -> "Media feed"
         "bulletin" -> "News & bulletin"
@@ -37,10 +58,10 @@ internal fun PulseMasthead(
         Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Surface(Modifier.size(38.dp), shape = CircleShape, color = colors.primary) {
+                Surface(Modifier.size(38.dp), shape = CircleShape, color = brand ?: colors.primary) {
                     Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.Public, contentDescription = null,
-                            modifier = Modifier.size(21.dp), tint = colors.onPrimary)
+                        Icon(icon, contentDescription = null,
+                            modifier = Modifier.size(21.dp), tint = onBrand)
                     }
                 }
                 Column(Modifier.weight(1f)) {

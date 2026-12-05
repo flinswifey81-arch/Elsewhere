@@ -17,6 +17,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.GraphicsMode
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -109,6 +110,8 @@ class WorldArchiveTransferCoordinatorTest {
         }
     }
 
+    // The archived bytes must be real JPEGs with decoded dimensions and MIME.
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun phoneAndPulseRoundTripIntoNewWorldAndFailedImportLeavesNoOrphans() = runBlocking<Unit> {
         seedWorld()
         val player = "player-$sessionId"
@@ -137,13 +140,41 @@ class WorldArchiveTransferCoordinatorTest {
         val password = "a secure world password"
         val jpeg = android.util.Base64.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/APJ6/9k=", android.util.Base64.NO_WRAP)
         val hiddenJpeg = android.util.Base64.decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAAEAAQBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEBAAA/AOPr/9k=", android.util.Base64.NO_WRAP)
+        val secondJpeg = java.io.ByteArrayOutputStream().also { output ->
+            android.graphics.Bitmap.createBitmap(10, 10, android.graphics.Bitmap.Config.ARGB_8888).also { bitmap ->
+                bitmap.eraseColor(android.graphics.Color.BLUE)
+                check(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, output))
+                bitmap.recycle()
+            }
+        }.toByteArray()
+        val gallery = com.example.phone.PhoneGalleryStore(context)
+        val galleryId = gallery.saveCopy(chosen, secondJpeg, "Courtyard")
+        val albumId = gallery.createAlbum(chosen, "Snapshots")
+        gallery.setMembership(chosen, galleryId, albumId, true)
+        gallery.favorite(chosen, galleryId, true)
+        gallery.saveCopy(hidden, hiddenJpeg, "Private sibling photo")
+        val bank = com.example.phone.CharacterPhotoBank(context)
+        val incoming = File.createTempFile("world-bank", ".jpg", context.cacheDir).apply { writeBytes(secondJpeg) }
+        val bankId = try {
+            bank.add(contact, android.net.Uri.fromFile(incoming)).id
+        } finally { incoming.delete() }
+        bank.rename(contact, bankId, "Reference portrait")
+        val bankBytes = requireNotNull(bank.read(contact, bankId))
+        val appearance = com.example.phone.PhoneContactMediaStore(context)
+        appearance.setJpeg(chosen, contactId, com.example.phone.PhoneContactMediaStore.Kind.WALLPAPER, secondJpeg)
+        appearance.setJpeg(hidden, contactId, com.example.phone.PhoneContactMediaStore.Kind.WALLPAPER, hiddenJpeg)
+        val music = com.example.phone.PhoneMusicStore(context)
+        val track = com.example.phone.LocalAudioTrack(com.example.phone.phoneMusicHash("old-demo"), "content://private/original",
+            "Evening theme")
+        music.write(sourceWorldId, com.example.phone.PhoneMusicConfig(tracks = listOf(track)))
         val sourceKey = com.example.phonelab.systems.ThreadKey(
             com.example.phonelab.systems.PhoneScope(sourceWorldId, selected.campaignId, player), contactId)
         val hiddenKey = com.example.phonelab.systems.ThreadKey(
             com.example.phonelab.systems.PhoneScope(sibling, otherCampaign.campaignId, player), contactId)
         com.example.phone.StoryPhoneActions(database, context, coordinator).use { phone ->
-            phone.prepareText(chosen, contactId, "out", "Selected private text.", 100)
             com.example.phonelab.systems.PhoneStore(context).use {
+                it.registerContact(sourceKey, com.example.phonelab.systems.ContactRole.LEAD, "Lead")
+                it.savePersonaText(sourceKey, "out", 1, "Selected private text.", 100, photos = listOf(jpeg, secondJpeg))
                 it.commitContactReply(sourceKey, "out", "reply", 1, "Selected reply.", 101,
                     details = com.example.phonelab.systems.PhoneGenerationDetails(provider = "Fixture", promptTokens = 17),
                     photo = jpeg)
@@ -170,9 +201,37 @@ class WorldArchiveTransferCoordinatorTest {
             WorldArchiveEncryptedIO(context.cacheDir).inspectEncrypted(archive.inputStream(), password.toCharArray()).use { verified ->
                 val text = verified.assetFiles.getValue(WorldPhoneArchive.PATH).readText()
                 assertFalse(text.contains("Do not export"))
+                assertFalse(text.contains("content://private/original"))
                 assertFalse(text.contains(android.util.Base64.encodeToString(hiddenJpeg, android.util.Base64.NO_WRAP)))
                 val namespace = "offline-phone-failure-$sessionId"
                 val ids = verified.planNewWorldImport(namespace)
+                val mapped = WorldArchiveSemanticRemapper.rewrite(verified.state, ids).state
+                val legacy = org.json.JSONObject(text).apply {
+                    put("version", 1)
+                    remove("media")
+                    remove("extras")
+                    val rows = getJSONObject("rows")
+                    val photos = rows.getJSONArray("phone_photo")
+                    val old = org.json.JSONArray()
+                    repeat(photos.length()) { index ->
+                        val row = photos.getJSONObject(index)
+                        if (row.optInt("position") == 0) {
+                            row.remove("position")
+                            row.remove("attachment")
+                            old.put(row)
+                        }
+                    }
+                    rows.put("phone_photo", old)
+                }
+                val oldProjected = WorldPhoneArchive.validateAndRemap(context, legacy.toString(), verified.state, mapped, ids)
+                assertNull(oldProjected.media)
+                assertEquals(2, oldProjected.rows.getJSONArray("phone_photo").length())
+                val corrupted = org.json.JSONObject(text).apply {
+                    getJSONObject("media").getJSONArray("photos").getJSONObject(0).put("owner", "foreign-gallery")
+                }
+                assertTrue(runCatching {
+                    WorldPhoneArchive.validateAndRemap(context, corrupted.toString(), verified.state, mapped, ids)
+                }.exceptionOrNull()?.message.orEmpty().contains("unselected owner"))
                 val failed = runCatching {
                     WorldArchiveAdditiveRestorer(database, context.filesDir, coordinator, context)
                         .importAsNewWorld(verified, namespace) { checkpoint ->
@@ -187,6 +246,16 @@ class WorldArchiveTransferCoordinatorTest {
                     rolledBackWorld, ids.get(WorldArchiveIdKind.CAMPAIGN, selected.campaignId),
                     ids.get(WorldArchiveIdKind.PERSONA, player)), "character:${ids.get(WorldArchiveIdKind.CHARACTER, contact)}")
                 assertFalse(com.example.phonelab.systems.PhoneStore(context).use { it.containsWorldThreads(setOf(key)) })
+                val galleryTarget = com.example.phone.StoryPhoneActions.Target(
+                    ids.get(WorldArchiveIdKind.CHAT, sourceChatId), ids.get(WorldArchiveIdKind.PERSONA, player)
+                )
+                assertTrue(gallery.snapshot(galleryTarget).photos.isEmpty())
+                assertTrue(gallery.snapshot(galleryTarget).albums.isEmpty())
+                assertNull(appearance.wallpaper(galleryTarget, key.contactId))
+                assertNull(music.readOwnedWorld(rolledBackWorld))
+                assertTrue(bank.entries(ids.get(WorldArchiveIdKind.CHARACTER, contact)).isEmpty())
+                assertArrayEquals(secondJpeg, gallery.read(chosen, galleryId))
+                assertArrayEquals(bankBytes, bank.read(contact, bankId))
             }
 
             transfer.inspectForImport(archive.inputStream(), password.toCharArray()).use { candidate ->
@@ -201,6 +270,22 @@ class WorldArchiveTransferCoordinatorTest {
                 assertNotEquals(contact, newCharacter)
                 val target = com.example.phone.StoryPhoneActions.Target(newChat, newPersona)
                 val newContact = "character:$newCharacter"
+                assertArrayEquals(secondJpeg, appearance.wallpaper(target, newContact)?.readBytes())
+                val copiedMusic = requireNotNull(music.readOwnedWorld(result.worldId))
+                assertEquals("Evening theme", copiedMusic.tracks.single().title)
+                assertTrue(copiedMusic.tracks.single().uri.isBlank())
+                assertEquals(track.uri, music.read(sourceWorldId).tracks.single().uri)
+                val copiedGallery = gallery.snapshot(target)
+                assertEquals("Snapshots", copiedGallery.albums.single().name)
+                assertEquals(setOf(albumId), copiedGallery.photos.single().albums)
+                assertTrue(copiedGallery.photos.single().favorite)
+                assertArrayEquals(secondJpeg, gallery.read(target, galleryId))
+                assertEquals("Reference portrait", bank.entries(newCharacter).single().label)
+                assertArrayEquals(bankBytes, bank.read(newCharacter, bankId))
+                gallery.remove(target, galleryId)
+                bank.remove(newCharacter, bankId)
+                assertArrayEquals(secondJpeg, gallery.read(chosen, galleryId))
+                assertArrayEquals(bankBytes, bank.read(contact, bankId))
                 val texts = phone.messages(target, newContact)
                 assertEquals(listOf("Selected private text.", "Selected reply."), texts.map { it.text })
                 assertNotEquals("reply", texts.last().id)
@@ -209,6 +294,12 @@ class WorldArchiveTransferCoordinatorTest {
                     com.example.phonelab.systems.PhoneScope(result.worldId, newCampaign.campaignId, newPersona), newContact)
                 com.example.phonelab.systems.PhoneStore(context).use {
                     assertArrayEquals(jpeg, it.readPhoto(newKey, 1, texts.last().id))
+                    val attachments = it.readPhotos(newKey, 1, texts.first().id)
+                    assertEquals(2, attachments.size)
+                    assertEquals(listOf(0, 1), attachments.map { row -> row.position })
+                    assertEquals(2, attachments.map { row -> row.id }.toSet().size)
+                    assertArrayEquals(jpeg, attachments[0].jpeg)
+                    assertArrayEquals(secondJpeg, attachments[1].jpeg)
                     assertArrayEquals(jpeg, it.readPhoto(sourceKey, 1, "reply"))
                     assertNull(it.readPhoto(newKey, 1, "reply"))
                 }

@@ -1,20 +1,48 @@
 name: Elsewhere Phone Lab Debug APK
 
 on:
-  push:
-    branches: [work/phone-lab-2026-11-27]
+  workflow_dispatch:
+    inputs:
+      package_apk:
+        description: 'Package an APK only after separate owner pre-build approval'
+        required: false
+        default: false
+        type: boolean
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: false
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02' }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   build-phone-lab:
+    needs: owner-apk-approval
+    if: ${{ always() && !cancelled() && (((github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'success') || (!(github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'skipped')) && github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02' && (true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check candidate-specific APK approval
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh ":phone-lab:packageDebug"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -26,10 +54,14 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Verify the SQLite scope and provenance schema
         run: python3 phone-lab/qa/verify_phone_sql.py
-      - run: bash ./gradlew :phone-core:testDebugUnitTest :phone-lab:testDebugUnitTest :phone-lab:assembleDebug --no-daemon --no-configuration-cache
+      - run: bash ./gradlew :phone-core:testDebugUnitTest :phone-lab:testDebugUnitTest --no-daemon --no-configuration-cache
       - name: Verify the real-room adapter in the isolated app variant
         run: bash ./gradlew :app:testPhoneIntegrationUnitTest --tests 'com.example.phone.*' --no-daemon --no-configuration-cache
+      - name: Build isolated Phone Lab APK
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
+        run: bash ./gradlew :phone-lab:assembleDebug --no-daemon --no-configuration-cache
       - name: Verify isolated debug package and no platform permissions
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         run: |
           set -euo pipefail
           apk=phone-lab/build/outputs/apk/debug/phone-lab-debug.apk
@@ -48,6 +80,7 @@ jobs:
           "$build_tools/apksigner" verify --print-certs "$apk"
           cp "$apk" Elsewhere-Phone-Lab-debug.apk
       - uses: actions/upload-artifact@v4
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         with:
           name: Elsewhere-Phone-Lab-Debug
           path: Elsewhere-Phone-Lab-debug.apk

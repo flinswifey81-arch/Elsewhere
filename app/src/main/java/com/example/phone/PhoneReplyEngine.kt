@@ -19,6 +19,10 @@ internal class PhoneReplyEngine(
         target: StoryPhoneActions.Target, contactId: String, text: String, photo: ByteArray? = null
     ): PhoneTextInspection = inspect(target, phone.previewText(target, contactId, text, photo))
 
+    suspend fun inspectDraft(
+        target: StoryPhoneActions.Target, contactId: String, text: String, photos: List<ByteArray>
+    ): PhoneTextInspection = inspect(target, phone.previewText(target, contactId, text, photos))
+
     suspend fun inspectRetry(target: StoryPhoneActions.Target, contactId: String, pendingId: String): PhoneTextInspection =
         inspectPending(phone.retryText(target, contactId, pendingId))
 
@@ -28,10 +32,14 @@ internal class PhoneReplyEngine(
 
     private suspend fun inspectPending(pending: StoryPhoneActions.PendingText): PhoneTextInspection =
         inspect(pending.target, PhoneTextInput(pending.request, pending.textContext,
-            pending.regeneration?.continuation == true, pending.outgoingPhoto,
-            doubleText = !pending.textContext.historical, initiating = pending.initiation != null))
+            pending.regeneration?.continuation == true,
+            doubleText = !pending.textContext.historical,
+            initiating = pending.initiation != null || pending.regeneration?.initiated == true,
+            outgoingAttachments = pending.outgoingAttachments, historicalAttachments = pending.historicalAttachments,
+            originalOutgoingId = pending.regeneration?.originalPersonaText?.id,
+            minimumTail = if (pending.regeneration?.precedingBubble != null) 2 else 1))
 
-    private suspend fun inspect(target: StoryPhoneActions.Target, input: PhoneTextInput): PhoneTextInspection {
+    internal suspend fun inspect(target: StoryPhoneActions.Target, input: PhoneTextInput): PhoneTextInspection {
         val settings = requireNotNull(chats.getEffectiveChatSettings(target.chatId)) {
             "Story engine settings are unavailable."
         }
@@ -39,12 +47,49 @@ internal class PhoneReplyEngine(
             "Choose a provider endpoint in Story settings before retrying."
         }
         val model = settings.selectedModelId ?: "openrouter/auto"
-        val canSeePhoto = input.outgoingPhoto != null && provider.supportsImageInput(model) == true
-        return PhoneTextContextAssembler.assemble(input, settings, provider.cachedContextLength(model), canSeePhoto)
+        val outgoingIndex = input.outgoingIndex
+        val attached = input.currentImages.isNotEmpty()
+        val expectedCount = if (input.initiating) 0 else input.request.history.getOrNull(outgoingIndex)?.attachmentCount ?: 0
+        check(expectedCount == input.currentImages.size) {
+            "One or more saved photos could not be read. No reply request was sent. Check the attachments before retrying."
+        }
+        val capability = if (attached || input.hasHistoricalImages) provider.supportsImageInput(model) else null
+        if (attached) when (capability) {
+            true -> Unit
+            false -> throw UnsupportedImageModelException(model)
+            null -> throw UnconfirmedImageCapabilityException(model)
+        }
+        return PhoneTextContextAssembler.assemble(input, settings, provider.cachedContextLength(model), capability == true)
     }
 
     suspend fun reply(pending: StoryPhoneActions.PendingText): String {
         val assembled = inspectPending(pending)
+        val (result, details) = generate(assembled, pending.contactName, doubleText = !pending.textContext.historical) {
+            pending.initiation?.let {
+                check(phone.proactiveSettings.stillEnabled(it.rule, pending.timestamp)) { "Check-ins were turned off or reassigned." }
+            }
+        }
+        val replyId = pending.regeneration?.previousReply?.id ?: UUID.randomUUID().toString()
+        phone.storeContactReply(pending, replyId, result.text, System.currentTimeMillis(),
+            details, photoSelection = result.selection, secondText = result.secondText)
+        return replyId
+    }
+
+    internal suspend fun generateGroup(pending: StoryPhoneActions.PendingGroupReply): String {
+        val assembled = inspect(pending.target, pending.input)
+        val (result, details) = generate(assembled, pending.snapshot.speaker.name, pending.input.doubleText) {
+            phone.validateGroupSend(pending)
+        }
+        val replyId = pending.snapshot.original?.message?.id ?: UUID.randomUUID().toString()
+        phone.storeGroupReply(pending, replyId, result, details)
+        return replyId
+    }
+
+    /** Identical budgeting, request count, failure policy, and usage recording for all private text. */
+    private suspend fun generate(
+        assembled: PhoneTextInspection, contactName: String?, doubleText: Boolean,
+        beforeRequest: suspend () -> Unit = {}
+    ): Pair<PhonePhotoContract.Reply, PhoneGenerationDetails> {
         check(assembled.allowed) {
             "This text and required context do not fit the selected Story model. No request was sent. Try a shorter text or a model with a larger context window."
         }
@@ -71,9 +116,7 @@ internal class PhoneReplyEngine(
             )
         }
         val started = SystemClock.elapsedRealtime()
-        pending.initiation?.let {
-            check(phone.proactiveSettings.stillEnabled(it.rule, pending.timestamp)) { "Check-ins were turned off or reassigned." }
-        }
+        beforeRequest()
         provider.streamResponse(messages, options).collect {
             when (it) {
                 is StreamEvent.Content -> if (!ended) {
@@ -88,8 +131,7 @@ internal class PhoneReplyEngine(
                 is StreamEvent.Metadata -> mergeMetadata(it.metadata)
             }
         }
-        val result = PhonePhotoContract.parse(out.toString(), assembled.offeredPhotos, pending.contactName,
-            doubleText = !pending.textContext.historical)
+        val result = PhonePhotoContract.parse(out.toString(), assembled.offeredPhotos, contactName, doubleText = doubleText)
         val metadata = latestMetadata
         val finishReason = metadata?.finishReason
         check(finishReason !in setOf("length", "max_tokens")) {
@@ -99,29 +141,30 @@ internal class PhoneReplyEngine(
         check(ended && (result.text.isNotBlank() || result.selection != null)) {
             "No complete text came back. Tap Retry reply, or choose another Story engine in Story settings."
         }
-        val replyId = pending.regeneration?.previousReply?.id ?: UUID.randomUUID().toString()
-        phone.storeContactReply(pending, replyId, result.text, System.currentTimeMillis(),
-            PhoneGenerationDetails(
-                requestedModel = options.modelId,
-                resolvedModel = metadata?.resolvedModelId,
-                provider = metadata?.provider,
-                promptTokens = metadata?.promptTokens,
-                completionTokens = metadata?.completionTokens,
-                totalTokens = metadata?.totalTokens,
-                reasoningTokens = metadata?.reasoningTokens,
-                cachedTokens = metadata?.cachedTokens,
-                reportedCost = metadata?.reportedCost,
-                finishReason = finishReason,
-                durationMs = metadata?.generationTimeMs ?: (SystemClock.elapsedRealtime() - started)
-            ), photoSelection = result.selection, secondText = result.secondText
+        return result to PhoneGenerationDetails(
+            requestedModel = options.modelId,
+            resolvedModel = metadata?.resolvedModelId,
+            provider = metadata?.provider,
+            promptTokens = metadata?.promptTokens,
+            completionTokens = metadata?.completionTokens,
+            totalTokens = metadata?.totalTokens,
+            reasoningTokens = metadata?.reasoningTokens,
+            cachedTokens = metadata?.cachedTokens,
+            reportedCost = metadata?.reportedCost,
+            finishReason = finishReason,
+            durationMs = metadata?.generationTimeMs ?: (SystemClock.elapsedRealtime() - started),
+            currentImageCount = assembled.currentImageCount,
+            historicalImageCount = assembled.historicalImageCount
         )
-        return replyId
     }
 }
 
 
 /** Provider response bodies can contain story or credential details; never display them here. */
 internal fun phoneReplyError(error: Throwable): String {
+    if (error is UnsupportedImageModelException || error is UnconfirmedImageCapabilityException) {
+        return error.message ?: "The image request could not be prepared. Retry the saved text."
+    }
     val message = error.message.orEmpty()
     return when {
         message == "API key not configured" || message.startsWith("HTTP 401:") ->

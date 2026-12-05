@@ -1,6 +1,6 @@
 # Elsewhere Phone Lab
 An intentionally offline interaction prototype, not a second copy of the full RP engine. Includes synthetic Hero Society and Afterglow examples. Roleplay, API keys, import and true persistent lore or memory are not wired. Demo state is in-memory for the running Activity.
-Build: ./gradlew :phone-lab:assembleDebug
+The local packaging entry point is `./gradlew :phone-lab:assembleDebug`. Use it only under the [candidate-specific APK approval policy](../docs/CI_APK_APPROVAL_POLICY.md).
 Package: com.aistudio.elsewhere.abwzy.phonelab; no shared UID, INTERNET permission, or backup access. Uses Gradle's ordinary debug signer. Unless built again with the same debug key, a future APK may require reinstalling the Lab only.
 
 ## Headless systems

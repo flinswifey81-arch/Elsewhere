@@ -12,6 +12,20 @@ The primary product goal is simple:
 
 > Make high-quality solo and group roleplay easy to run without depending on third-party RP platforms, while keeping characters, personas, chats, settings, and history under the user's control.
 
+## 0. Owner-approved governing contract — READ FIRST (2026-12-04)
+
+**Before planning, modifying, testing, or building Elsewhere, read [docs/OWNER_DEVELOPMENT_CONTRACT.md](docs/OWNER_DEVELOPMENT_CONTRACT.md).** This is the owner's binding product and change-control agreement, not a proposal or optional style preference. Also read [current state](docs/CURRENT_STATE.md), [roadmap](docs/ROADMAP.md) and [CI/APK approval policy](docs/CI_APK_APPROVAL_POLICY.md) before new work. It applies to every contributor and agent, including new conversations and handoffs. Do not rely on chat memory for these rules.
+
+- **Set and forget:** the player controls their Persona; the application manages the narrative, cast, continuity, and public/private story consequences. Manual tools are corrective and optional, not ordinary play requirements.
+- **One implementation owner:** the owner and Riven design/specify; Hazel manages, tracks and verifies; Codex alone implements application code and engineering fixes by default. Read section 7 of the owner contract before assignment or modification. Reviewers send correction requests to Codex rather than writing competing patches. Owner approval of material changes and exact APK candidates remains mandatory.
+- **One active Test integration line:** completed work must be integrated into the existing unified Test branch and temporary branches/PRs reconciled and cleaned up when handled. Do not accumulate separate long-lived feature, cleanup, or phase branches. See the branch lifecycle in the owner contract; preserve unique work and recovery checkpoints before deleting anything. Source integration is not APK build approval.
+- **No unauthorized compromises:** disclose the blocker, gameplay consequences, alternatives, and recommendation; obtain explicit owner approval BEFORE reducing, replacing, omitting, or materially changing an agreed requirement. Silence, a green test, a deadline, or technical difficulty is not approval.
+- **No APK before the owner's pre-build approval:** provide the complete candidate-specific rundown and receive explicit approval BEFORE invoking any APK-producing local or CI task, including testing, debug, or unsigned packaging. Compile and run non-packaging tests first; disclose package-dependent checks that remain pending. Never treat approval to implement, sign a prior APK, or run ordinary tests as build approval. Stop and obtain a revised approval if scope, source, cost, or material findings change.
+- **No false completion:** a passing engineering suite is necessary, not sufficient; verify the promised gameplay and disclose what is unfinished, failed, skipped, or unverified. The owner must never discover a known omission through an error message after delivery.
+- Preserve the user's saved data, established identity/signing, knowledge/branch boundaries, and API spending restrictions. No new paid calls, public repository change, production merge, installation, or distribution without the relevant explicit owner authorization.
+
+**Interpretation of older sections:** sections 9, 11, 16–18, 29–30 and other legacy plans describe historical or mode-specific behavior; they do not authorize mandatory speaker management, primary-character bias in autonomous ensemble RP, manual cross-episode continuity, or building APKs before approval. A deliberately selected single-character/per-speaker/co-op mode may retain its appropriate behavior; do not replace the Living Worlds default with that mode. Preserve all compatible technical, privacy, safety, and migration safeguards below. Where older language conflicts with this contract, this owner-approved contract controls product intent and approval gates. Do not edit or weaken the contract to make a build pass; only the owner may authorize a material revision.
+
 ## 1. Non-negotiable development rules
 
 Always follow these rules unless the user explicitly changes them.

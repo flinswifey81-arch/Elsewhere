@@ -2055,13 +2055,14 @@ class ChatDetailGenerationTest {
     }
 
     @Test
-    fun retryAndRegenerateReuseOriginImageWhileContinueDoesNotResendIt() = runBlocking {
+    fun retryRegenerateAndContinueReuseOriginImageAndLaterTurnsCanReferToIt() = runBlocking {
         val provider = RequestSequenceProvider(
             listOf(
                 listOf(StreamEvent.Error(IllegalStateException("mock failure"))),
                 listOf(StreamEvent.Content("Original image reply."), StreamEvent.Done(null)),
                 listOf(StreamEvent.Content("Regenerated image reply."), StreamEvent.Done(null)),
-                listOf(StreamEvent.Content(" Continued."), StreamEvent.Done(null))
+                listOf(StreamEvent.Content(" Continued."), StreamEvent.Done(null)),
+                listOf(StreamEvent.Content("I remember the photo."), StreamEvent.Done(null))
             )
         )
         val harness = createHarness(provider, ResponseLengthProfile.NORMAL)
@@ -2069,8 +2070,8 @@ class ChatDetailGenerationTest {
         val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
         source.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
-        harness.viewModel.addDraftImage(Uri.fromFile(source))
         withTimeout(30_000) {
+            checkNotNull(harness.viewModel.addDraftImage(Uri.fromFile(source))).join()
             harness.viewModel.uiState.first { it is ChatUiState.Success && it.draftAttachments.size == 1 }
         }
 
@@ -2120,15 +2121,29 @@ class ChatDetailGenerationTest {
 
         assertEquals(4, provider.requests.size)
         val firstHash = provider.requests.first().single { it.images.isNotEmpty() }.images.single().sha256
-        provider.requests.take(3).forEach { request ->
+        provider.requests.forEach { request ->
             val imageMessage = request.single { it.sourceMessageId != null && it.role == Role.USER }
             assertEquals(1, imageMessage.images.size)
             assertEquals(firstHash, imageMessage.images.single().sha256)
         }
-        assertTrue(provider.requests.last().all { it.images.isEmpty() })
+        assertEquals(firstHash, provider.requests.last().flatMap { it.images }.single().sha256)
         val personaMessage = harness.messageRepository.getMessagesForChatOnce(harness.chatId)
             .single { it.speakerType == SpeakerType.PERSONA }
         assertEquals(1, harness.attachmentRepository.getForMessage(personaMessage.messageId).size)
+        withTimeout(30_000) {
+            harness.viewModel.uiState.first { it is ChatUiState.Success && !it.isGenerating }
+        }
+        harness.viewModel.onDraftChanged("And what was in my photo?")
+        harness.viewModel.sendMessage()
+        withTimeout(30_000) {
+            harness.messageRepository.getMessagesForChat(harness.chatId).first { messages ->
+                messages.any { it.content == "I remember the photo." }
+            }
+        }
+        assertEquals(5, provider.requests.size)
+        val followUp = provider.requests.last()
+        assertEquals(firstHash, followUp.single { it.sourceMessageId == personaMessage.messageId }.images.single().sha256)
+        assertTrue(followUp.last { it.role == Role.USER }.images.isEmpty())
         source.delete()
         Unit
     }
@@ -2226,8 +2241,8 @@ class ChatDetailGenerationTest {
         val bitmap = Bitmap.createBitmap(3, 3, Bitmap.Config.ARGB_8888)
         source.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
-        harness.viewModel.addDraftImage(Uri.fromFile(source))
         withTimeout(15_000) {
+            checkNotNull(harness.viewModel.addDraftImage(Uri.fromFile(source))).join()
             harness.viewModel.uiState.first { it is ChatUiState.Success && it.draftAttachments.size == 1 }
         }
 
@@ -2261,8 +2276,8 @@ class ChatDetailGenerationTest {
         val bitmap = Bitmap.createBitmap(3, 3, Bitmap.Config.ARGB_8888)
         source.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
-        harness.viewModel.addDraftImage(Uri.fromFile(source))
         withTimeout(15_000) {
+            checkNotNull(harness.viewModel.addDraftImage(Uri.fromFile(source))).join()
             harness.viewModel.uiState.first { it is ChatUiState.Success && it.draftAttachments.size == 1 }
         }
 
@@ -2271,7 +2286,7 @@ class ChatDetailGenerationTest {
 
         withTimeout(15_000) {
             harness.viewModel.uiState.first {
-                it is ChatUiState.Success && it.generationError?.contains("has not been confirmed") == true
+                it is ChatUiState.Success && it.generationError?.contains("Could not confirm image input") == true
             }
         }
         assertEquals(0, provider.requestCount)

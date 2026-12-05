@@ -85,6 +85,7 @@ import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -180,6 +181,29 @@ fun ChatDetailScreen(
     val draft by viewModel.draft.collectAsState()
     val clipboardManager = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
+    val openPhoneForBanner by rememberUpdatedState(onNavigateToPhone)
+    LaunchedEffect(chatId, appContainer.storyPhone, snackbarHostState) {
+        val phone = appContainer.storyPhone ?: return@LaunchedEffect
+        val options = com.example.phone.PhoneNotificationState(context)
+        com.example.phone.ProactivePhoneSettings.arrivals.collect { (target, sender) ->
+            if (target.chatId != chatId || openPhoneForBanner == null) return@collect
+            // Do not reveal which Persona received a private text in a mixed-Persona Story.
+            val activePersonas = appContainer.chatRepository.getPersonaParticipantsForChat(chatId).first()
+                .filter { it.isActive }.map { it.personaId }
+            if (activePersonas.singleOrNull() != target.personaId) return@collect
+            val display = options.options(target)
+            if (!display.storyBanners || display.privacy == com.example.phone.PhoneNotificationPrivacy.HIDDEN) return@collect
+            val saved = com.example.phone.attemptPhone { phone.privateNotifications(target) }.getOrNull()
+                ?.firstOrNull { it.link.destination == sender } ?: return@collect
+            if (options.rows(target, listOf(saved)).none { it.unread }) return@collect
+            val body = when (display.privacy) {
+                com.example.phone.PhoneNotificationPrivacy.PREVIEW -> "Phone · ${saved.title}: ${saved.preview.take(90)}"
+                else -> "Phone · New message from ${saved.title}"
+            }
+            if (snackbarHostState.showSnackbar(body, actionLabel = "Open Phone") == SnackbarResult.ActionPerformed)
+                openPhoneForBanner?.invoke()
+        }
+    }
     val coroutineScope = rememberCoroutineScope()
     var showDeleteChatConfirm by remember { mutableStateOf(false) }
     var showChatToolsMenu by remember { mutableStateOf(false) }
@@ -1873,7 +1897,8 @@ fun MessageMenu(
     mutationsEnabled: Boolean = true,
     onSaveMemory: (() -> Unit)? = null,
     saveMemoryLabel: String = "Save as Story Memory",
-    onInspectContext: (() -> Unit)? = null
+    onInspectContext: (() -> Unit)? = null,
+    onShareWithGroupMember: (() -> Unit)? = null
 ) {
     DropdownMenu(
         expanded = expanded,
@@ -1920,6 +1945,13 @@ fun MessageMenu(
             DropdownMenuItem(
                 text = { Text("Generation Details") },
                 onClick = { onDismiss(); onShowMetadata() }
+            )
+        }
+        if (onShareWithGroupMember != null) {
+            DropdownMenuItem(
+                text = { Text("Share with group member…") },
+                onClick = { onDismiss(); onShareWithGroupMember() },
+                enabled = mutationsEnabled
             )
         }
         DropdownMenuItem(

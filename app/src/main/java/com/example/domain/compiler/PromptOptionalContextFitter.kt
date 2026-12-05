@@ -25,7 +25,8 @@ data class PromptOptionalContextFit(
     val summaryOmitted: Boolean,
     val decision: PromptPreflightDecision,
     val scenarioExcerptsUsed: Boolean = false,
-    val playthroughEntriesOmitted: Int = 0
+    val playthroughEntriesOmitted: Int = 0,
+    val imagesOmitted: Int = 0
 ) {
     /** Only flags and counts; never disclose the prompt or excluded memory text. */
     fun countsOnlyNotice(): String? {
@@ -34,6 +35,7 @@ data class PromptOptionalContextFit(
             if (legacyMemoriesOmitted) add("legacy generated memory")
             if (storyMemoriesOmitted) add("optional approved story memories")
             if (summaryOmitted) add("generated conversation summary")
+            if (imagesOmitted > 0) add("$imagesOmitted historical Story image(s)")
             if (playthroughEntriesOmitted > 0) {
                 val entries = if (playthroughEntriesOmitted == 1) "entry" else "entries"
                 add("$playthroughEntriesOmitted shared playthrough continuity $entries")

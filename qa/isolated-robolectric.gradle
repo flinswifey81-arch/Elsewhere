@@ -1,0 +1,10 @@
+// Run each Phone Integration test class in its own JVM. The Scenario Inspector
+// has intermittently timed out when sharing a worker with other classes.
+gradle.projectsEvaluated {
+    rootProject.project(':app').tasks.withType(Test).configureEach { task ->
+        if (task.name == 'testPhoneIntegrationUnitTest') {
+            task.forkEvery = 1
+            task.maxParallelForks = 2
+        }
+    }
+}

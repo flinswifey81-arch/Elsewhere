@@ -9,7 +9,8 @@
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
 .DS_Store
-/build
+# Gradle output in every module.
+build/
 /captures
 .externalNativeBuild
 .cxx
@@ -28,3 +29,6 @@ debug.keystore
 *.base64
 /keystore.properties
 /signing.properties
+
+# Android Studio release export output.
+/app/release/
