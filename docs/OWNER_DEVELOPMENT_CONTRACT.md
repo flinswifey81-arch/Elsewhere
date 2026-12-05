@@ -1,0 +1,69 @@
+# Elsewhere — Owner development contract
+**Adopted:** December 4, 2026. **Status:** binding owner requirements for subsequent Elsewhere work; not a claim of implementation. **Baseline:** signed Test 1039 development checkpoint `3a64efedf2461be5d968711e2b73e38d9c0f36b5`.
+
+## 1. Product mandate
+
+Elsewhere is primarily a personal, native Android, local-first, noncommercial storytelling application, with possible private APK sharing with friends. Commercial distribution is not the current goal. Eventual public source availability is a possibility, not authorization to publish the repository or user data.
+
+The owner's standard is **configure once, play, intervene only when something goes wrong**. The player controls their Persona; Elsewhere portrays the world and its inhabitants. Preserve Persona agency. The player must not become the casting director, memory administrator, continuity editor, or social-feed operator in order to play normally.
+
+Required gameplay:
+- Autonomous, coherent ensemble narrative: scene-driven participation, distinct characterization, independent motives, silence, interruptions, disagreement, NPC-to-NPC interaction, and meaningful consequences. No forced speaking rotation, universal emotional validation, obligatory primary-Character bookends, or compulsory Spotlight/pinning. Optional manual controls remain available by choice.
+- Persistent living state: durable NPC identity, scene presence, relationships, beliefs, knowledge, motives, unresolved plot threads and consequential developments. Automatic source-linked memory capture and relevant retrieval; editing is corrective, not a prerequisite to recall. Hidden narrative developments must not override the Persona.
+- Automatic episode continuity within the same Campaign. A recap is for reading/editing, not required input for remembering previous episodes. Independent Campaigns stay isolated; shared World canon remains user-approved.
+- Bidirectional World Pulse, inspired by Status AI: when public narrative events occur, refreshing Pulse can naturally generate appropriate public reactions without manually writing/selecting the event or approving every routine post. Public social activity and private texting have subsequent narrative consequences. Preserve distinctions between events, rumors, observation, actual individual knowledge and private communications. No indiscriminate disclosure of private content.
+- Native mobile independence: no need for the owner's laptop or a SillyTavern server to run. Preserve existing usable modes and data. The infrastructure must support the desired experience, not substitute configuration work for it.
+
+Megumin Suite V11.5 is a formal engineering reference; Status AI is a gameplay reference. Study, benchmark, and reuse existing Elsewhere components where appropriate. Do not claim copied features are implemented or automatically superior. Any adaptation of Megumin material must comply with its CC BY-NC 4.0 license, record upstream commit/path, author credit, license link and modifications; distinguish original and adapted material. Do not imply endorsement. Do not publish Elsewhere without explicit owner authorization and a credential, signing-key, personal-data and third-party-license review.
+
+## 2. Change control — no silent compromises
+
+The owner approves product intent and material changes. Routine implementation decisions that preserve the agreed behavior may be delegated; the owner need not micromanage technical work.
+
+When a technical blocker would require reducing, deferring, substituting, or materially altering an agreed requirement, or changing material costs, architecture/data safety, distribution, or behavior:
+1. Stop that affected work before committing to the compromise.
+2. Explain the blocker, what was tried and the evidence; distinguish known facts from hypotheses.
+3. Explain exactly what would change for the player, including lost behavior, new manual steps, data/compatibility and cost impacts.
+4. Give alternatives (including solving it another way or explicitly deferring it) and a recommendation with reasons.
+5. Obtain the owner's explicit approval of the proposed deviation, record it in the relevant plan/decision log, and update acceptance criteria only as authorized. Continue unaffected work if appropriate.
+
+Silence is not approval. Difficulty, budget pressure, passing tests, a partial implementation, or permission to develop is not permission to reduce scope. A newly requested idea discovered during play is normal iteration; it is not permission to omit an already agreed requirement. Do not silently change a default into an optional/manual workflow.
+
+## 3. Mandatory PRE-BUILD approval gate
+
+**Before ANY APK-producing build is started, the owner receives and explicitly approves a candidate-specific rundown.** This applies to local and CI paths, signed and unsigned, test/sandbox/debug and release, including workflows which implicitly assemble disposable QA APKs. No exception is implied by the artifact being temporary. Test/compile-only work may proceed within the approved scope without this gate if it does not package an APK. If APK-dependent validation is needed, identify it in the rundown and request approval for that named build/test scope before running it.
+
+The rundown must include all of the following:
+- Proposed branch, exact source commit, previous signed baseline and intended package/version/signing identity; distinguish proposed values from verified artifact values.
+- Agreed scope, new functionality and what it does in ordinary gameplay, and changes to existing functionality/defaults.
+- A requirement-by-requirement status: implemented, incomplete, deferred, blocked or out of scope; explicitly identify every agreed requirement not delivered in this candidate and why.
+- All proposed or previously approved compromises, their user-visible consequences and the owner decisions authorizing them. Do not hide them in technical logs.
+- Known bugs, limitations, and unverified behavior. Identify feature gaps before the player discovers them in an error message.
+- Exact-head test results (commands/suites, passed/failed/skipped counts and reasons where available); distinguish offline/fixture tests, actual model quality, and on-device verification. Identify APK-dependent tests still pending and any known failures. Never fabricate test evidence.
+- Data compatibility, migrations, rollback/backup and identity verification plan; paid API/cost implications and approvals.
+- Explicit question for owner approval to build the identified candidate and any named package-producing QA tasks.
+
+Approval must come from the owner after the rundown, identify the candidate and allowed packaging scope, and be recorded with its date/source and exact commit. An agent may document actual owner approval but may not invent it or approve its own work. Approval of a prior build, plan, implementation, CI run, signature, or APK handoff does not authorize a new build. If the source changes or material findings/scope/cost/data-safety conditions change after approval, present an updated rundown and obtain renewed approval before further packaging or delivery. Stop on failed gates; do not deliver a known incomplete build as complete.
+
+No build is authorized by this document. It is a policy, not an approval receipt. Existing CI packaging paths must be inventoried and made to fail closed on missing candidate approval before the next APK build; do not dispatch an APK-producing workflow merely to test this policy. CI-only disposable APK verification is not an automatic exception. Until technical enforcement exists, every operator must observe the gate manually.
+
+## 4. Evidence and release acceptance
+
+A successful compile or green CI suite is not gameplay acceptance. Every handoff must distinguish implementation, automated verification, actual model testing, on-device/manual verification, and unverified work. Never weaken a test, invent a result, or revise a requirement merely to pass. Disclose blockers and decisions made without explicit owner guidance. No false completion or surprise APKs.
+
+Minimum behavioral acceptance cases for the Living Worlds work, applicable when their corresponding phase is in scope:
+- Natural ensemble scene: multiple NPCs with distinct goals, no compulsory speaker selection, no forced equal dialogue, no generic validation chorus. A quiet character remains physically present without repeated name mentions.
+- Long-form continuity: consequential events, promises and relationships retained automatically; relevant historical context without manual memory capture. Three linked episodes lead into a fourth without a required user-written recap.
+- Award-show scenario: an in-fiction public appearance leads to social reactions on Pulse refresh; participation influences later RP; a private text is known to its participants, not everyone.
+- Hidden plot: foreshadowing and earned revelations without taking over the Persona.
+- Branch and chronology integrity: regenerate/continue/variant selection/edit/delete/Wack and independent Campaigns do not leak stale, future, rejected or private state; preserve data and attachments through upgrade/rollback.
+- Cost and mobile independence: predictable model/context use, no unauthorized extra calls, no dependence on a laptop-hosted server.
+- End-to-end no-babysitting acceptance: ordinary play across multiple episodes and interfaces needs no administrative intervention. Manual overrides are optional.
+
+Do not incur paid OpenRouter test calls without explicit informed owner approval of model, scope and cost ceiling. Future automated semantic extraction/worker calls require owner-approved opt-in and spending limits; no hidden expensive fallback. Keep private material appropriately scoped and preserve the existing Wack, provenance, signing/package and database migration contracts. Do not install, sign, merge to production or publish without the separate required approvals.
+
+## 5. Session and handoff discipline
+
+At the start of every development session, read the root AGENTS.md and this contract at the actual working branch; inspect the latest implementation plan, outstanding decisions and exact-head evidence before changing anything. Record accepted scope, approved deviations, completed and remaining requirements, tests and next step in repository documentation. Before changing a roadmap or gate, reconcile it with this contract; if it conflicts, stop and obtain the owner's decision. Do not rely on assistant chat history or a prior agent's optimistic completion report.
+
+This contract governs all future Elsewhere development on branches carrying it. Older documentation remains useful for historical and technical context but cannot override the owner's current intent. Preserve this contract when carrying work into a new branch or merge. An agent cannot amend it on its own. 
