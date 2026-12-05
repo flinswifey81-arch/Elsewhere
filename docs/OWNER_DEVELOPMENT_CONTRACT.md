@@ -66,4 +66,15 @@ Do not incur paid OpenRouter test calls without explicit informed owner approval
 
 At the start of every development session, read the root AGENTS.md and this contract at the actual working branch; inspect the latest implementation plan, outstanding decisions and exact-head evidence before changing anything. Record accepted scope, approved deviations, completed and remaining requirements, tests and next step in repository documentation. Before changing a roadmap or gate, reconcile it with this contract; if it conflicts, stop and obtain the owner's decision. Do not rely on assistant chat history or a prior agent's optimistic completion report.
 
-This contract governs all future Elsewhere development on branches carrying it. Older documentation remains useful for historical and technical context but cannot override the owner's current intent. Preserve this contract when carrying work into a new branch or merge. An agent cannot amend it on its own. 
+This contract governs all future Elsewhere development on branches carrying it. Older documentation remains useful for historical and technical context but cannot override the owner's current intent. Preserve this contract when carrying work into a new branch or merge. An agent cannot amend it on its own.
+
+## 6. Repository lifecycle — existing owner instruction reaffirmed December 4, 2026
+
+The owner previously required completed work to be merged into Test and cleaned up once handled. This is a standing requirement, not a new optional cleanup task.
+
+- Use the existing unified Test integration branch (`work/unified-test-stabilization-2026-12-02` at adoption) as the single active integration line. Do not create another permanent development line for each milestone, audit, cleanup, feature, or agent.
+- A short-lived topic branch is permitted only when technically needed to isolate work. Record its purpose, integration target and disposal condition before creating it. Do not create one merely because a new conversation or phase has started.
+- When work is handled, reconcile and integrate its verified changes into Test; confirm the expected commits and functionality are contained there, resolve superseded draft PRs, and remove the temporary branch pointer after verifying no unique work will be lost. Preserve named recovery baselines and audit history; obtain the owner's decision before discarding unreconciled divergent work. If permission or tooling prevents cleanup, report the exact blocker and outstanding branch/PR rather than claiming cleanup complete.
+- Do not leave branch cleanup as an optional future maintenance project. It is part of completing the work. Every handoff identifies any outstanding temporary branch and why it still exists.
+- Preserve main and signed-release checkpoints. Integrating source into Test does NOT authorize an APK, signing, installation, or production merge. Automatic package-on-push paths must be separated/gated before normal development integration resumes. Do not bypass the pre-build gate to get a green check.
+- The temporary Living Worlds branch created on December 4 is to be reconciled into Test and retired, not retained as a competing active line. Preserve the owner contract and its history during reconciliation.
