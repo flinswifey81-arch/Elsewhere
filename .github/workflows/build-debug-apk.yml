@@ -2,6 +2,20 @@ name: Pre-freeze Regression Tests (manual Test APK optional)
 
 on:
   workflow_dispatch:
+    inputs:
+      package_apk:
+        description: 'Package an APK only after separate owner pre-build approval'
+        required: false
+        default: false
+        type: boolean
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: false
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: false
+        type: string
   pull_request:
     # No full work on drafts, but run automatically on review readiness.
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
@@ -33,6 +47,12 @@ jobs:
     steps:
       - name: Check out selected branch
         uses: actions/checkout@v4
+      - name: Check candidate-specific APK approval
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -92,11 +112,11 @@ jobs:
           PY
 
       - name: Build temporary sandbox APK only when manually requested
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         run: bash ./gradlew :app:assembleSandbox --no-daemon
 
       - name: Verify native libraries are compressed for device installation
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         run: |
           python3 - <<'PY'
           from zipfile import ZipFile, ZIP_DEFLATED
@@ -113,7 +133,7 @@ jobs:
           PY
 
       - name: Upload temporary test APK only when manually requested
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         uses: actions/upload-artifact@v4
         with:
           name: Elsewhere-Temporary-Test-APK

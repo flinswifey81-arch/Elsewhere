@@ -1,5 +1,7 @@
 # Elsewhere CI execution policy — fast draft feedback, full acceptance before release
 
+> Historical policy. The owner contract and [current CI/APK approval policy](CI_APK_APPROVAL_POLICY.md) supersede every automatic or manual packaging permission described below. APK-producing QA is included in the approval gate. The historical test coverage and other compatible safeguards remain in force.
+
 This corrects the repeated multi-suite launch problem on PR #49. Previously, every small draft change triggered up to eight independent Android workflows, some with 60–90-minute timeouts. `cancel-in-progress` did not prevent the next expensive run from starting. The assistant cannot monitor GitHub Actions when a chat is idle unless an actual scheduled automation is separately configured.
 
 ## Draft development

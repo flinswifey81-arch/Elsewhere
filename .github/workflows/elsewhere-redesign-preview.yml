@@ -3,6 +3,29 @@ name: Elsewhere Native Redesign Preview
 on:
   push:
     branches: [work/unified-test-stabilization-2026-12-02]
+  workflow_dispatch:
+    inputs:
+      package_apk:
+        description: 'Package an APK only after separate owner pre-build approval'
+        required: false
+        default: false
+        type: boolean
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: false
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: false
+        type: string
+      previous_signed_ref:
+        description: 'Exact commit of the last signed Test handoff in the version ledger'
+        required: false
+        type: string
+      approved_version_code:
+        description: 'Owner-approved new Test version code'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -16,14 +39,32 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Check candidate-specific APK approval
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh
       - name: Check the Elsewhere Test version reservation
         id: test-version
         env:
-          PREVIOUS_REF: ${{ github.event.before }}
+          PREVIOUS_REF: ${{ github.event.before || inputs.previous_signed_ref }}
+          APPROVED_VERSION_CODE: ${{ inputs.approved_version_code }}
+          PACKAGE_APK: ${{ inputs.package_apk }}
         run: |
+          set -euo pipefail
           bash qa/test-elsewhere-test-version.sh
-          version_code="$(bash qa/check-elsewhere-test-version.sh "$PREVIOUS_REF")"
-          printf 'code=%s\n' "$version_code" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            bash qa/check-elsewhere-test-version.sh "$PREVIOUS_REF" >/dev/null
+          elif [[ "$PACKAGE_APK" == "true" ]]; then
+            test "$GITHUB_REF" = refs/heads/work/unified-test-stabilization-2026-12-02
+            [[ "$PREVIOUS_REF" =~ ^[0-9a-f]{40}$ ]]
+            version_code="$(bash qa/check-elsewhere-test-version.sh "$PREVIOUS_REF")"
+            [[ "$version_code" =~ ^[1-9][0-9]{0,9}$ ]]
+            test "$version_code" = "$APPROVED_VERSION_CODE"
+            (( version_code > 1039 ))
+            printf 'code=%s\n' "$version_code" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -50,7 +91,7 @@ jobs:
       # The long-lived test signer lives outside CI. Do not look up a production
       # signer, and never ship an APK signed by the ephemeral runner debug key.
       - name: Prepare an unsigned input for the isolated Elsewhere Test signer
-        if: steps.test-version.outputs.code != ''
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && steps.test-version.outputs.code != '' }}
         env:
           TEST_VERSION_CODE: ${{ steps.test-version.outputs.code }}
           ELSEWHERE_LAB_UNSIGNED: "1"
@@ -81,7 +122,7 @@ jobs:
           sha256sum -c SHA256SUMS
           cat APK-IDENTITY.txt SHA256SUMS
       - name: Upload the unsigned Test signing input
-        if: steps.test-version.outputs.code != ''
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && steps.test-version.outputs.code != '' }}
         id: signing-input
         uses: actions/upload-artifact@v4
         with:
@@ -95,7 +136,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Record the Test signing handoff
-        if: steps.test-version.outputs.code != ''
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && steps.test-version.outputs.code != '' }}
         env:
           ARTIFACT_URL: ${{ steps.signing-input.outputs.artifact-url }}
           ARCHIVE_SHA256: ${{ steps.signing-input.outputs.artifact-digest }}

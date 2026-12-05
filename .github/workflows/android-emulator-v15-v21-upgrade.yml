@@ -1,29 +1,16 @@
 name: Disposable Android Emulator v15 to v21 Package Upgrade
 
 on:
-  pull_request:
-    # No full work on drafts, but run automatically on review readiness.
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
-    branches:
-      - main
-    paths:
-      - 'qa/device-upgrade/**'
-      - '.github/workflows/android-emulator-v15-v21-upgrade.yml'
-      - 'qa/v15-v21/FullV15RoomFixtureExportTest.kt'
-      - 'app/src/main/**'
-      - 'app/src/androidTest/**'
-      - 'app/build.gradle.kts'
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle/**'
-  # Run the same isolated gate on an explicitly queued draft checkpoint.
-  # Routine draft changes still do not start hardware/fixture rehearsals.
-  push:
-    branches:
-      - work/memory-v2-stabilization-2026-11-18
-    paths:
-      - 'qa/offline-release-checkpoint.md'
   workflow_dispatch:
+    inputs:
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: true
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -50,6 +37,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check candidate-specific APK approval
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh
 
       - name: Check out pinned original v1.5.2 (separate temporary folder)
         uses: actions/checkout@v4

@@ -5,6 +5,20 @@ on:
     branches:
       - work/memory-v2-stabilization-2026-11-18
   workflow_dispatch:
+    inputs:
+      package_apk:
+        description: 'Package an APK only after separate owner pre-build approval'
+        required: false
+        default: false
+        type: boolean
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: false
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -21,6 +35,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Check candidate-specific APK approval
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -75,4 +95,5 @@ jobs:
           print(summary)
           PYTHON
       - name: Build debug APK
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         run: bash ./gradlew :app:assembleDebug --no-daemon --no-configuration-cache

@@ -2,6 +2,15 @@ name: Build Android Testing APK
 
 on:
   workflow_dispatch:
+    inputs:
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: true
+        type: string
+      approval_reference:
+        description: 'Reference to recorded owner approval for this commit and workflow (not a secret)'
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,8 +25,12 @@ jobs:
       - name: Check out selected branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
           persist-credentials: false
+      - name: Check candidate-specific APK approval
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+        run: bash qa/require-apk-approval.sh
 
       - name: Set up Java
         uses: actions/setup-java@v4
