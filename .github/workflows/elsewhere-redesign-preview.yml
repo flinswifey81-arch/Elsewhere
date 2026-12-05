@@ -53,6 +53,7 @@ jobs:
           PACKAGE_APK: ${{ inputs.package_apk }}
         run: |
           set -euo pipefail
+          bash qa/test-apk-approval.sh
           bash qa/test-elsewhere-test-version.sh
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
             bash qa/check-elsewhere-test-version.sh "$PREVIOUS_REF" >/dev/null

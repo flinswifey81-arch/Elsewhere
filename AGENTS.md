@@ -14,7 +14,7 @@ The primary product goal is simple:
 
 ## 0. Owner-approved governing contract — READ FIRST (2026-12-04)
 
-**Before planning, modifying, testing, or building Elsewhere, read [docs/OWNER_DEVELOPMENT_CONTRACT.md](docs/OWNER_DEVELOPMENT_CONTRACT.md).** This is the owner's binding product and change-control agreement, not a proposal or optional style preference. It applies to every contributor and agent, including new conversations and handoffs. Do not rely on chat memory for these rules.
+**Before planning, modifying, testing, or building Elsewhere, read [docs/OWNER_DEVELOPMENT_CONTRACT.md](docs/OWNER_DEVELOPMENT_CONTRACT.md).** This is the owner's binding product and change-control agreement, not a proposal or optional style preference. Also read [current state](docs/CURRENT_STATE.md), [roadmap](docs/ROADMAP.md) and [CI/APK approval policy](docs/CI_APK_APPROVAL_POLICY.md) before new work. It applies to every contributor and agent, including new conversations and handoffs. Do not rely on chat memory for these rules.
 
 - **Set and forget:** the player controls their Persona; the application manages the narrative, cast, continuity, and public/private story consequences. Manual tools are corrective and optional, not ordinary play requirements.
 - **One active Test integration line:** completed work must be integrated into the existing unified Test branch and temporary branches/PRs reconciled and cleaned up when handled. Do not accumulate separate long-lived feature, cleanup, or phase branches. See the branch lifecycle in the owner contract; preserve unique work and recovery checkpoints before deleting anything. Source integration is not APK build approval.
