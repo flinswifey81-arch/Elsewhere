@@ -1,8 +1,6 @@
 name: Elsewhere Phone Lab Debug APK
 
 on:
-  push:
-    branches: [work/phone-lab-2026-11-27]
   workflow_dispatch:
     inputs:
       package_apk:
@@ -23,7 +21,16 @@ permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02' }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   build-phone-lab:
+    needs: owner-apk-approval
+    if: ${{ always() && !cancelled() && (((github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'success') || (!(github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'skipped')) && github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02' && (true) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

@@ -1,0 +1,40 @@
+name: Require owner APK approval
+
+on:
+  workflow_call:
+    inputs:
+      approved_source_sha:
+        required: true
+        type: string
+      approval_reference:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  protected-approval:
+    name: Owner review — exact APK candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: elsewhere-apk-approval
+    steps:
+      - name: Fail closed unless protected owner approval is configured
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+          OWNER_APPROVAL_REFERENCE: ${{ inputs.approval_reference }}
+          APPROVAL_READY: ${{ secrets.ELSEWHERE_APK_APPROVAL_READY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { printf 'Owner APK approval: %s\n' "$1" >&2; exit 1; }
+          [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch ]] || fail 'manual dispatch required'
+          [[ "${GITHUB_RUN_ATTEMPT:-}" == 1 ]] || fail 'rerun requires a fresh approved dispatch'
+          [[ "${GITHUB_REF:-}" == refs/heads/main || "${GITHUB_REF:-}" == refs/heads/work/unified-test-stabilization-2026-12-02 ]] || fail 'only main or unified Test may package'
+          [[ "${APPROVAL_READY:-}" == enabled ]] || fail 'owner approval environment is not configured'
+          [[ "${APPROVED_SOURCE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid approved source SHA'
+          [[ "${GITHUB_SHA:-}" == "$APPROVED_SOURCE_SHA" ]] || fail 'source SHA does not match approved candidate'
+          reference="${OWNER_APPROVAL_REFERENCE:-}"
+          [[ -n "${reference//[[:space:]]/}" ]] || fail 'missing owner approval reference'
+          printf 'Protected approval completed for %s.\n' "$APPROVED_SOURCE_SHA"

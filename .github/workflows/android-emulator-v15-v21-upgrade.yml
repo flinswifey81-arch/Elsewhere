@@ -22,7 +22,16 @@ concurrency:
 # Keep the established workflow/job check identity so existing required checks
 # remain enforced while the target Room version advances from v21 to v22.
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   emulator-v15-to-v21:
+    needs: owner-apk-approval
+    if: ${{ needs.owner-apk-approval.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') && (true) }}
     # Actual emulator APKs require a separately approved manual dispatch.
     name: Fresh emulator / actual install -r / Room v15 to v21 retention
     runs-on: ubuntu-latest

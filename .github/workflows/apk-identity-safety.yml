@@ -22,7 +22,16 @@ permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   apk-identity:
+    needs: owner-apk-approval
+    if: ${{ needs.owner-apk-approval.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') && (true) }}
     # Actual identity-verification APKs require a separately approved manual dispatch.
     name: Verify real QA APK and reject wrong-signer production lookalike
     runs-on: ubuntu-latest
