@@ -2,6 +2,20 @@ name: Pre-freeze Regression Tests (manual Test APK optional)
 
 on:
   workflow_dispatch:
+    inputs:
+      package_apk:
+        description: 'Package only after owner approval of the exact candidate rundown'
+        required: false
+        default: false
+        type: boolean
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: false
+        type: string
+      approval_reference:
+        description: 'Non-sensitive reference to recorded owner approval'
+        required: false
+        type: string
   pull_request:
     # No full work on drafts, but run automatically on review readiness.
     types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
@@ -22,10 +36,18 @@ permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   build-debug-apk:
+    needs: owner-apk-approval
+    if: ${{ always() && !cancelled() && (((github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'success') || (!(github.event_name == 'workflow_dispatch' && inputs.package_apk) && needs.owner-apk-approval.result == 'skipped')) && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     # Draft work runs the fast smoke gate only. Full acceptance still runs
     # on explicit workflow_dispatch or whenever the PR is ready for review.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: Run pre-freeze compatibility regression tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -33,6 +55,11 @@ jobs:
     steps:
       - name: Check out selected branch
         uses: actions/checkout@v4
+      - name: Verify approved source checkout
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$APPROVED_SOURCE_SHA"
 
       - name: Set up Java
         uses: actions/setup-java@v4
@@ -92,11 +119,11 @@ jobs:
           PY
 
       - name: Build temporary sandbox APK only when manually requested
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         run: bash ./gradlew :app:assembleSandbox --no-daemon
 
       - name: Verify native libraries are compressed for device installation
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         run: |
           python3 - <<'PY'
           from zipfile import ZipFile, ZIP_DEFLATED
@@ -113,7 +140,7 @@ jobs:
           PY
 
       - name: Upload temporary test APK only when manually requested
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.package_apk }}
         uses: actions/upload-artifact@v4
         with:
           name: Elsewhere-Temporary-Test-APK

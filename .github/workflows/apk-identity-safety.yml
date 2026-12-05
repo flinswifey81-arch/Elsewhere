@@ -1,25 +1,16 @@
 name: APK Identity and Signing Safety (no install or release key)
 
 on:
-  pull_request:
-    # No full work on drafts, but run automatically on review readiness.
-    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
-    branches:
-      - main
-    paths:
-      # APK output can change from app source, resources, version catalogs,
-      # build logic, or manifests—not just the one Gradle module file.
-      - 'app/src/main/**'
-      - 'app/build.gradle.kts'
-      - 'build.gradle.kts'
-      - 'settings.gradle.kts'
-      - 'gradle.properties'
-      - 'gradle/**'
-      - 'buildSrc/**'
-      - 'qa/apk-identity/**'
-      - 'docs/APK_SIGNING_PACKAGE_IDENTITY_RELEASE_GATE_2026-11-20.md'
-      - '.github/workflows/apk-identity-safety.yml'
   workflow_dispatch:
+    inputs:
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: true
+        type: string
+      approval_reference:
+        description: 'Non-sensitive reference to recorded owner approval'
+        required: true
+        type: string
 
 # Only the newest APK safety result for this draft PR can count; do not
 # exhaust runner capacity proving obsolete heads.
@@ -31,10 +22,18 @@ permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   apk-identity:
+    needs: owner-apk-approval
+    if: ${{ needs.owner-apk-approval.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     # Draft work runs the fast smoke gate only. Full acceptance still runs
     # on explicit workflow_dispatch or whenever the PR is ready for review.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     name: Verify real QA APK and reject wrong-signer production lookalike
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -46,6 +45,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Verify approved source checkout
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$APPROVED_SOURCE_SHA"
 
       - name: Check out original frozen v15 signing/package baseline
         uses: actions/checkout@v4

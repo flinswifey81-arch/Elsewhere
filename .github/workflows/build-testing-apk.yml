@@ -2,12 +2,30 @@ name: Build Android Testing APK
 
 on:
   workflow_dispatch:
+    inputs:
+      approved_source_sha:
+        description: 'Exact 40-character owner-approved candidate commit'
+        required: true
+        type: string
+      approval_reference:
+        description: 'Non-sensitive reference to recorded owner approval'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  owner-apk-approval:
+    if: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') }}
+    uses: ./.github/workflows/require-owner-apk-approval.yml
+    with:
+      approved_source_sha: ${{ inputs.approved_source_sha }}
+      approval_reference: ${{ inputs.approval_reference }}
+
   build-testing-apk:
+    needs: owner-apk-approval
+    if: ${{ needs.owner-apk-approval.result == 'success' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02') && (true) }}
     name: Build Elsewhere Test APK
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -16,8 +34,11 @@ jobs:
       - name: Check out selected branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref }}
           persist-credentials: false
+      - name: Verify approved source checkout
+        env:
+          APPROVED_SOURCE_SHA: ${{ inputs.approved_source_sha }}
+        run: test "$(git rev-parse HEAD)" = "$APPROVED_SOURCE_SHA"
 
       - name: Set up Java
         uses: actions/setup-java@v4
