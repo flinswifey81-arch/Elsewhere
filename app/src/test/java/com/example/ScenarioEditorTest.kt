@@ -25,7 +25,7 @@ class ScenarioEditorTest {
             AppTheme { ScenarioEditor(draft, { draft = it }, { saved = draft }, {}) }
         }
         compose.onNodeWithText("Scenario Title").performTextInput("Ball")
-        compose.onNodeWithText("Premise / Scene Setup").performTextInput("An unexpected guest arrives.")
+        compose.replaceResourceText("Premise / Scene Setup", "An unexpected guest arrives.")
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("Save scenario"))
         compose.onNodeWithText("Save scenario").assertIsEnabled().performClick()
         assertEquals("Ball", saved?.title)
@@ -40,7 +40,7 @@ class ScenarioEditorTest {
             AppTheme { ScenarioEditor(draft, { draft = it }, { saved = draft }, {}) }
         }
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("World and Setting Details"))
-        compose.onNodeWithText("World and Setting Details").performTextInput("A city on the sea")
+        compose.replaceResourceText("World and Setting Details", "A city on the sea")
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("Save scenario"))
         compose.onNodeWithText("Save scenario").performClick()
         assertEquals("A city on the sea", saved?.setting)
@@ -63,8 +63,7 @@ class ScenarioEditorTest {
         }
         compose.onNodeWithText("Editing this playthrough only.", substring = true).assertExists()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("Premise / Scene Setup"))
-        compose.onNodeWithText("Premise / Scene Setup").performTextClearance()
-        compose.onNodeWithText("Premise / Scene Setup").performTextInput("The scene has progressed.")
+        compose.replaceResourceText("Premise / Scene Setup", "The scene has progressed.")
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("Save playthrough"))
         compose.onNodeWithText("Save playthrough").assertIsEnabled().performClick()
         assertEquals("The scene has progressed.", saved?.premise)
@@ -105,12 +104,12 @@ class ScenarioEditorTest {
         }
         compose.onNodeWithText("Recurring NPCs (1) · Edit").performClick()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("Link Character"))
-        compose.onNodeWithText("Link Character").performClick()
+        compose.onNodeWithText("Link Character").performScrollTo().assertIsDisplayed().performClick()
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("Captain Varka"))
         compose.onNodeWithText("Captain Varka").performClick()
         assertEquals("stable-character-123", chosenId)
         compose.onNode(hasScrollAction()).performScrollToNode(hasText("Unlink Character"))
-        compose.onNodeWithText("Unlink Character").performClick()
+        compose.onNodeWithText("Unlink Character").performScrollTo().assertIsDisplayed().performClick()
         assertNull(chosenId)
     }
 

@@ -7,6 +7,8 @@ plugins {
 
 val legacyApplicationId = "com.aistudio.elsewhere.abwzy"
 val productionApplicationId = "com.aistudio.elsewhere.abwzy.v15"
+// Explicit opt-in: the immersion APK must never overwrite the normal Test installation.
+val phoneImmersionPreview = providers.environmentVariable("ELSEWHERE_PHONE_IMMERSION").orNull == "1"
 val testSigningValues = mapOf(
   "path" to System.getenv("ELSEWHERE_TEST_KEYSTORE_PATH"),
   "storePassword" to System.getenv("ELSEWHERE_TEST_STORE_PASSWORD"),
@@ -82,12 +84,13 @@ android {
     }
     create("phoneIntegration") {
       initWith(getByName("debug"))
-      applicationIdSuffix = ".test.lab"
-      versionNameSuffix = "-test-lab"
+      applicationIdSuffix = if (phoneImmersionPreview) ".test.lab.immersion" else ".test.lab"
+      versionNameSuffix = if (phoneImmersionPreview) "-phone-immersion" else "-test-lab"
+      manifestPlaceholders["phoneLabLabel"] = if (phoneImmersionPreview) "Elsewhere Phone Lab" else "Elsewhere Test"
       matchingFallbacks += listOf("debug")
       buildConfigField(
         "String", "BACKUP_IMPORT_SOURCE_APPLICATION_ID",
-        "\"$legacyApplicationId.test.phoneintegration\""
+        if (phoneImmersionPreview) "\"$legacyApplicationId.test.lab\"" else "\"$legacyApplicationId.test.phoneintegration\""
       )
       if (System.getenv("ELSEWHERE_LAB_UNSIGNED") == "1") signingConfig = null
       else signingConfigs.findByName("testing")?.let { signingConfig = it }
@@ -112,12 +115,6 @@ android {
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
-      // Robolectric's default runtime repo1 endpoint can throttle or reject
-      // Android framework JAR downloads on fresh CI test workers.
-      // Use the canonical Maven Central endpoint; do not disable tests.
-      all {
-        it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
-      }
     }
   }
   dependenciesInfo {
@@ -138,7 +135,12 @@ androidComponents {
     (variantBuilder as com.android.build.api.variant.HasUnitTestBuilder).enableUnitTest = true
   }
   onVariants(selector().withBuildType("phoneIntegration")) { variant ->
-    val testVersion = providers.environmentVariable("ELSEWHERE_LAB_VERSION_CODE").orNull?.toIntOrNull()
+    val testVersion = if (phoneImmersionPreview) {
+      providers.environmentVariable("ELSEWHERE_LAB_VERSION_CODE").orNull?.toIntOrNull()
+    } else {
+      providers.fileContents(rootProject.layout.projectDirectory.file("qa/elsewhere-test-version-code"))
+        .asText.get().trim().toInt()
+    }
     if (testVersion != null) variant.outputs.forEach { it.versionCode.set(testVersion) }
   }
   onVariants(selector().withBuildType("sandbox")) { variant ->
@@ -165,6 +167,8 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 // This makes it easy to add them back in the future if needed.
 dependencies {
   implementation(project(":phone-core"))
+  implementation(libs.androidx.media3.exoplayer)
+  implementation(libs.androidx.media3.session)
   add("phoneIntegrationImplementation", libs.androidx.compose.ui.test.manifest)
   implementation(platform(libs.androidx.compose.bom))
   // implementation(libs.accompanist.permissions)

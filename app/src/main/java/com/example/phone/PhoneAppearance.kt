@@ -98,6 +98,24 @@ internal class PhoneAppearanceStore(context: Context) {
         com.example.domain.repository.AppDataMaintenanceCoordinator.Global.withMutation { importPhotoLocked(id, uri) }
     }
 
+    /** A Gallery copy already uses the bounded, metadata-free Phone JPEG contract. */
+    suspend fun setGalleryWallpaper(id: String, jpeg: ByteArray): Long = withContext(Dispatchers.IO) {
+        com.example.domain.repository.AppDataMaintenanceCoordinator.Global.withMutation {
+            require(jpeg.size in 4..CharacterPhotoBank.MAX_JPEG_BYTES &&
+                jpeg[0] == 0xff.toByte() && jpeg[1] == 0xd8.toByte() &&
+                jpeg[jpeg.size - 2] == 0xff.toByte() && jpeg.last() == 0xd9.toByte()) { "Invalid Gallery photo." }
+            require(directory.isDirectory || directory.mkdirs()) { "Couldn't open private wallpaper storage." }
+            val temp = File.createTempFile("gallery-wall-", ".jpg", directory)
+            try {
+                temp.outputStream().use { it.write(jpeg); it.fd.sync() }
+                Files.move(temp.toPath(), photo(id).toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally { temp.delete() }
+            val revision = System.currentTimeMillis()
+            write(id, read(id).copy(photoRevision = revision))
+            revision
+        }
+    }
+
     private fun importPhotoLocked(id: String, uri: Uri): Long {
         require(directory.isDirectory || directory.mkdirs()) { "Couldn't open private wallpaper storage." }
         val resolver = app.contentResolver
@@ -149,7 +167,8 @@ internal fun PersonaPhoneTheme(look: PhoneLook, content: @Composable () -> Unit)
         surfaceContainerHigh = Color(0xFFE8EDF8), primaryContainer = Color(0xFFDDE6FF),
         onPrimaryContainer = Color(0xFF151B34), onBackground = Color(0xFF12182A)
     )
-    MaterialTheme(colorScheme = scheme, content = content)
+    // A Persona's device uses its own system typography, not Elsewhere's story typography.
+    MaterialTheme(colorScheme = scheme, typography = Typography(), content = content)
 }
 
 internal fun contrast(first: Color, second: Color): Float {
@@ -187,6 +206,12 @@ internal fun PhoneLocalImage(source: File, modifier: Modifier, revision: Long? =
 @Composable
 internal fun PhoneAppearancePage(
     persona: String, name: String, look: PhoneLook, store: PhoneAppearanceStore, onChange: (PhoneLook) -> Unit
+) = PhoneAppearancePage(persona, name, look, store, onChange, {})
+
+@Composable
+internal fun PhoneAppearancePage(
+    persona: String, name: String, look: PhoneLook, store: PhoneAppearanceStore, onChange: (PhoneLook) -> Unit,
+    additionalSettings: @Composable () -> Unit
 ) {
     val job = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
@@ -249,6 +274,7 @@ internal fun PhoneAppearancePage(
             Switch(checked = look.pulseEnabled, onCheckedChange = { onChange(look.copy(pulseEnabled = it)) },
                 enabled = !busy, modifier = Modifier.testTag("phone_enable_pulse"))
         }
+        additionalSettings()
         TextButton(enabled = !busy, onClick = { onChange(PhoneLook(pulseEnabled = look.pulseEnabled)); notice = null }) { Text("Restore defaults") }
         if (busy) LinearProgressIndicator()
         notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }

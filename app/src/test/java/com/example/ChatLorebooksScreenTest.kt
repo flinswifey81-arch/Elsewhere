@@ -15,6 +15,7 @@ import com.example.domain.repository.LorebookRepository
 import com.example.ui.screens.ChatLorebooksScreen
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import java.util.concurrent.Executor
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.After
@@ -37,6 +38,7 @@ class ChatLorebooksScreenTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         database = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
+            .setQueryExecutor(Executor { it.run() })
             .build()
         repository = LorebookRepository(
             database.lorebookDao(),
@@ -148,6 +150,9 @@ class ChatLorebooksScreenTest {
                     )
                 )
             )
+            val seeded = repository.getChatLorebookStates("ui-chat").single()
+            assertEquals("ui-entry", seeded.entries.single().entryId)
+            assertEquals(null, seeded.attachment)
         }
 
         composeRule.setContent {
@@ -155,11 +160,23 @@ class ChatLorebooksScreenTest {
                 ChatLorebooksScreen(chatId = "ui-chat", repository = repository, onNavigateBack = {})
             }
         }
-        composeRule.waitUntil(15_000) {
-            composeRule.onAllNodesWithTag("chat_lorebooks_list").fetchSemanticsNodes().isNotEmpty()
+        try {
+            composeRule.waitUntil(15_000) {
+                composeRule.onAllNodesWithTag("chat_lorebooks_list").fetchSemanticsNodes().isNotEmpty()
+            }
+        } catch (timeout: ComposeTimeoutException) {
+            throw AssertionError(
+                "Chat Lorebook list did not render for the seeded book. Compose semantics:\n" +
+                    composeRule.onRoot(useUnmergedTree = true).printToString(),
+                timeout
+            )
         }
         composeRule.onNodeWithTag("chat_lorebooks_list").performScrollToIndex(1)
         composeRule.onNodeWithTag("attach_lorebook_ui-book").performClick()
+        composeRule.waitUntil(10_000) {
+            composeRule.onAllNodesWithTag("expand_lorebook_ui-book", useUnmergedTree = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
         // Attached books remain collapsed until the player explicitly expands one.
         composeRule.onNodeWithTag("manual_lore_ui-entry", useUnmergedTree = true).assertDoesNotExist()
         composeRule.onNodeWithTag("expand_lorebook_ui-book", useUnmergedTree = true).performClick()

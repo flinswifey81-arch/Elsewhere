@@ -28,6 +28,14 @@ import com.example.domain.story.StorySegmentType
 import com.example.domain.coop.CoopCodec
 import com.example.domain.coop.CoopMessagePayload
 import com.example.domain.coop.CoopParticipantDto
+import com.example.phone.CharacterPhotoBank
+import com.example.phone.LocalAudioTrack
+import com.example.phone.LocalMusicPlaylist
+import com.example.phone.PhoneGalleryStore
+import com.example.phone.PhoneMusicConfig
+import com.example.phone.PhoneMusicStore
+import com.example.phone.StoryPhoneActions
+import com.example.phone.phoneMusicHash
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import java.io.ByteArrayInputStream
@@ -52,11 +60,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.GraphicsMode
 import org.xmlpull.v1.XmlPullParser
 
 @RunWith(RobolectricTestRunner::class)
@@ -1312,6 +1322,12 @@ class BackupRepositoryTest {
         val contact = "character:$CHARACTER_ID"
         val store = com.example.phone.PhoneAppearanceStore(context)
         val model = com.example.phone.PulseModelSettings(context)
+        val contacts = com.example.phone.PhoneContactPreferencesStore(context)
+        val checkIns = com.example.phone.ProactivePhoneSettings(context)
+        val organizer = com.example.phone.PhoneOrganizerStore(context)
+        val organizerScope = com.example.phone.PhoneOrganizerScope(CHAT_ID, PERSONA_ID)
+        val notifications = com.example.phone.PhoneNotificationState(context)
+        val savedOptions = com.example.phone.PhoneNotificationOptions(lockOnOpen = true)
         val fixtureJpeg = File.createTempFile("phone-test-wallpaper", ".jpg", context.cacheDir)
         try {
             Bitmap.createBitmap(12, 10, Bitmap.Config.ARGB_8888).also { bitmap ->
@@ -1325,13 +1341,28 @@ class BackupRepositoryTest {
                 mode = com.example.phone.PhoneMode.LIGHT, accent = 0xFFAA5500, pulseEnabled = false
             ))
             model.saveModel("test/pulse")
+            organizer.saveNote(organizerScope, com.example.phone.PhonePersonaNote(title = "Private notebook", body = "Only owner."))
+            organizer.saveEvent(organizerScope, com.example.phone.PhoneCalendarEvent(title = "Anniversary",
+                date = java.time.LocalDate.of(1925, 11, 16)))
+            notifications.options(target, savedOptions)
             val pack = """{"format":"elsewhere.world-pulse.feed-pack","version":1,"name":"Backup Feed","platforms":[{"id":"board","name":"The Board","style":"forum"}],"accounts":[{"id":"member","platformId":"board","handle":"member","displayName":"Member","role":"Reporter"}],"starterState":{"publicEvents":[],"posts":[{"id":"news","accountId":"member","kind":"ambient","text":"Archive story bulletin."}]}}"""
-            com.example.phone.StoryPhoneActions(source.database, context).use { phone ->
+            val npc = com.example.data.model.NpcDossierEntity(npcId = "backup-group-npc", chatId = CHAT_ID, displayName = "Teri")
+            source.database.npcDao().insertDossier(npc)
+            var groupId = ""
+            val archivedContact = com.example.phone.StoryPhoneActions(source.database, context).use { phone ->
                 val pending = phone.prepareText(target, contact, "fixture-out", "Secret fixture phone text.", 100)
                 phone.storeContactReply(pending, "fixture-in", "Synthetic reply.", 101,
                     com.example.phonelab.systems.PhoneGenerationDetails(requestedModel = "test/story", promptTokens = 16))
+                groupId = phone.saveGroup(target, null, "Backup circle", setOf(contact, "npc:${npc.npcId}"))
+                phone.saveGroupText(target, groupId, "Only the circle.", emptyList())
                 phone.addTextToStory(target, contact, "fixture-in", "An explicitly reviewed memory.")
-                phone.importReviewedPack(phone.previewFeedPack(target, pack.toByteArray()), true)
+                val approvedPack = phone.importReviewedPack(phone.previewFeedPack(target, pack.toByteArray()), true)
+                val feedId = checkNotNull(approvedPack.starterId)
+                phone.replyAsPersona(target, feedId, "board", "news", "Thanks for the bulletin.")
+                assertTrue(phone.togglePulseLike(target, feedId, "board", "news"))
+                phone.setPulseFollowing(target, feedId, "board", "member", true)
+                val position = checkNotNull(phone.messagePosition(target, contact, "fixture-in"))
+                contacts.update(target, contact) { it.copy(alias = "Workshop friend", pinned = true).markRead(position) }
             }
             // An older thread can be dormant after cast changes. It is still transported with its exact key.
             val dormant = com.example.phonelab.systems.ThreadKey(
@@ -1343,8 +1374,10 @@ class BackupRepositoryTest {
                 phone.savePersonaText(dormant, "prior", 1, "Dormant history", 102)
             }
             val encrypted = ByteArrayOutputStream()
+            checkIns.configure(target, contact, enabled = true)
             val preview = source.repository.exportEncrypted(encrypted, PASSPHRASE.toCharArray())
             assertTrue(preview.includesPhone)
+            assertTrue(checkIns.enabled().isNotEmpty())
             val bytes = encrypted.toByteArray()
             val before = environment(phoneBackup = true, faultInjector = {
                 if (it == RestoreStage.AFTER_PROFILE_IMAGES_REPLACED) error("Injected failure after Phone changed")
@@ -1353,6 +1386,12 @@ class BackupRepositoryTest {
             val oldLook = store.read(PERSONA_ID).copy(photoRevision = null, mode = com.example.phone.PhoneMode.DARK)
             store.save(PERSONA_ID, oldLook)
             model.saveModel("test/prior-pulse")
+            notifications.options(target, com.example.phone.PhoneNotificationOptions())
+            val previousNotes = organizer.read(organizerScope).notes
+            organizer.deleteNote(organizerScope, previousNotes.single().id)
+            val priorContact = contacts.update(target, contact) {
+                it.copy(alias = "Prior nickname", pinned = false, readThrough = null)
+            }
             com.example.phone.StoryPhoneActions(before.database, context).use { phone ->
                 phone.prepareText(target, contact, "before-restore", "Kept on rollback.", 200)
                 val failure = runCatching {
@@ -1362,16 +1401,37 @@ class BackupRepositoryTest {
                 assertEquals("Kept on rollback.", phone.messages(target, contact).last().text)
                 assertEquals(oldLook, store.read(PERSONA_ID))
                 assertEquals("test/prior-pulse", model.getModel())
+                assertEquals(priorContact, contacts.read(target, contact))
+                assertFalse(notifications.options(target).lockOnOpen)
+                assertTrue(organizer.read(organizerScope).notes.isEmpty())
+                assertTrue(checkIns.enabled().isEmpty())
 
                 val stale = phone.retryText(target, contact, "before-restore")
                 val fresh = environment(phoneBackup = true)
+                checkIns.configure(target, contact, enabled = true)
                 fresh.repository.restoreEncrypted(ByteArrayInputStream(bytes), PASSPHRASE.toCharArray())
+                assertTrue(checkIns.enabled().isEmpty())
                 com.example.phone.StoryPhoneActions(fresh.database, context).use { restored ->
                     assertEquals(listOf("Secret fixture phone text.", "Synthetic reply."), restored.messages(target, contact).map { it.text })
                     assertEquals(listOf("An explicitly reviewed memory."), restored.sceneContext(target, contact).participantMemory)
+                    assertEquals("Only the circle.", restored.groupPage(target, groupId).messages.single().message.text)
+                    assertEquals("Private notebook", organizer.read(organizerScope).notes.single().title)
+                    assertEquals("Anniversary", organizer.read(organizerScope).events.single().title)
+                    assertEquals(savedOptions, notifications.options(target))
                     assertEquals(16, restored.textGenerationDetails(target, contact, "fixture-in")?.promptTokens)
-                    assertEquals("Archive story bulletin.", restored.feed(target).single().channels.single().posts.single().text)
+                    val restoredChannel = restored.feed(target).single().channels.single()
+                    val bulletin = restoredChannel.posts.single()
+                    assertEquals("news", bulletin.id)
+                    assertEquals("Archive story bulletin.", bulletin.text)
+                    assertEquals("Thanks for the bulletin.", bulletin.replies.single().text)
+                    assertTrue(bulletin.liked)
+                    assertTrue(restoredChannel.accounts.single().following)
                     assertEquals("test/pulse", model.getModel())
+                    val restoredContact = contacts.read(target, contact)
+                    assertEquals(archivedContact, restoredContact)
+                    assertEquals(restored.messagePosition(target, contact, "fixture-in"), restoredContact.readThrough)
+                    assertFalse(restoredContact.unread(restored.inbox(target).contacts.first { it.id == contact }))
+                    assertEquals("", contacts.read(target.copy(chatId = "separate-story"), contact).alias)
                     assertEquals(revision, store.read(PERSONA_ID).photoRevision)
                     assertEquals(com.example.phone.PhoneMode.LIGHT, store.read(PERSONA_ID).mode)
                     assertFalse(store.read(PERSONA_ID).pulseEnabled)
@@ -1385,6 +1445,211 @@ class BackupRepositoryTest {
                 assertEquals("Dormant history", phone.history(dormant, 1, 10).single().text)
             }
         } finally { fixtureJpeg.delete() }
+    }
+
+    // The archived bytes must be real JPEGs with decoded dimensions and MIME.
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test
+    fun phoneMediaRoundTripsOpaqueOwnersAlbumsAndTrackIdsWithoutExportingAudioPermissions() = runBlocking<Unit> {
+        val from = environment(phoneBackup = true)
+        from.insert(completePayload().copy(messageAttachments = emptyList()))
+        val owner = StoryPhoneActions.Target(CHAT_ID, PERSONA_ID)
+        val sibling = owner.copy(personaId = "other-persona")
+        val gallery = PhoneGalleryStore(context)
+        val bank = CharacterPhotoBank(context)
+        val music = PhoneMusicStore(context)
+        val jpeg = File.createTempFile("portable-phone", ".jpg", context.cacheDir)
+        try {
+            Bitmap.createBitmap(12, 10, Bitmap.Config.ARGB_8888).also { bitmap ->
+                bitmap.eraseColor(Color.GREEN)
+                jpeg.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, it)) }
+                bitmap.recycle()
+            }
+            val bytes = jpeg.readBytes()
+            val otherBytes = ByteArrayOutputStream().also { output ->
+                Bitmap.createBitmap(8, 7, Bitmap.Config.ARGB_8888).also { bitmap ->
+                    bitmap.eraseColor(Color.BLUE)
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 90, output))
+                    bitmap.recycle()
+                }
+            }.toByteArray()
+            val storyScope = "story-only:" + phoneMusicHash(CHAT_ID)
+            val phoneKey = com.example.phonelab.systems.ThreadKey(
+                com.example.phonelab.systems.PhoneScope(storyScope, storyScope, PERSONA_ID), "character:$CHARACTER_ID")
+            com.example.phonelab.systems.PhoneStore(context).use { phone ->
+                phone.registerContact(phoneKey, com.example.phonelab.systems.ContactRole.LEAD, "Lead")
+                phone.savePersonaText(phoneKey, "multi-image", 1, "Trip", 22, photos = listOf(otherBytes, bytes))
+            }
+            val appearance = com.example.phone.PhoneContactMediaStore(context)
+            val contact = "character:$CHARACTER_ID"
+            appearance.setJpeg(owner, contact, com.example.phone.PhoneContactMediaStore.Kind.PORTRAIT, bytes)
+            appearance.setJpeg(owner, contact, com.example.phone.PhoneContactMediaStore.Kind.WALLPAPER, otherBytes)
+            val id = gallery.saveCopy(owner, bytes, "Trip")
+            val siblingId = gallery.saveCopy(sibling, bytes, "Other phone")
+            val first = gallery.createAlbum(owner, "Travel")
+            val second = gallery.createAlbum(owner, "Memories")
+            gallery.renameAlbum(owner, second, "Best memories")
+            gallery.setMembership(owner, id, first, true)
+            gallery.setMembership(owner, id, second, true)
+            gallery.favorite(owner, id, true)
+            val expectedGallery = gallery.snapshot(owner)
+            val entry = bank.add(CHARACTER_ID, android.net.Uri.fromFile(jpeg))
+            bank.rename(CHARACTER_ID, entry.id, "Garage photo")
+            val bankBytes = checkNotNull(bank.read(CHARACTER_ID, entry.id))
+            val one = LocalAudioTrack(phoneMusicHash("one"), "content://fixture/document/one?token=DO_NOT_EXPORT", "One", "Artist", "Album", 41)
+            val two = LocalAudioTrack(phoneMusicHash("two"), "content://fixture/document/two", "Two")
+            val list = LocalMusicPlaylist("playlist-id", "Road Trip", listOf(two.id, one.id))
+            val actualMusic = PhoneMusicConfig(tracks = listOf(one, two), playlists = listOf(list))
+            music.write(CHAT_ID, actualMusic)
+            val encrypted = ByteArrayOutputStream().also { from.repository.exportEncrypted(it, PASSPHRASE.toCharArray()) }.toByteArray()
+            val plain = ByteArrayOutputStream().also { out ->
+                BackupCrypto.decrypt(ByteArrayInputStream(encrypted), out, PASSPHRASE.toCharArray())
+            }
+            java.util.zip.ZipInputStream(ByteArrayInputStream(plain.toByteArray())).use { zip ->
+                while (true) {
+                    val item = zip.nextEntry ?: error("No phone state in the backup")
+                    if (item.name == PhoneBackupSection.STATE_PATH) {
+                        assertFalse(zip.readBytes().decodeToString().contains("content://fixture"))
+                        break
+                    }
+                }
+            }
+            val validationStage = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "media-review").toFile()
+            try {
+                val archiveIO = BackupArchiveIO(moshi, setOf(BuildConfig.APPLICATION_ID))
+                val validated = archiveIO.readPlainZip(ByteArrayInputStream(plain.toByteArray()), validationStage)
+                val section = PhoneBackupSection(context)
+                section.validateFiles(validated)
+                val firstImage = validated.manifest.files.first { it.kind == BackupFileKind.PHONE_GALLERY_PHOTO }
+                assertTrue(runCatching {
+                    section.validateFiles(validated.copy(manifest = validated.manifest.copy(
+                        files = validated.manifest.files - firstImage
+                    )))
+                }.exceptionOrNull()?.message.orEmpty().contains("missing or duplicated"))
+                val stateFile = validated.extractedFiles.getValue(PhoneBackupSection.STATE_PATH)
+                val state = org.json.JSONObject(stateFile.readText())
+                val photos = state.getJSONObject("media").getJSONArray("photos")
+                photos.put(photos.getJSONObject(0))
+                stateFile.writeText(state.toString())
+                assertTrue(runCatching {
+                    section.validateFiles(validated)
+                }.exceptionOrNull()?.message.orEmpty().contains("missing or duplicated"))
+            } finally {
+                validationStage.deleteRecursively()
+            }
+
+            val failure = environment(phoneBackup = true, faultInjector = {
+                if (it == RestoreStage.AFTER_PROFILE_IMAGES_REPLACED) error("Synthetic interruption after media adoption")
+            })
+            failure.insert(completePayload().copy(messageAttachments = emptyList()))
+            gallery.favorite(owner, id, false)
+            bank.rename(CHARACTER_ID, entry.id, "Rollback label")
+            appearance.reset(owner, contact, com.example.phone.PhoneContactMediaStore.Kind.PORTRAIT)
+            val rollbackError = runCatching {
+                failure.repository.restoreEncrypted(ByteArrayInputStream(encrypted), PASSPHRASE.toCharArray())
+            }.exceptionOrNull()
+            assertTrue(rollbackError?.message.orEmpty().contains("previous local data was recovered"))
+            assertFalse(gallery.snapshot(owner).photos.single().favorite)
+            assertNull(appearance.portrait(owner, contact))
+            assertArrayEquals(otherBytes, appearance.wallpaper(owner, contact)?.readBytes())
+            assertEquals("Rollback label", bank.entries(CHARACTER_ID).single().label)
+            assertEquals(actualMusic, music.read(CHAT_ID))
+
+            val cancelled = environment(phoneBackup = true, faultInjector = {
+                if (it == RestoreStage.AFTER_PROFILE_IMAGES_REPLACED) {
+                    throw kotlinx.coroutines.CancellationException("Synthetic restore cancellation")
+                }
+            })
+            cancelled.insert(completePayload().copy(messageAttachments = emptyList()))
+            assertTrue(runCatching {
+                cancelled.repository.restoreEncrypted(ByteArrayInputStream(encrypted), PASSPHRASE.toCharArray())
+            }.exceptionOrNull() is kotlinx.coroutines.CancellationException)
+            assertFalse(cancelled.repository.hasInterruptedRestore())
+            assertFalse(gallery.snapshot(owner).photos.single().favorite)
+            assertEquals("Rollback label", bank.entries(CHARACTER_ID).single().label)
+            assertEquals(actualMusic, music.read(CHAT_ID))
+
+            gallery.remove(owner, id)
+            bank.remove(CHARACTER_ID, entry.id)
+            val to = environment(phoneBackup = true)
+            val oldMusicRevision = AppDataMaintenanceCoordinator.Global.captureRevision()
+            to.repository.restoreEncrypted(ByteArrayInputStream(encrypted), PASSPHRASE.toCharArray())
+            assertEquals(expectedGallery, gallery.snapshot(owner))
+            assertArrayEquals(bytes, appearance.portrait(owner, contact)?.readBytes())
+            assertArrayEquals(otherBytes, appearance.wallpaper(owner, contact)?.readBytes())
+            assertNull(appearance.portrait(sibling, contact))
+            com.example.phonelab.systems.PhoneStore(context).use { phone ->
+                val attachments = phone.readPhotos(phoneKey, 1, "multi-image")
+                assertEquals(listOf(0, 1), attachments.map { it.position })
+                assertArrayEquals(otherBytes, attachments[0].jpeg)
+                assertArrayEquals(bytes, attachments[1].jpeg)
+            }
+            assertArrayEquals(bytes, gallery.read(owner, id))
+            assertArrayEquals(bytes, gallery.read(sibling, siblingId))
+            assertEquals(null, gallery.read(sibling, id))
+            assertEquals(listOf(entry.copy(label = "Garage photo")), bank.entries(CHARACTER_ID))
+            assertArrayEquals(bankBytes, bank.read(CHARACTER_ID, entry.id))
+            assertTrue(bank.entries("another-character").isEmpty())
+            val returned = music.read(CHAT_ID)
+            assertEquals(actualMusic.copy(tracks = listOf(one.copy(uri = ""), two.copy(uri = ""))), returned)
+            assertEquals(listOf(two.id, one.id), returned.queue(list.id).map { it.id })
+            assertTrue(runCatching { music.write(CHAT_ID, actualMusic, oldMusicRevision) }
+                .exceptionOrNull() is StaleAppDataMutationException)
+            assertEquals(returned, music.read(CHAT_ID))
+            val relinked = returned.relinkTrack(one.id, "content://fixture/document/new-audio")
+            music.write(CHAT_ID, relinked)
+            assertEquals(listOf(two.id, one.id), music.read(CHAT_ID).queue(list.id).map { it.id })
+            assertEquals("content://fixture/document/new-audio", music.read(CHAT_ID).tracks.first().uri)
+        } finally { jpeg.delete() }
+    }
+
+    @Test
+    fun versionOnePhoneStateKeepsLocalContactPreferences() = runBlocking<Unit> {
+        val payload = completePayload().copy(messageAttachments = emptyList())
+        val target = com.example.phone.StoryPhoneActions.Target(CHAT_ID, PERSONA_ID)
+        val contact = "character:$CHARACTER_ID"
+        val contacts = com.example.phone.PhoneContactPreferencesStore(context)
+        val saved = contacts.update(target, contact) { it.copy(alias = "Local nickname", pinned = true) }
+        val workspace = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "phone-v1").toFile()
+        try {
+            val section = PhoneBackupSection(context)
+            val source = section.snapshot(payload, workspace).single()
+            val legacy = org.json.JSONObject(source.file.readText()).apply {
+                put("version", 1)
+                remove("contactPreferences")
+                remove("media")
+                remove("contactMedia")
+                remove("groups")
+                remove("organizer")
+                remove("notifications")
+                remove("pulseControls")
+            }
+            source.file.writeText(legacy.toString())
+            val state = source.manifest.copy(byteSize = source.file.length(), sha256 = BackupArchiveIO.sha256(source.file))
+            val manifest = BackupManifest(
+                formatVersion = BackupArchiveIO.FORMAT_VERSION,
+                applicationId = BuildConfig.APPLICATION_ID,
+                appVersionCode = 1,
+                appVersionName = "legacy",
+                databaseVersion = APP_DATABASE_VERSION,
+                createdAt = 1,
+                payloadSha256 = "",
+                files = listOf(state),
+                excludedCategories = emptyList(),
+                coopRestoreMode = "OFFLINE_NON_RESUMABLE_HISTORY",
+            )
+            val validated = ValidatedBackup(manifest, payload, mapOf(state.entryName to source.file), workspace)
+            section.validateManifest(payload, manifest)
+            section.validateFiles(validated)
+            val music = PhoneMusicStore(context)
+            val local = PhoneMusicConfig(visible = false)
+            music.write(CHAT_ID, local)
+            section.apply(validated, allowDeviceSources = false, replacedCharacterIds = emptySet())
+            assertEquals(saved, contacts.read(target, contact))
+            assertEquals(local, music.read(CHAT_ID))
+        } finally {
+            workspace.deleteRecursively()
+        }
     }
 
     private fun environment(
@@ -1820,8 +2085,12 @@ class BackupRepositoryTest {
 
     private fun cleanPrivateBackupFiles() {
         context.deleteDatabase("elsewhere-phone-lab-private.db")
-        listOf("phone-pulse", "phone-wallpapers").forEach { File(context.noBackupFilesDir, it).deleteRecursively() }
-        listOf("persona_phone_appearance", "world_pulse_model").forEach {
+        listOf("phone-pulse", "phone-wallpapers", "character-photo-bank", "persona-phone-gallery-v1.db",
+            "persona-phone-gallery-v1.db-wal", "persona-phone-gallery-v1.db-shm").forEach {
+            File(context.noBackupFilesDir, it).deleteRecursively()
+        }
+        listOf("persona_phone_appearance", "world_pulse_model", "persona_phone_contact_preferences_v1",
+            "phone_proactive_opt_in", "phone_music_files_v1").forEach {
             context.getSharedPreferences(it, Context.MODE_PRIVATE).edit().clear().commit()
         }
         listOf("restore_safety", "message_attachments", "profile_images").forEach {

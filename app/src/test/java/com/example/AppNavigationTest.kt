@@ -26,7 +26,11 @@ class AppNavigationTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("home_screen").assertExists()
-        composeTestRule.onNodeWithText("Your next doorway is ready.").assertExists()
+        val redesigned = BuildConfig.BUILD_TYPE == "phoneIntegration"
+        val emptyHome = if (redesigned) "Start your first story" else "Your next doorway is ready."
+        composeTestRule.waitUntil(10_000) {
+            composeTestRule.onAllNodesWithText(emptyHome).fetchSemanticsNodes().isNotEmpty()
+        }
         val matchedBanner = listOf("purple", "ocean_blue", "forest_green", "rose", "slate").any { palette ->
             composeTestRule.onAllNodesWithTag("elsewhere_banner_" + palette).fetchSemanticsNodes().isNotEmpty()
         }
@@ -46,33 +50,37 @@ class AppNavigationTest {
         composeTestRule.onNodeWithTag("bottom_nav_worlds").performClick()
         composeTestRule.onNodeWithTag("worlds_list").assertExists()
 
-        composeTestRule.onNodeWithTag("bottom_nav_library").performClick()
-        composeTestRule.onNodeWithTag("library_hub").assertExists()
-        composeTestRule.onNodeWithTag("hub_characters").performClick()
+        fun openLibrarySection(tag: String) {
+            composeTestRule.onNodeWithTag("bottom_nav_library").performClick()
+            composeTestRule.onNodeWithTag("library_hub").assertExists()
+            if (redesigned) composeTestRule.onNodeWithTag(tag).performScrollTo().performClick()
+            else {
+                composeTestRule.onNodeWithTag("library_hub").performScrollToNode(hasTestTag(tag))
+                composeTestRule.onNodeWithTag(tag).performClick()
+            }
+        }
+        openLibrarySection("hub_characters")
         composeTestRule.onNodeWithTag("characters_screen").assertExists()
 
-        composeTestRule.onNodeWithTag("bottom_nav_library").performClick()
-        composeTestRule.onNodeWithTag("library_hub").assertExists()
-        composeTestRule.onNodeWithTag("library_hub").performScrollToNode(hasTestTag("hub_personas"))
-        composeTestRule.onNodeWithTag("hub_personas").performClick()
+        openLibrarySection("hub_personas")
         composeTestRule.onNodeWithTag("personas_screen").assertExists()
 
-        composeTestRule.onNodeWithTag("bottom_nav_library").performClick()
-        composeTestRule.onNodeWithTag("library_hub").assertExists()
-        composeTestRule.onNodeWithTag("library_hub").performScrollToNode(hasTestTag("hub_lorebooks"))
-        composeTestRule.onNodeWithTag("hub_lorebooks").performClick()
+        openLibrarySection("hub_lorebooks")
         composeTestRule.onNodeWithTag("lorebooks_screen").assertExists()
 
-        composeTestRule.onNodeWithTag("bottom_nav_library").performClick()
-        composeTestRule.onNodeWithTag("library_hub").performScrollToNode(hasTestTag("hub_npc_bank"))
-        composeTestRule.onNodeWithTag("hub_npc_bank").performClick()
+        openLibrarySection("hub_npc_bank")
+        if (redesigned) {
+            composeTestRule.onNodeWithTag("library_npc_directory").assertExists()
+            composeTestRule.onNodeWithText("Chat NPCs").performClick()
+        }
         composeTestRule.onNodeWithTag("npc_bank_chat_picker").assertExists()
         composeTestRule.onNodeWithText("No chats yet. Start a story first, then return here to manage its NPC Bank.").assertExists()
 
-        composeTestRule.onNodeWithTag("bottom_nav_library").performClick()
-        composeTestRule.onNodeWithTag("library_hub").assertExists()
-        composeTestRule.onNodeWithTag("library_hub").performScrollToNode(hasTestTag("hub_settings"))
-        composeTestRule.onNodeWithTag("hub_settings").performClick()
+        if (redesigned) {
+            composeTestRule.onNodeWithTag("bottom_nav_home").performClick()
+            composeTestRule.onNodeWithTag("home_list").performScrollToNode(hasTestTag("home_open_settings"))
+            composeTestRule.onNodeWithTag("home_open_settings").performClick()
+        } else openLibrarySection("hub_settings")
         composeTestRule.onNodeWithTag("settings_screen").assertExists()
 
         composeTestRule.onNodeWithTag("bottom_nav_home").performClick()

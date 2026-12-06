@@ -28,7 +28,8 @@ internal fun PulseRefreshDialog(
     onPublished: (Int) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val model by produceState<String?>(null, settings) { value = settings.getModel().orEmpty() }
+    val controls by produceState<PulseModelSettings.Controls?>(null, settings) { value = settings.getControls() }
+    val model = controls?.modelId
     val engine = remember(provider) { PulseReplyEngine(provider) }
     var selected by remember(preferredEvent) { mutableStateOf(setOfNotNull(preferredEvent)) }
     var busy by remember { mutableStateOf(false) }
@@ -36,7 +37,15 @@ internal fun PulseRefreshDialog(
     var pending by remember { mutableStateOf<StoryPhoneActions.PendingPulse?>(null) }
     var posts by remember { mutableStateOf<List<PulseGeneratedPost>>(emptyList()) }
     var details by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
-    AlertDialog(
+    data class Prepared(val pending: StoryPhoneActions.PendingPulse, val request: PulseReplyEngine.Request)
+    var prepared by remember(selected, controls, channel.id) { mutableStateOf<Prepared?>(null) }
+    suspend fun prepare(): Prepared {
+        val active = requireNotNull(controls)
+        val candidate = phone.preparePulse(target, pack.id, channel.id, selected.toList(), active.maxPosts)
+        return Prepared(candidate, engine.prepare(active, candidate.request))
+    }
+    PhoneEditorOverlay(
+        modifier = Modifier.testTag("pulse_refresh_editor"),
         onDismissRequest = { if (!busy) onClose() },
         title = { Text(if (pending == null) "Generate for ${channel.name}" else "Review generated posts") },
         text = {
@@ -55,6 +64,19 @@ internal fun PulseRefreshDialog(
                             Text(event.summary, Modifier.weight(1f).padding(top = 12.dp))
                         }
                     }
+                    val staged = prepared
+                    if (staged == null) TextButton(enabled = !busy && !model.isNullOrBlank() && selected.isNotEmpty(),
+                        onClick = {
+                            busy = true
+                            error = null
+                            scope.launch {
+                                try { prepared = prepare() }
+                                catch (e: CancellationException) { throw e }
+                                catch (e: Exception) { error = e.message ?: "Couldn’t prepare Pulse context." }
+                                finally { busy = false }
+                            }
+                        }) { Text("Inspect context") }
+                    else PulseRequestInspector(staged.request)
                 } else {
                     Text(if (campaignLinked) "Nothing has been added yet. These posts will appear only in this playthrough, not in World Canon."
                         else "Nothing has been added yet. These posts will appear only in this Story.")
@@ -85,11 +107,11 @@ internal fun PulseRefreshDialog(
                         try {
                             val existing = pending
                             if (existing == null) {
-                                val candidate = phone.preparePulse(target, pack.id, channel.id, selected.toList())
-                                val batch = engine.generateWithDetails(model, candidate.request)
+                                val compiled = prepared ?: prepare()
+                                val batch = engine.generatePrepared(compiled.request)
                                 posts = batch.posts
                                 details = batch.details
-                                pending = candidate
+                                pending = compiled.pending
                             } else onPublished(phone.publishPulse(existing, posts, details))
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { error = e.message ?: "Couldn't finish this Pulse batch." }

@@ -8,6 +8,7 @@ import com.example.domain.repository.AppDataMaintenanceCoordinator
 import com.example.domain.repository.ProfileImageKind
 import com.example.domain.repository.ProfileImageRepository
 import com.example.phonelab.systems.PhoneStore
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -86,9 +87,17 @@ class WorldArchiveAdditiveRestorer(
                 require(!PhoneStore(requireNotNull(phoneContext)).use { it.containsWorldThreads(phone.keys) }) {
                     "This World import would overwrite an existing Phone thread."
                 }
+                phone.media?.requireVacant(requireNotNull(phoneContext))
+                phone.extras?.requireVacant(requireNotNull(phoneContext))
                 buildList {
-                    if (phone.keys.isNotEmpty()) add(
-                        PreparedAsset(phoneMarker, File(stage, "phone-rows.json").apply { writeText(phone.rows.toString()) })
+                    if (phone.keys.isNotEmpty() || phone.media?.empty == false || phone.extras != null) add(
+                        PreparedAsset(phoneMarker, File(stage, "phone-rows.json").apply {
+                            writeText(JSONObject().put("rows", phone.rows)
+                                .put("gallery", JSONArray(phone.media?.owners.orEmpty().sorted()))
+                                .put("banks", JSONArray(phone.media?.characterIds.orEmpty().sorted())).apply {
+                                    phone.extras?.let { put("extras", it.receipt()) }
+                                }.toString())
+                        })
                     )
                     phone.pulse.forEach { (scope, json) ->
                         val name = WorldPhoneArchive.pulseFile(requireNotNull(phoneContext), scope).name
@@ -134,6 +143,8 @@ class WorldArchiveAdditiveRestorer(
                 if (phone != null && phone.keys.isNotEmpty()) {
                     PhoneStore(requireNotNull(phoneContext)).use { it.importWorldRows(phone.rows, phone.keys) }
                 }
+                phone?.media?.adopt(requireNotNull(phoneContext))
+                phone?.extras?.adopt(requireNotNull(phoneContext))
                 insertAll(targetState, prepared.map { it.relativePath }.toSet())
                 fault(TestCheckpoint.AFTER_RECORDS_INSERTED)
             }
@@ -197,7 +208,7 @@ class WorldArchiveAdditiveRestorer(
         return recovered
     }
 
-    private fun cleanupUncommitted(pending: File, expectedWorldId: String) {
+    private suspend fun cleanupUncommitted(pending: File, expectedWorldId: String) {
         val rows = pending.readLines()
         require(rows.firstOrNull() == expectedWorldId) { "World restore journal owner mismatch" }
         val targets = rows.drop(1)
@@ -211,8 +222,12 @@ class WorldArchiveAdditiveRestorer(
         }
         val marker = safeDestination(phoneMarkerPath(expectedWorldId))
         if (marker.isFile) {
-            val keys = WorldPhoneArchive.rowKeys(JSONObject(marker.readText()))
-            PhoneStore(requireNotNull(phoneContext)).use { it.removeInterruptedWorldRows(keys) }
+            val receipt = JSONObject(marker.readText())
+            val keys = WorldPhoneArchive.rowKeys(receipt.optJSONObject("rows") ?: receipt)
+            val context = requireNotNull(phoneContext)
+            PhoneStore(context).use { it.removeInterruptedWorldRows(keys) }
+            if (receipt.has("rows")) WorldPhoneMediaArchive.removeInterrupted(context, receipt)
+            receipt.optJSONObject("extras")?.let { WorldPhoneExtrasArchive.removeInterrupted(context, it, expectedWorldId) }
         }
         targets.forEach { relative ->
             val file = safeDestination(relative)

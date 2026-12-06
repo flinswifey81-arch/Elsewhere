@@ -25,7 +25,7 @@ internal data class ScenarioRequest(
     val summaryIncluded: Boolean
 )
 
-/** Locally assembles the actual Scenario request. No writes or provider calls. */
+/** Assembles the Scenario request without writes or generation calls. */
 internal class ScenarioRequestAssembler(
     private val scenarioRepository: ScenarioRepository?,
     private val personaRepository: PersonaRepository,
@@ -46,7 +46,7 @@ internal class ScenarioRequestAssembler(
         includePlaythrough: Boolean,
         historicalReplay: Boolean,
         modelWindowOnly: Boolean,
-        draftImages: List<ProviderImage>? = null,
+        draft: Boolean = false,
         captureDiagnostics: Boolean = false
     ): ScenarioRequest {
         val chatId = chat.chat.chatId
@@ -63,11 +63,17 @@ internal class ScenarioRequestAssembler(
             blocked("Locked routing requires a selected provider endpoint.")
         }
         val modelId = settings.selectedModelId ?: "openrouter/auto"
-        val source = latestPersonaMessage?.takeUnless { continuation }
-        val images = if (source?.messageId == current.messageId && draftImages != null) draftImages
-            else source?.let { messageAttachmentRepository?.providerImagesForMessage(it.messageId) }.orEmpty()
-        if (images.isNotEmpty() && modelProvider.supportsImageInput(modelId) != true) {
-            blocked("Choose a model with confirmed image input support, then retry.")
+        val images = try {
+            StoryPromptImages.prepare(
+                messageAttachmentRepository.takeIf { modelWindowOnly }, modelProvider, chatId, modelId,
+                (history.asSequence() + current).filter { it.speakerType == SpeakerType.PERSONA }
+                    .map { it.messageId }.toSet(),
+                latestPersonaMessage?.messageId, draft = draft
+            )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            blocked(error.message ?: "A Story image could not be prepared.")
         }
         val summary = ContextResetPolicy.eligibleSummary(memoryRepository.getSummaryOnce(chatId), chat.chat.contextResetOrderIndex)
             ?.takeIf { it.summarizedThroughOrderIndex < current.orderIndex }?.summary
@@ -127,11 +133,6 @@ internal class ScenarioRequestAssembler(
             playthroughContext = playthroughContext,
             detail = detail
         )
-        fun attachCurrentImages(messages: List<RoleplayMessage>) = messages.map {
-            if (it.sourceMessageId == source?.messageId && images.isNotEmpty()) {
-                it.copy(images = images)
-            } else it
-        }
         // The full authored prompt may admit no memories even when a shorter
         // Scenario tier has room. Budget the same pre-screened records once
         // per tried tier, against that tier's actual authored baseline.
@@ -144,7 +145,7 @@ internal class ScenarioRequestAssembler(
         fun admittedMemories(detail: ScenarioPromptDetail): List<StoryMemoryRecord> {
             if (selectedStoryMemories.isEmpty()) return emptyList()
             return memoryByDetail.getOrPut(detail) {
-                val baseline = attachCurrentImages(compileWithMemories(
+                val baseline = images.attachRequired(compileWithMemories(
                     emptyList(), includeLegacy = false, includeSummary = false, detail = detail
                 ))
                 StoryMemoryPromptBudget.select(
@@ -153,7 +154,7 @@ internal class ScenarioRequestAssembler(
                 ).selected
             }
         }
-        val fitted = ScenarioPromptBudget.fit(
+        val textFit = ScenarioPromptBudget.fit(
             available = PromptOptionalContextChoices(
                 includeLegacyMemories = legacyMemories.isNotEmpty(),
                 includeStoryMemories = selectedStoryMemories.isNotEmpty(),
@@ -164,7 +165,7 @@ internal class ScenarioRequestAssembler(
             modelWindowOnly = modelWindowOnly
         ) { choices, continuity, detail ->
             val admitted = if (choices.includeStoryMemories) admittedMemories(detail) else emptyList()
-            attachCurrentImages(compileWithMemories(
+            images.attachRequired(compileWithMemories(
                 admitted,
                 includeLegacy = choices.includeLegacyMemories,
                 includeSummary = choices.includeSummary,
@@ -172,6 +173,7 @@ internal class ScenarioRequestAssembler(
                 detail = detail
             )).also { storyCountByPrompt?.put(it.first(), admitted.size) }
         }
+        val fitted = images.addHistory(textFit, window)
         return ScenarioRequest(
             fitted,
             GenerationOptions(
@@ -206,9 +208,9 @@ internal class ScenarioRequestAssembler(
         val total = messageRepository.countPrimaryThrough(chatId)
         val excluded = boundary?.let { messageRepository.countPrimaryThrough(chatId, it) } ?: 0
         val draft = settings.draftMessage.orEmpty()
-        val draftImages = messageAttachmentRepository?.providerImagesForDraft(chatId).orEmpty()
+        val hasDraftImages = messageAttachmentRepository?.getDrafts(chatId).orEmpty().isNotEmpty()
         val result = when {
-            draft.isNotBlank() || draftImages.isNotEmpty() -> {
+            draft.isNotBlank() || hasDraftImages -> {
                 val persona = chat.personas.firstOrNull() ?: blocked("This Scenario has no active Persona.")
                 val order = maxOf(now, boundary?.let { if (it == Long.MAX_VALUE) it else it + 1 } ?: now)
                 val current = MessageEntity(
@@ -219,7 +221,7 @@ internal class ScenarioRequestAssembler(
                 val request = prepare(
                     chat, settings, current, recent.takeLast(24), continuation = false,
                     includePlaythrough = true, historicalReplay = false,
-                    modelWindowOnly = modelWindowOnly, draftImages = draftImages, captureDiagnostics = true
+                    modelWindowOnly = modelWindowOnly, draft = true, captureDiagnostics = true
                 )
                 ScenarioInspection("Send saved draft", request, current.messageId, total, excluded)
             }

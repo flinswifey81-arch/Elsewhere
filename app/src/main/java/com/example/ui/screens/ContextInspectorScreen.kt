@@ -12,10 +12,15 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.example.di.AppContainer
 import com.example.data.model.ChatType
+import com.example.data.model.MessageEntity
+import com.example.data.model.SpeakerType
 import com.example.domain.compiler.ContextCompilerV1
 import com.example.domain.compiler.NaturalSoloCast
 import com.example.domain.compiler.ScenarioRequestAssembler
 import com.example.domain.compiler.PromptPreflightDecision
+import com.example.domain.compiler.PromptOptionalContextChoices
+import com.example.domain.compiler.PromptOptionalContextFitter
+import com.example.domain.compiler.StoryPromptImages
 import kotlinx.coroutines.CancellationException
 import com.example.domain.repository.NpcRepository
 import com.example.domain.memory.ContextResetPolicy
@@ -54,6 +59,7 @@ fun ContextInspectorScreen(
     var scenarioOperation by remember { mutableStateOf<String?>(null) }
     var scenarioBudget by remember { mutableStateOf<PromptPreflightDecision?>(null) }
     var scenarioNotice by remember { mutableStateOf<String?>(null) }
+    var imagesOmitted by remember { mutableStateOf(0) }
 
     var isLoading by remember { mutableStateOf(true) }
     var inspectionFailure by remember { mutableStateOf<String?>(null) }
@@ -68,6 +74,7 @@ fun ContextInspectorScreen(
             scenarioOperation = null
             scenarioBudget = null
             scenarioNotice = null
+            imagesOmitted = 0
             if (summary?.chat?.chatType == ChatType.SCENARIO) {
                 inspectedCharacterName = "Scenario Narrator"
                 compiledMessages = emptyList()
@@ -102,6 +109,7 @@ fun ContextInspectorScreen(
                         includedMessages = preview.includedSavedTurns
                         compiledMessages = fit.messages
                         scenarioNotice = fit.countsOnlyNotice()
+                        imagesOmitted = fit.imagesOmitted
                         durableMemories = request.admittedLegacyMemories
                         durableMemoryCount = durableMemories.size
                         selectedStoryMemoryCount = request.admittedStoryMemoryCount
@@ -170,9 +178,27 @@ fun ContextInspectorScreen(
             includedMessages = 0
             compiledMessages = emptyList()
 
-            if (character != null && persona != null && history.isNotEmpty()) {
-                val currentMessage = history.last()
-                val priorHistory = history.dropLast(1)
+            val localStory = appContainer.coopSessionManager?.state?.value?.room?.chatId != chatId
+            val attachmentRepository = appContainer.messageAttachmentRepository.takeIf { localStory }
+            val draft = settings.draftMessage.orEmpty()
+            val inspectDraft = draft.isNotBlank() || attachmentRepository?.getDrafts(chatId).orEmpty().isNotEmpty()
+            if (character != null && persona != null && (history.isNotEmpty() || inspectDraft)) {
+                val currentMessage = if (inspectDraft) MessageEntity(
+                    chatId = chatId, speakerType = SpeakerType.PERSONA,
+                    speakerId = persona.personaId, speakerDisplayNameSnapshot = persona.displayName,
+                    content = draft, orderIndex = ((history.lastOrNull()?.orderIndex ?: resetBoundary ?: 0) + 1)
+                ) else history.last()
+                val priorHistory = if (inspectDraft) history else history.dropLast(1)
+                val continuation = !inspectDraft && currentMessage.speakerType == SpeakerType.CHARACTER
+                val source = currentMessage.takeIf { it.speakerType == SpeakerType.PERSONA }
+                    ?: priorHistory.lastOrNull { it.speakerType == SpeakerType.PERSONA }
+                val selectedModel = settings.selectedModelId ?: "openrouter/auto"
+                val imageContext = StoryPromptImages.prepare(
+                    attachmentRepository, appContainer.modelProvider, chatId, selectedModel,
+                    (priorHistory.asSequence() + currentMessage).filter { it.speakerType == SpeakerType.PERSONA }
+                        .map { it.messageId }.toSet(),
+                    source?.messageId, draft = inspectDraft
+                )
                 val projectedNpcDossiers = if (npcBankEnabled) {
                     appContainer.npcRepository?.getProjectedDossiers(
                         chatId, afterOrderIndex = resetBoundary
@@ -234,8 +260,6 @@ fun ContextInspectorScreen(
                     currentMessage = currentMessage,
                     recentMessageLimit = com.example.domain.memory.AutomaticMemoryManager.DEFAULT_RECENT_MESSAGE_LIMIT
                 ).orEmpty()
-                val trimmed = priorHistory.takeLast(com.example.domain.memory.AutomaticMemoryManager.DEFAULT_RECENT_MESSAGE_LIMIT)
-                includedMessages = trimmed.size + 1
                 val selectedStoryMemories = appContainer.storyMemoryRepository?.retrieveForGeneration(
                     chatId = chatId,
                     recipient = StoryActorRef(StoryActorKind.CHARACTER, character.characterId),
@@ -255,7 +279,9 @@ fun ContextInspectorScreen(
                 val activeNames = activeIds.mapNotNull { id ->
                     appContainer.characterRepository.getCharacterById(id)?.displayName
                 }
-                fun compileWithMemories(story: List<StoryMemoryRecord>) =
+                fun compileWithMemories(
+                    story: List<StoryMemoryRecord>, includeLegacy: Boolean = true, includeSummary: Boolean = true
+                ) =
                     if (summary.chat.chatType == ChatType.GROUP) {
                     compiler.compileGroupCharacterContext(
                         character = character,
@@ -263,13 +289,14 @@ fun ContextInspectorScreen(
                         activeCharacterNames = activeNames,
                         chatHistory = priorHistory,
                         currentMessage = currentMessage,
+                        isContinuation = continuation,
                         responseProfile = settings.responseLengthProfile,
                         customMin = settings.customMin,
                         customTargetMax = settings.customTargetMax,
                         customHardMax = settings.customHardMax,
-                        durableMemories = memories,
+                        durableMemories = if (includeLegacy) memories else emptyList(),
                         storyMemories = story,
-                        rollingSummary = rollingSummary,
+                        rollingSummary = if (includeSummary) rollingSummary else null,
                         worldContext = acceptedWorldContext,
                         activeLore = activeLore,
                         supportingCastContext = supportingCast,
@@ -283,13 +310,14 @@ fun ContextInspectorScreen(
                         persona = persona,
                         chatHistory = priorHistory,
                         currentMessage = currentMessage,
+                        isContinuation = continuation,
                         responseProfile = settings.responseLengthProfile,
                         customMin = settings.customMin,
                         customTargetMax = settings.customTargetMax,
                         customHardMax = settings.customHardMax,
-                        durableMemories = memories,
+                        durableMemories = if (includeLegacy) memories else emptyList(),
                         storyMemories = story,
-                        rollingSummary = rollingSummary,
+                        rollingSummary = if (includeSummary) rollingSummary else null,
                         worldContext = acceptedWorldContext,
                         activeLore = activeLore,
                         supportingCastContext = supportingCast,
@@ -303,14 +331,38 @@ fun ContextInspectorScreen(
                         linkedHistorySpeakers = linkedHistorySpeakers
                     )
                 }
-                val baseline = compileWithMemories(emptyList())
+                val window = appContainer.modelProvider.cachedContextLength(selectedModel)
+                val baseline = imageContext.attachRequired(compileWithMemories(
+                    emptyList(), includeLegacy = false, includeSummary = false
+                ))
                 val allowed = StoryMemoryPromptBudget.select(
-                    baseline, selectedStoryMemories,
-                    appContainer.modelProvider.cachedContextLength(settings.selectedModelId ?: "openrouter/auto"),
-                    modelWindowOnly = appContainer.coopSessionManager?.state?.value?.room?.chatId != chatId
+                    baseline, selectedStoryMemories, window, modelWindowOnly = localStory
                 ).selected
-                selectedStoryMemoryCount = allowed.size
-                compiledMessages = if (allowed.isEmpty()) baseline else compileWithMemories(allowed)
+                val textFit = PromptOptionalContextFitter.fit(
+                    PromptOptionalContextChoices(memories.isNotEmpty(), allowed.isNotEmpty(), !rollingSummary.isNullOrBlank()),
+                    window, modelWindowOnly = localStory
+                ) { choices ->
+                    imageContext.attachRequired(compileWithMemories(
+                        if (choices.includeStoryMemories) allowed else emptyList(),
+                        includeLegacy = choices.includeLegacyMemories,
+                        includeSummary = choices.includeSummary
+                    ))
+                }
+                if (textFit.decision.allowed) {
+                    val fit = imageContext.addHistory(textFit, window)
+                    compiledMessages = fit.messages
+                    imagesOmitted = fit.imagesOmitted
+                    includedMessages = fit.messages.count {
+                        it.sourceMessageId != null && (!inspectDraft || it.sourceMessageId != currentMessage.messageId)
+                    }
+                    if (fit.legacyMemoriesOmitted) durableMemories = emptyList()
+                    durableMemoryCount = durableMemories.size
+                    hasRollingSummary = !rollingSummary.isNullOrBlank() && !fit.summaryOmitted
+                    selectedStoryMemoryCount = if (fit.storyMemoriesOmitted) 0 else allowed.size
+                } else {
+                    inspectionFailure = "This context does not fit the selected model. No request would be sent."
+                }
+
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -373,6 +425,11 @@ fun ContextInspectorScreen(
                                     style = MaterialTheme.typography.bodySmall)
                             }
                             scenarioNotice?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            val includedImages = compiledMessages.sumOf { it.images.size }
+                            if (includedImages > 0 || imagesOmitted > 0) {
+                                Text("Images included: $includedImages", style = MaterialTheme.typography.bodySmall)
+                                Text("Images omitted: $imagesOmitted", style = MaterialTheme.typography.bodySmall)
+                            }
                             Text("Total Messages: $totalMessages", style = MaterialTheme.typography.bodySmall)
                             Text("Included in Context: $includedMessages", style = MaterialTheme.typography.bodySmall)
                             Text("Omitted from Context: ${totalMessages - includedMessages}", style = MaterialTheme.typography.bodySmall)

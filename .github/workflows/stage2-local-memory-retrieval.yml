@@ -1,25 +1,29 @@
 name: Stage 2A Local Memory Retrieval
 
 on:
-  pull_request:
+  push:
     branches:
-      - feature/stage1-memory-storage-v16-2026-11-10
+      - work/unified-test-stabilization-2026-12-02
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: elsewhere-stage2-memory-${{ github.event.pull_request.number || github.ref }}
+  group: elsewhere-stage2-memory-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   offline-retrieval:
-    if: github.event_name == 'workflow_dispatch' || (github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'feature/stage2-'))
+    if: >-
+      github.repository == 'flinswifey81-arch/Elsewhere' &&
+      github.ref == 'refs/heads/work/unified-test-stabilization-2026-12-02' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.event.deleted == false))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Check out review branch
+      - name: Check out unified Test revision
         uses: actions/checkout@v4
         with:
           persist-credentials: false

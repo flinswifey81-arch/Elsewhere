@@ -44,7 +44,7 @@ class MessageCopyActionTest {
             onDelete = { deleted = true }
         )
 
-        composeTestRule.onNodeWithContentDescription("Menu").performClick()
+        composeTestRule.onNodeWithContentDescription("Message menu").performClick()
         composeTestRule.onNodeWithText("Copy").performClick()
 
         composeTestRule.runOnIdle {
@@ -83,7 +83,7 @@ class MessageCopyActionTest {
             onCopy = { copied = it }
         )
 
-        composeTestRule.onNodeWithContentDescription("Menu").performClick()
+        composeTestRule.onNodeWithContentDescription("Message menu").performClick()
         composeTestRule.onNodeWithText("Copy").performClick()
 
         composeTestRule.runOnIdle {
@@ -115,7 +115,7 @@ class MessageCopyActionTest {
             onDelete = { deletedId = it }
         )
 
-        composeTestRule.onNodeWithContentDescription("Menu").performClick()
+        composeTestRule.onNodeWithContentDescription("Message menu").performClick()
         composeTestRule.onNodeWithText("Edit").performClick()
         composeTestRule.onNodeWithText("Save").assertExists()
         composeTestRule.onNode(hasSetTextAction()).performTextReplacement("Edited")
@@ -126,7 +126,7 @@ class MessageCopyActionTest {
             assertEquals("Edited", editedContent)
         }
 
-        composeTestRule.onNodeWithContentDescription("Menu").performClick()
+        composeTestRule.onNodeWithContentDescription("Message menu").performClick()
         composeTestRule.onNodeWithText("Delete").performClick()
         composeTestRule.onNodeWithText("Delete Message").assertExists()
         composeTestRule.onNodeWithText("Delete").performClick()

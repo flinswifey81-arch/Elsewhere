@@ -43,6 +43,29 @@ class PhoneTextContextBudgetTest {
         assertTrue(roomy.omitted.isEmpty())
     }
 
+    @Test fun historicalPicturesAreOptionalButCurrentPhotoIsProtected() {
+        val request = PhoneTextRequest("Text only.", listOf(
+            PhoneTextRequest.Turn(PhoneTextRequest.Role.USER, "Earlier photo", "old", true),
+            PhoneTextRequest.Turn(PhoneTextRequest.Role.ASSISTANT, "I saw it."),
+            PhoneTextRequest.Turn(PhoneTextRequest.Role.USER, "Current photo", "current", true)
+        ))
+        val current = byteArrayOf(1, 2, 3)
+        val previous = byteArrayOf(4, 5, 6)
+        val input = PhoneTextInput(request, PhoneTextContext(), outgoingPhoto = current,
+            historyPhotos = mapOf("old" to previous))
+        val settings = ChatSettingsEntity("chat", selectedModelId = "fixture/vision")
+        val baseline = PhoneTextContextAssembler.assemble(input.copy(historyPhotos = emptyMap()), settings, 80_000, true)
+        val roomy = PhoneTextContextAssembler.assemble(input, settings, 80_000, true)
+        assertEquals(2, roomy.messages.sumOf { it.images.size })
+        assertArrayEquals(previous, roomy.messages.single { it.sourceMessageId == "old" }.images.single().bytes)
+        val tight = PhoneTextContextAssembler.assemble(input, settings, baseline.estimatedInputTokens + 2_048, true)
+        assertTrue(tight.allowed)
+        assertEquals("Current photo", tight.messages.last().content)
+        assertArrayEquals(current, tight.messages.last().images.single().bytes)
+        assertTrue(tight.messages.single { it.sourceMessageId == "old" }.images.isEmpty())
+        assertTrue(tight.omitted.any { it.contains("earlier photo(s) not included") })
+    }
+
     @Test fun protectsTheOriginalSegmentInContinueAndBlocksAnOversizedEssentialTurn() {
         val history = listOf(
             PhoneTextRequest.Turn(PhoneTextRequest.Role.USER, "ineligible stale exchange".repeat(180)),

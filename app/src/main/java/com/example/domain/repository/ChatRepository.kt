@@ -20,7 +20,8 @@ class ChatRepository(
     private val chatDao: ChatDao,
     private val messageDao: MessageDao? = null,
     private val dataCoordinator: AppDataMaintenanceCoordinator = AppDataMaintenanceCoordinator.Global,
-    private val coverImages: ProfileImageRepository? = null
+    private val coverImages: ProfileImageRepository? = null,
+    private val onStoryDeleted: (suspend (String) -> Unit)? = null
 ) {
     fun getAllChats(): Flow<List<ChatEntity>> = chatDao.getAllChats()
     
@@ -184,6 +185,7 @@ class ChatRepository(
     suspend fun deleteChat(chatId: String) = dataCoordinator.withMutation {
         withContext(Dispatchers.IO) {
             chatDao.deleteChatAndOwnedData(chatId)
+            onStoryDeleted?.invoke(chatId)
             runCatching { coverImages?.removeImage(ProfileImageKind.CHAT_COVER,chatId) }
             Unit
         }

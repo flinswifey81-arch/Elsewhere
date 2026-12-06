@@ -24,7 +24,7 @@ object ProviderImageLimits {
 }
 
 class UnsupportedImageModelException(modelId: String) :
-    IllegalStateException("The selected model ($modelId) does not advertise image input support. Choose a vision-capable model or remove the images.")
+    IllegalStateException("The selected model ($modelId) does not support image input according to the model catalog. Choose a vision-capable model or remove the images.")
 
 class UnconfirmedImageCapabilityException(modelId: String) :
-    IllegalStateException("Image support has not been confirmed for the selected model ($modelId). Refresh the model catalog before sending images.")
+    IllegalStateException("Could not confirm image input for the selected model ($modelId). No image request was sent. Check your connection and retry, or refresh the model catalog in Settings.")

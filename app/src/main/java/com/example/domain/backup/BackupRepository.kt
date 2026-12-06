@@ -16,18 +16,22 @@ import com.example.domain.repository.ProfileImageKind
 import com.example.domain.repository.ProfileImageRepository
 import com.example.domain.repository.ThemeMode
 import com.example.domain.coop.CoopCodec
+import com.example.phone.ProactivePhoneSettings
 import com.squareup.moshi.Moshi
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -125,8 +129,9 @@ class BackupRepository internal constructor(
                         writeSafetyBackup()
                         restoreMarkerFile.parentFile?.mkdirs()
                         restoreMarkerFile.writeText("restore_started_at=${System.currentTimeMillis()}\n")
-                        faultInjector(RestoreStage.AFTER_SAFETY_BACKUP)
                         try {
+                            faultInjector(RestoreStage.AFTER_SAFETY_BACKUP)
+                            if (includePhoneInSnapshot) ProactivePhoneSettings(context).disableForDataRestore()
                             val result = applyValidatedBackup(
                                 validated,
                                 injectFaults = true,
@@ -135,10 +140,11 @@ class BackupRepository internal constructor(
                             restoreMarkerFile.delete()
                             result.copy(safetyBackupAvailable = safetyBackupFile.isFile)
                         } catch (restoreError: Exception) {
-                            val recoveryAttempt = runCatching { applySafetyBackupInternal() }
+                            val recoveryAttempt = withContext(NonCancellable) { runCatching { applySafetyBackupInternal() } }
                             val recovered = recoveryAttempt.isSuccess
                             recoveryAttempt.exceptionOrNull()?.let(restoreError::addSuppressed)
                             if (recovered) restoreMarkerFile.delete()
+                            if (restoreError is CancellationException) throw restoreError
                             val message = if (recovered) {
                                 "Restore failed and the previous local data was recovered."
                             } else {
@@ -158,6 +164,7 @@ class BackupRepository internal constructor(
             if (!safetyBackupFile.isFile) throw BackupValidationException("No pre-restore safety copy is available.")
             dataCoordinator.withDataReplacement {
                 beforeDataReplacement()
+                if (includePhoneInSnapshot) ProactivePhoneSettings(context).disableForDataRestore()
                 val result = applySafetyBackupInternal()
                 restoreMarkerFile.delete()
                 result.copy(safetyBackupAvailable = true)
@@ -234,7 +241,8 @@ class BackupRepository internal constructor(
         val stagingDirectory = File(context.cacheDir, "elsewhere-snapshot-${UUID.randomUUID()}")
         try {
             val binaries = collectBinarySources(payload, stagingDirectory) +
-                if (includePhoneInSnapshot) phoneBackup.snapshot(payload, stagingDirectory) else emptyList()
+                if (includePhoneInSnapshot) phoneBackup.snapshot(payload, stagingDirectory, includeDeviceSources = !portable)
+                else emptyList()
             val payloadJson = archiveIO.payloadToJson(payload)
             val manifest = BackupManifest(
                 formatVersion = BackupArchiveIO.FORMAT_VERSION,
@@ -395,7 +403,7 @@ class BackupRepository internal constructor(
         try {
             snapshot = createSnapshot(BackupSnapshotMode.EXACT_PRIVATE_RECOVERY)
             FileOutputStream(temporary).use { archiveIO.writePlainZip(snapshot, it) }
-            validatePlainArchive(temporary)
+            validatePlainArchive(temporary, allowDeviceSources = true)
             moveReplacing(temporary, safetyBackupFile)
         } finally {
             snapshot?.stagingDirectory?.deleteRecursively()
@@ -408,7 +416,7 @@ class BackupRepository internal constructor(
         return try {
             val validated = FileInputStream(safetyBackupFile).use { archiveIO.readPlainZip(it, workingDirectory) }
             validatePayload(validated.payload, validated.manifest)
-            validateExtractedFiles(validated)
+            validateExtractedFiles(validated, allowDeviceSources = true)
             if (validated.manifest.coopRestoreMode != EXACT_RECOVERY_MODE) {
                 throw BackupValidationException("The pre-restore safety copy is not an exact private recovery archive.")
             }
@@ -474,11 +482,16 @@ class BackupRepository internal constructor(
             } else {
                 validated.payload.copy(messageAttachments = restoredAttachments)
             }
-            database.withTransaction { replaceDatabaseContents(restoredPayload) }
+            val replacedCharacterIds = database.withTransaction {
+                val previous = if (validated.manifest.files.any { it.kind == BackupFileKind.PHONE_STATE })
+                    backupDao.getCharacters().mapTo(hashSetOf()) { it.characterId } else emptySet()
+                replaceDatabaseContents(restoredPayload)
+                previous
+            }
             if (injectFaults) faultInjector(RestoreStage.AFTER_DATABASE_REPLACED)
 
             replaceProfileImages(profileStage, session)
-            phoneBackup.apply(validated)
+            phoneBackup.apply(validated, allowDeviceSources = !sanitizePortable, replacedCharacterIds = replacedCharacterIds)
             if (injectFaults) faultInjector(RestoreStage.AFTER_PROFILE_IMAGES_REPLACED)
             appearanceRepository.replaceSettings(restoredPayload.appearance.toDomain())
             messageAttachmentRepository.reconcileOrphanFiles()
@@ -613,7 +626,7 @@ class BackupRepository internal constructor(
 
     private fun BackupFileKind.profileKind(): ProfileImageKind? = when (this) {
         BackupFileKind.MESSAGE_ATTACHMENT, BackupFileKind.PHONE_STATE, BackupFileKind.PHONE_PULSE,
-        BackupFileKind.PHONE_WALLPAPER -> null
+        BackupFileKind.PHONE_WALLPAPER, BackupFileKind.PHONE_GALLERY_PHOTO, BackupFileKind.CHARACTER_PHOTO_BANK, BackupFileKind.PHONE_CONTACT_MEDIA -> null
         BackupFileKind.SCENARIO_AVATAR -> ProfileImageKind.SCENARIO
         BackupFileKind.CHARACTER_AVATAR -> ProfileImageKind.CHARACTER
         BackupFileKind.PERSONA_AVATAR -> ProfileImageKind.PERSONA
@@ -1074,8 +1087,8 @@ class BackupRepository internal constructor(
         }
     }
 
-    private fun validateExtractedFiles(validated: ValidatedBackup) {
-        runCatching { phoneBackup.validateFiles(validated) }
+    private fun validateExtractedFiles(validated: ValidatedBackup, allowDeviceSources: Boolean = false) {
+        runCatching { phoneBackup.validateFiles(validated, allowDeviceSources) }
             .getOrElse { throw BackupValidationException("The Persona Phone backup data could not be validated.", it) }
         val attachments = validated.payload.messageAttachments.associateBy { it.attachmentId }
         validated.manifest.files.forEach { manifest ->
@@ -1094,6 +1107,16 @@ class BackupRepository internal constructor(
                     detectedMime == "image/jpeg" && bounds.outWidth <= 3000 && bounds.outHeight <= 3000 &&
                         bounds.outWidth.toLong() * bounds.outHeight <= 9_000_000L
                 ) { "Invalid Phone wallpaper image." }
+                BackupFileKind.PHONE_GALLERY_PHOTO, BackupFileKind.CHARACTER_PHOTO_BANK,
+                BackupFileKind.PHONE_CONTACT_MEDIA -> require(
+                    detectedMime == "image/jpeg" && bounds.outWidth <= 2048 && bounds.outHeight <= 2048 &&
+                        RandomAccessFile(file, "r").use {
+                            it.length() >= 4 && it.readUnsignedShort() == 0xFFD8 && run {
+                                it.seek(it.length() - 2)
+                                it.readUnsignedShort() == 0xFFD9
+                            }
+                        }
+                ) { "Invalid Phone media image." }
                 BackupFileKind.MESSAGE_ATTACHMENT -> {
                     val attachment = attachments[manifest.ownerId]
                         ?: throw BackupValidationException("Backup attachment record is missing.")
@@ -1125,12 +1148,12 @@ class BackupRepository internal constructor(
         }
     }
 
-    private fun validatePlainArchive(file: File) {
+    private fun validatePlainArchive(file: File, allowDeviceSources: Boolean = false) {
         val workingDirectory = File(context.cacheDir, "elsewhere-export-validation-${UUID.randomUUID()}")
         try {
             val validated = FileInputStream(file).use { archiveIO.readPlainZip(it, workingDirectory) }
             validatePayload(validated.payload, validated.manifest)
-            validateExtractedFiles(validated)
+            validateExtractedFiles(validated, allowDeviceSources)
         } finally {
             workingDirectory.deleteRecursively()
         }
@@ -1196,7 +1219,9 @@ class BackupRepository internal constructor(
         campaignJournalEntries = payload.campaignJournalEntries.size,
         campaignContinuityItems = payload.campaignContinuityItems.size,
         campaignMemoryShares = payload.campaignMemoryShares.size,
-        includesPhone = files.any { it.kind == BackupFileKind.PHONE_STATE }
+        includesPhone = files.any { it.kind == BackupFileKind.PHONE_STATE },
+        galleryPhotos = files.count { it.kind == BackupFileKind.PHONE_GALLERY_PHOTO },
+        characterPhotoBankImages = files.count { it.kind == BackupFileKind.CHARACTER_PHOTO_BANK }
     )
 
     private fun BackupAppearanceSettings.toDomain(): AppearanceSettings = AppearanceSettings(
@@ -1348,7 +1373,8 @@ class BackupRepository internal constructor(
             "co-op device identity",
             "co-op private signing identities",
             "pairing secrets and hashes",
-            "network addresses and live connection state"
+            "network addresses and live connection state",
+            "original audio files and Android document permissions"
         )
     }
 }

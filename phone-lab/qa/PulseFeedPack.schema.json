@@ -68,6 +68,13 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 1600
+        },
+        "icon": {
+          "enum": ["globe", "camera", "newspaper", "forum", "music"]
+        },
+        "accentColor": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
         }
       },
       "required": [

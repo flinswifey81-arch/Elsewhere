@@ -119,6 +119,7 @@ class ScenarioActiveSessionEditTest {
 
     @Test fun editingLiveSnapshotDoesNotRetroactivelyChangeArchivedScenarioSession() = runBlocking {
         val (first, sibling) = prepare()
+        val databaseVersion = database.openHelper.readableDatabase.version
         val oldSnapshot = requireNotNull(repository.session(first)).copy()
         val edited = initial.copy(worldRules = "The established world rule has changed.")
         repository.updateActiveSession(first, edited)
@@ -126,8 +127,6 @@ class ScenarioActiveSessionEditTest {
             requireNotNull(repository.session(sibling)).definitionJson)
         assertNotEquals(oldSnapshot.definitionJson,
             requireNotNull(repository.session(first)).definitionJson)
-        // Editing a Scenario session does not itself require a schema migration.
-        // The current FTS-only database bump is version 26.
-        assertEquals(27, com.example.data.APP_DATABASE_VERSION)
+        assertEquals(databaseVersion, database.openHelper.readableDatabase.version)
     }
 }

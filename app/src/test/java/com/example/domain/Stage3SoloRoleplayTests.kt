@@ -105,7 +105,7 @@ class Stage3SoloRoleplayTests {
     }
 
     @Test
-    fun `ContextCompiler adds continuation system prompt`() {
+    fun `ContextCompiler adds continuation as an application control turn`() {
         val compiler = ContextCompilerV1()
         val messages = compiler.compileSoloContext(
             isContinuation = true,
@@ -118,7 +118,9 @@ class Stage3SoloRoleplayTests {
         )
         
         val lastMsg = messages.last()
-        assertEquals(Role.SYSTEM, lastMsg.role)
+        assertEquals(Role.USER, lastMsg.role)
+        assertTrue(lastMsg.content.startsWith("[DIRECTOR TURN CONTROL"))
+        assertNull(lastMsg.sourceMessageId)
         assertTrue(lastMsg.content.contains("Continue the previous message"))
     }
 

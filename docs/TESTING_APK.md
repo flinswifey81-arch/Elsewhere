@@ -1,5 +1,7 @@
 # Elsewhere testing APK
 
+The sandbox package described here is separate from the unified Test 1039 package `com.aistudio.elsewhere.abwzy.test.lab`. Local and CI packaging require candidate-specific owner approval under the [CI/APK approval policy](CI_APK_APPROVAL_POLICY.md).
+
 The `sandbox` build type creates a separately installable test application:
 
 - Application ID: `com.aistudio.elsewhere.abwzy.test`
@@ -17,7 +19,7 @@ The manual `Build Android Testing APK` workflow requires a dedicated testing key
 GitHub Actions secrets. Create and retain this keystore outside the repository, then configure:
 
 - `ELSEWHERE_TEST_KEYSTORE_BASE64`: base64 encoding of the complete keystore file
-- `ELSEWHERE_TEST_KEYSTORE_PASSWORD`: keystore password
+- `ELSEWHERE_TEST_STORE_PASSWORD`: keystore password
 - `ELSEWHERE_TEST_KEY_ALIAS`: signing-key alias
 - `ELSEWHERE_TEST_KEY_PASSWORD`: signing-key password
 
@@ -27,10 +29,7 @@ workflow disables Gradle's configuration cache for the signed build and only res
 the temporary GitHub runner directory. The workflow removes that temporary key immediately after
 the build.
 
-After the workflow exists on the default branch, open **Actions**, choose **Build Android Testing
-APK**, select **Run workflow**, and choose `feature/narrator-npc-turns` from the branch list. The
-checkout step uses the selected workflow-dispatch ref, and the uploaded artifact is named
-`Elsewhere-Test-APK`.
+When the candidate rundown explicitly approves the sandbox workflow on unified Test, select **Build Android Testing APK** and the `work/unified-test-stabilization-2026-12-02` ref. Supply the exact approved source SHA and recorded approval reference for the protected owner review. The uploaded sandbox artifact is named `Elsewhere-Test-APK`.
 
 ## Backup compatibility
 
